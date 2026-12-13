@@ -19,7 +19,7 @@ Graph input uploads use rank-control packets of at most 64 MiB. Larger input set
 tensor-element boundaries within the prepared input-frame extent; small inputs fit in one
 packet. Peers validate the complete upload set before acknowledging readiness, and graph
 replay begins only after every rank is ready. Ranks must match the rank-control protocol
-version (`9`); packet-framing changes do not require core re-export. When idle (no
+version (`11`); packet-framing changes do not require core re-export. When idle (no
 outstanding frames on any rank), rank zero coordinates GPU VMM sleep and wake over
 `SLEEP` (`14`), `SLEPT` (`15`), `WAKE` (`16`), and `WOKEN` (`17`), synchronizing local and
 peer CUDA streams before any rank unmaps physical VMM backing and re-creating mappings and

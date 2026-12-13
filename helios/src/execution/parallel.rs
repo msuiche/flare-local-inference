@@ -82,7 +82,8 @@ struct Peer {
 struct Pending {
     fence: Fence,
     graph: usize,
-    grammar: bool,
+    requires_empty_queue: bool,
+    blocks_following: bool,
     uploads: Vec<OwnedUpload>,
     dispatched: Instant,
     committed: bool,
@@ -105,7 +106,7 @@ impl protocol::PendingFrame for Pending {
         self.graph
     }
     fn blocks_following(&self) -> bool {
-        self.grammar
+        self.blocks_following
     }
     fn committed(&self) -> bool {
         self.committed
@@ -161,18 +162,26 @@ trait ParallelRankEngine {
         None
     }
     fn can_submit(&self, grammar: bool) -> bool;
+    fn can_submit_step(
+        &self,
+        graph: usize,
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> bool;
     fn next_fence(&self) -> Result<Fence>;
-    fn validate_submission(
+    fn validate_submission_step(
         &mut self,
         graph: usize,
         uploads: &[Upload<'_>],
-        grammar: bool,
+        requires_empty_queue: bool,
+        blocks_following: bool,
     ) -> Result<Option<Fence>>;
-    fn submit(
+    fn submit_step(
         &mut self,
         graph: usize,
         uploads: &[Upload<'_>],
-        grammar: bool,
+        requires_empty_queue: bool,
+        blocks_following: bool,
     ) -> Result<Option<Fence>>;
     fn poll(&mut self) -> Result<Option<FrameCompletion>>;
     fn run_tuning_graph(&mut self, _index: usize) -> Result<()> {
@@ -219,24 +228,46 @@ impl ParallelRankEngine for GraphExecutor {
     fn can_submit(&self, grammar: bool) -> bool {
         GraphExecutor::can_submit(self, grammar)
     }
+    fn can_submit_step(
+        &self,
+        graph: usize,
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> bool {
+        GraphExecutor::can_submit_step(self, graph, requires_empty_queue, blocks_following)
+    }
     fn next_fence(&self) -> Result<Fence> {
         GraphExecutor::next_fence(self)
     }
-    fn validate_submission(
+    fn validate_submission_step(
         &mut self,
         graph: usize,
         uploads: &[Upload<'_>],
-        grammar: bool,
+        requires_empty_queue: bool,
+        blocks_following: bool,
     ) -> Result<Option<Fence>> {
-        GraphExecutor::validate_submission(self, graph, uploads, grammar)
+        GraphExecutor::validate_submission_step(
+            self,
+            graph,
+            uploads,
+            requires_empty_queue,
+            blocks_following,
+        )
     }
-    fn submit(
+    fn submit_step(
         &mut self,
         graph: usize,
         uploads: &[Upload<'_>],
-        grammar: bool,
+        requires_empty_queue: bool,
+        blocks_following: bool,
     ) -> Result<Option<Fence>> {
-        GraphExecutor::submit(self, graph, uploads, grammar)
+        GraphExecutor::submit_step(
+            self,
+            graph,
+            uploads,
+            requires_empty_queue,
+            blocks_following,
+        )
     }
     fn poll(&mut self) -> Result<Option<FrameCompletion>> {
         GraphExecutor::poll(self)
@@ -339,7 +370,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             let mut reader = Reader(&hello);
             if reader.number()? != index + 1 || reader.number()? != world || reader.0 != expected {
                 return Err(invalid(
-                    "tensor-parallel rank identity, graph I/O schema, or cache ownership layout differs",
+                    "tensor-parallel rank identity, protocol version, graph I/O schema, or cache ownership layout differs",
                 ));
             }
             peers.push(Peer {
@@ -464,6 +495,17 @@ impl TensorParallelExecutor {
         self.0.can_submit(grammar)
     }
 
+    #[cfg(feature = "server")]
+    pub(crate) fn can_submit_step(
+        &self,
+        graph: usize,
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> bool {
+        self.0
+            .can_submit_step(graph, requires_empty_queue, blocks_following)
+    }
+
     pub fn next_fence(&self) -> Result<Fence> {
         self.0.next_fence()
     }
@@ -475,6 +517,17 @@ impl TensorParallelExecutor {
         grammar: bool,
     ) -> Result<Option<Fence>> {
         self.0.submit(graph, uploads, grammar)
+    }
+
+    pub(crate) fn submit_step(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> Result<Option<Fence>> {
+        self.0
+            .submit_step(graph, uploads, requires_empty_queue, blocks_following)
     }
 
     pub fn poll(&mut self) -> Result<Option<FrameCompletion>> {
@@ -588,10 +641,13 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         {
             return true;
         }
-        let waiting_only_on_peers = self.local.outstanding() == 0;
+        // A local fence wake on an active frame cannot signal peer READY for a
+        // second, uncommitted frame; service the peer sockets instead of local.park().
+        let awaiting_peer_handoff = self.local.outstanding() == 0
+            || self.pending.iter().any(|frame| !frame.committed);
         #[cfg(unix)]
         {
-            let slice = if waiting_only_on_peers {
+            let slice = if awaiting_peer_handoff {
                 Some(COORDINATOR_HANDOFF_POLL_SLICE)
             } else {
                 self.local.park_sleep_hint()
@@ -617,7 +673,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                 }
             }
         }
-        if waiting_only_on_peers {
+        if awaiting_peer_handoff {
             return false;
         }
         self.local.park()
@@ -633,6 +689,27 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             && !(self.reset_pending && !self.pending.is_empty())
             && window_available(&self.pending, grammar, self.local.manifest())
             && self.local.can_submit(grammar)
+    }
+
+    fn can_submit_step(
+        &self,
+        graph: usize,
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> bool {
+        self.poison.is_none()
+            && self.shutdown.is_none()
+            && !(self.reset_pending && !self.pending.is_empty())
+            && protocol::can_submit_pending_step(
+                &self.pending,
+                graph,
+                requires_empty_queue,
+                blocks_following,
+                self.local.manifest(),
+            )
+            && self
+                .local
+                .can_submit_step(graph, requires_empty_queue, blocks_following)
     }
 
     fn next_fence(&self) -> Result<Fence> {
@@ -654,6 +731,18 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         uploads: &[Upload<'_>],
         grammar: bool,
     ) -> Result<Option<Fence>> {
+        let (requires_empty_queue, blocks_following) =
+            protocol::single_flag_step_barriers(self.local.manifest(), graph, grammar);
+        self.submit_step(graph, uploads, requires_empty_queue, blocks_following)
+    }
+
+    fn submit_step(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> Result<Option<Fence>> {
         if let Some(error) = &self.poison {
             return Err(error.clone());
         }
@@ -662,28 +751,48 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         }
         let mut wd_guard =
             WatchdogCallGuard::enter(&self.watchdog_state, !self.pending.is_empty());
-        let barrier = grammar
-            || !self
-                .local
-                .manifest()
-                .graphs
-                .get(graph)
-                .is_some_and(super::GraphDescriptor::can_pipeline);
-        if !self.can_submit(barrier) { return Ok(None); }
+        let Some(descriptor) = self.local.manifest().graphs.get(graph) else {
+            return Err(Error::execution(
+                crate::ExecutionError::Upload,
+                "graph index out of range",
+            ));
+        };
+        let (requires_empty_queue, blocks_following) =
+            protocol::effective_step_barriers(descriptor, requires_empty_queue, blocks_following);
+        if !self.can_submit_step(graph, requires_empty_queue, blocks_following) {
+            return Ok(None);
+        }
         if self.pending.is_empty()
             && (self.reset_pending || self.local.needs_collective_rollover())
         {
             self.rollover_collectives()?;
         }
-        let Some(fence) = self.local.validate_submission(graph, uploads, grammar)? else {
+        let Some(fence) = self.local.validate_submission_step(
+            graph,
+            uploads,
+            requires_empty_queue,
+            blocks_following,
+        )?
+        else {
             return Ok(None);
         };
         let queued = !self.pending.is_empty();
         self.pending.push_back(Pending {
-            fence, graph, grammar, dispatched: Instant::now(), committed: false, queued,
-            uploads: uploads.iter().map(|u| OwnedUpload {
-                buffer: u.buffer.to_owned(), offset: u.offset, bytes: u.bytes.to_vec(),
-            }).collect(),
+            fence,
+            graph,
+            requires_empty_queue,
+            blocks_following,
+            dispatched: Instant::now(),
+            committed: false,
+            queued,
+            uploads: uploads
+                .iter()
+                .map(|u| OwnedUpload {
+                    buffer: u.buffer.to_owned(),
+                    offset: u.offset,
+                    bytes: u.bytes.to_vec(),
+                })
+                .collect(),
             ready: vec![false; self.peers.len()],
             completions: (0..=self.peers.len()).map(|_| None).collect(),
         });
@@ -692,10 +801,13 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             self.local.manifest(),
             fence,
             graph,
-            grammar,
+            requires_empty_queue,
+            blocks_following,
             uploads,
             |tag, bytes| {
-                for peer in &mut self.peers { peer.channel.send(tag, bytes)?; }
+                for peer in &mut self.peers {
+                    peer.channel.send(tag, bytes)?;
+                }
                 Ok(())
             },
         );
@@ -871,7 +983,13 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             if frame.committed { continue; }
             if !protocol::ready_to_commit(frame) { break; }
             let uploads = frame.uploads();
-            if self.local.validate_submission(frame.graph, &uploads, frame.grammar)? != Some(frame.fence) {
+            if self.local.validate_submission_step(
+                frame.graph,
+                &uploads,
+                frame.requires_empty_queue,
+                frame.blocks_following,
+            )? != Some(frame.fence)
+            {
                 return Err(invalid("rank-zero reservation changed before commit"));
             }
             let payload = identity(frame.fence, frame.graph);
@@ -879,8 +997,12 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                 &mut self.peers,
                 |peer| peer.channel.send(COMMIT, &payload),
                 || {
-                    if self.local.submit(frame.graph, &uploads, frame.grammar)?
-                        != Some(frame.fence)
+                    if self.local.submit_step(
+                        frame.graph,
+                        &uploads,
+                        frame.requires_empty_queue,
+                        frame.blocks_following,
+                    )? != Some(frame.fence)
                     {
                         return Err(invalid(
                             "rank-zero submission changed after coordinated validation",
@@ -1394,7 +1516,7 @@ fn serve_rank_loop<E: ParallelRankEngine>(
 ) -> Result<()> {
     #[cfg(unix)]
     channel.nonblocking(true)?;
-    let mut prepared: Option<(Fence, usize, bool, Vec<OwnedUpload>)> = None;
+    let mut prepared: Option<(Fence, usize, bool, bool, Vec<OwnedUpload>)> = None;
     let mut ready_pending = false;
     let mut prepared_at: Option<Instant> = None;
     let mut started = VecDeque::new();
@@ -1454,15 +1576,21 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                         return Err(invalid("rank prepare arrived while RoCE collectives are paused"));
                     }
                     if prepared.is_some() { return Err(invalid("rank already has a prepared frame")); }
-                    let (fence, graph, grammar, owned) =
+                    let (fence, graph, requires_empty_queue, blocks_following, owned) =
                         receive_prepare(channel, executor.manifest(), tag, bytes)?;
                     let uploads: Vec<_> = owned.iter().map(|upload| Upload {
                         buffer: &upload.buffer, offset: upload.offset, bytes: &upload.bytes,
                     }).collect();
-                    if executor.validate_submission(graph, &uploads, grammar)? != Some(fence) {
+                    if executor.validate_submission_step(
+                        graph,
+                        &uploads,
+                        requires_empty_queue,
+                        blocks_following,
+                    )? != Some(fence)
+                    {
                         return Err(invalid("rank submission sequence or capacity differs"));
                     }
-                    prepared = Some((fence, graph, grammar, owned));
+                    prepared = Some((fence, graph, requires_empty_queue, blocks_following, owned));
                     if leases.should_drain_for_offload() {
                         ready_pending = true;
                         prepared_at = None;
@@ -1482,8 +1610,9 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                     }
                     let (fence, graph) = read_identity(&bytes)?;
                     prepared_at = None;
-                    let (expected, expected_graph, grammar, owned) = prepared.take()
-                        .ok_or_else(|| invalid("rank commit arrived without preparation"))?;
+                    let (expected, expected_graph, requires_empty_queue, blocks_following, owned) =
+                        prepared.take()
+                            .ok_or_else(|| invalid("rank commit arrived without preparation"))?;
                     if fence != expected || graph != expected_graph {
                         return Err(invalid("rank commit identity differs"));
                     }
@@ -1494,7 +1623,13 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                         graph,
                         executor,
                         |executor| {
-                            if executor.submit(graph, &uploads, grammar)? != Some(fence) {
+                            if executor.submit_step(
+                                graph,
+                                &uploads,
+                                requires_empty_queue,
+                                blocks_following,
+                            )? != Some(fence)
+                            {
                                 return Err(invalid("rank lost its prepared submission"));
                             }
                             Ok(Some(fence))
@@ -1639,7 +1774,7 @@ fn serve_rank_loop<E: ParallelRankEngine>(
         }
         if ready_pending && !leases.should_drain_for_offload() {
             progress = true;
-            if let Some((fence, graph, _, _)) = prepared.as_ref() {
+            if let Some((fence, graph, _, _, _)) = prepared.as_ref() {
                 let payload = identity(*fence, *graph);
                 channel.send(READY, &payload)?;
                 prepared_at = Some(Instant::now());

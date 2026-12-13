@@ -357,7 +357,7 @@ pub(crate) fn validate_speculative_survival(rows: &[Vec<f32>], records: &[Comple
     Ok(())
 }
 
-fn reads_speculative_survival(graph: &super::GraphDescriptor) -> bool {
+fn reads_speculative_survival(graph: &GraphDescriptor) -> bool {
     graph.token_capacity > 1 && matches!(graph.kind, GraphKind::Speculative | GraphKind::Mixed)
 }
 
@@ -1262,13 +1262,9 @@ impl GraphExecutor {
         uploads: &[Upload<'_>],
         grammar: bool,
     ) -> Result<Option<Fence>> {
-        let requires_empty_queue = grammar
-            || !self
-                .manifest
-                .graphs
-                .get(graph)
-                .is_some_and(GraphDescriptor::can_pipeline);
-        self.validate_submission_step(graph, uploads, requires_empty_queue, grammar)
+        let (requires_empty_queue, blocks_following) =
+            super::threaded::protocol::single_flag_step_barriers(&self.manifest, graph, grammar);
+        self.validate_submission_step(graph, uploads, requires_empty_queue, blocks_following)
     }
 
     pub(super) fn validate_submission_step(
@@ -1318,13 +1314,18 @@ impl GraphExecutor {
         uploads: &[Upload<'_>],
         grammar_constrained: bool,
     ) -> Result<Option<Fence>> {
-        let requires_empty_queue = grammar_constrained
-            || !self
-                .manifest
-                .graphs
-                .get(graph_index)
-                .is_some_and(GraphDescriptor::can_pipeline);
-        self.submit_step(graph_index, uploads, requires_empty_queue, grammar_constrained)
+        let (requires_empty_queue, blocks_following) =
+            super::threaded::protocol::single_flag_step_barriers(
+                &self.manifest,
+                graph_index,
+                grammar_constrained,
+            );
+        self.submit_step(
+            graph_index,
+            uploads,
+            requires_empty_queue,
+            blocks_following,
+        )
     }
 
     /// Submit a graph separating whether it requires an empty queue ahead of it from

@@ -469,7 +469,7 @@ pub(super) fn validate_completion_packet(manifest: &ExecutionManifest) -> Result
 pub(in crate::execution) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
     let mut bytes = Vec::new();
     for value in [
-        10,
+        11,
         manifest.completion_token_capacity,
         manifest.max_active,
         manifest.input_frame_bytes,
@@ -549,27 +549,16 @@ pub(in crate::execution) fn layout(manifest: &ExecutionManifest) -> Vec<u8> {
     bytes
 }
 
-/// Split validated uploads into bounded packets while preserving element alignment.
-#[cfg(test)]
-pub(super) fn prepare(
-    manifest: &ExecutionManifest,
-    fence: Fence,
-    graph: usize,
-    grammar: bool,
-    uploads: &[Upload<'_>],
-    send: impl FnMut(u8, &[u8]) -> Result<()>,
-) -> Result<()> {
-    let mut packet = Vec::new();
-    prepare_into(&mut packet, manifest, fence, graph, grammar, uploads, send)
-}
-
-/// Split validated uploads into bounded packets, reusing `packet` across steps.
+/// Split validated uploads into bounded packets while preserving element alignment,
+/// reusing `packet` across steps.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_into(
     packet: &mut Vec<u8>,
     manifest: &ExecutionManifest,
     fence: Fence,
     graph: usize,
-    grammar: bool,
+    requires_empty_queue: bool,
+    blocks_following: bool,
     uploads: &[Upload<'_>],
     mut send: impl FnMut(u8, &[u8]) -> Result<()>,
 ) -> Result<()> {
@@ -578,7 +567,8 @@ pub(super) fn prepare_into(
     }).min(MAX_PACKET);
     packet.clear();
     packet.reserve(capacity);
-    for value in [fence.0 as usize, graph, usize::from(grammar), 0] {
+    let step_flags = (usize::from(requires_empty_queue) << 1) | usize::from(blocks_following);
+    for value in [fence.0 as usize, graph, step_flags, 0] {
         number(packet, value);
     }
     let mut count = 0;
@@ -625,7 +615,7 @@ pub(super) fn receive_prepare(
     manifest: &ExecutionManifest,
     mut tag: u8,
     mut bytes: Vec<u8>,
-) -> Result<(Fence, usize, bool, Vec<OwnedUpload>)> {
+) -> Result<(Fence, usize, bool, bool, Vec<OwnedUpload>)> {
     let mut identity = None;
     let mut remaining = manifest.input_frame_bytes;
     let mut owned: Vec<OwnedUpload> = Vec::new();
@@ -636,12 +626,14 @@ pub(super) fn receive_prepare(
         let mut reader = Reader(&bytes);
         let fence = Fence(reader.number()? as u64);
         let graph = reader.number()?;
-        let grammar = match reader.number()? {
-            0 => false,
-            1 => true,
-            _ => return Err(invalid("invalid grammar flag")),
+        let (requires_empty_queue, blocks_following) = match reader.number()? {
+            0 => (false, false),
+            1 => (false, true),
+            2 => (true, false),
+            3 => (true, true),
+            _ => return Err(invalid("invalid step barrier flags")),
         };
-        let received = (fence, graph, grammar);
+        let received = (fence, graph, requires_empty_queue, blocks_following);
         if identity.is_some_and(|expected| expected != received) {
             return Err(invalid("rank prepare packet identity differs"));
         }
@@ -662,7 +654,7 @@ pub(super) fn receive_prepare(
             }
         }
         if tag == PREPARE {
-            return Ok((fence, graph, grammar, owned));
+            return Ok((fence, graph, requires_empty_queue, blocks_following, owned));
         }
         (tag, bytes) = channel.wait(false)?;
     }

@@ -75,6 +75,21 @@ pub(in crate::execution) fn effective_step_barriers(
     (requires_empty_queue, blocks_following)
 }
 
+/// Maps a single-flag (`grammar`) submission onto `(requires_empty_queue, blocks_following)`,
+/// requiring an empty queue whenever `grammar` is set or `graph` cannot pipeline.
+pub(in crate::execution) fn single_flag_step_barriers(
+    manifest: &ExecutionManifest,
+    graph: usize,
+    grammar: bool,
+) -> (bool, bool) {
+    let requires_empty_queue = grammar
+        || !manifest
+            .graphs
+            .get(graph)
+            .is_some_and(crate::execution::GraphDescriptor::can_pipeline);
+    (requires_empty_queue, grammar)
+}
+
 pub(crate) fn can_submit_pending_step<P: PendingFrame>(
     pending: &VecDeque<P>,
     graph: usize,

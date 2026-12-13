@@ -448,10 +448,10 @@ window before replay (and graphs declaring `output_bindings` also set a
 trailing barrier so single-buffered readback storage cannot be overwritten
 before host copy completion; `DIFFUSION_DENOISE` without `output_bindings`
 pipelines and may chain a trailing barrier behind non-barrier
-`DIFFUSION_DENOISE` in the transport layer). Note that
-multi-process / cross-node `RankPeers::Processes` (`TensorParallelExecutor`)
-conservatively collapses both flags to an empty-queue drain; tail chaining
-applies to single-rank `GraphExecutor` and same-process `ThreadedExecutor`. Checkpoint cuts budget
+`DIFFUSION_DENOISE` in the transport layer). Tail chaining applies across
+single-rank `GraphExecutor`, same-process `ThreadedExecutor`, and multi-process
+/ cross-node `RankPeers::Processes` (`TensorParallelExecutor`, over rank-control
+protocol version 11's split step barrier flags). Checkpoint cuts budget
 exact frontend endpoints against `checkpoint_extra_work_fraction`
 (`checkpoints.rs`, `cache_memory.rs`) using retained prefill/snapshot-copy
 durations (skipping unmeasured extras while keeping the anchor, allowing at

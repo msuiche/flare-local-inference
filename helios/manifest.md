@@ -365,11 +365,10 @@ active age-priced stream, checkpoint capture barrier, prompt-logprobs barrier,
 or prompt/prefill-limit boundary exists) can occupy both frames.
 `terminal_prefill` and sampling `prefill` tail chunks block following steps
 until completion (`blocks_following = true`) but may chain behind an in-flight
-non-feedback `prefill` frame on single-rank `GraphExecutor` and same-process
-`ThreadedExecutor` when no age-priced stream, grammar, prompt-logprobs,
-already-armed checkpoint capture, completion-input, probe, or stale-cost barrier
-is active (multi-process `TensorParallelExecutor` conservatively drains the
-window before replay). `scored_prefill`, `mixed`, `resume`, `vision`,
+non-feedback `prefill` frame on single-rank `GraphExecutor`, same-process
+`ThreadedExecutor`, and multi-process `TensorParallelExecutor` when no
+age-priced stream, grammar, prompt-logprobs, already-armed checkpoint capture,
+completion-input, probe, or stale-cost barrier is active. `scored_prefill`, `mixed`, `resume`, `vision`,
 `diffusion_encode`, `diffusion_decode`, any graph with non-empty
 `output_bindings`, and state operations drain the window before replay. Among stop constraints, only device
 grammar enforcement requires an empty window; host string and token-sequence

@@ -741,3 +741,19 @@ fn diffusion_denoise_trailing_barrier_chains_only_behind_non_barrier_denoise() {
     assert!(can_submit_pending_step(&pending, 1, false, true, &manifest));
     assert!(can_submit_pending_step(&pending, 2, false, false, &manifest));
 }
+
+#[test]
+fn single_flag_step_barriers_maps_grammar_non_pipelining_and_oob_graphs() {
+    let manifest = manifest();
+    // Pipelining graphs (Decode=0, Prefill=1, DiffusionDenoise=3) follow grammar directly.
+    for graph in [0, 1, 3] {
+        assert_eq!(single_flag_step_barriers(&manifest, graph, false), (false, false));
+        assert_eq!(single_flag_step_barriers(&manifest, graph, true), (true, true));
+    }
+    // Non-pipelining graphs (TerminalPrefill=2, output_bindings=4) and out-of-range indices
+    // require an empty queue even when grammar is false.
+    for graph in [2, 4, 99] {
+        assert_eq!(single_flag_step_barriers(&manifest, graph, false), (true, false));
+        assert_eq!(single_flag_step_barriers(&manifest, graph, true), (true, true));
+    }
+}

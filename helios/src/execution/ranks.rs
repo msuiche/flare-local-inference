@@ -36,11 +36,8 @@ impl RankExecutorInner {
             Self::Local(executor) => {
                 executor.submit_step(graph, uploads, requires_empty_queue, blocks_following)
             }
-            // Multi-process / cross-node socket ranks (`RankPeers::Processes`) retain the
-            // single-flag wire protocol and conservatively drain the queue before any
-            // `blocks_following` step.
             Self::Parallel(executor) => {
-                executor.submit(graph, uploads, requires_empty_queue || blocks_following)
+                executor.submit_step(graph, uploads, requires_empty_queue, blocks_following)
             }
             Self::Threaded(executor) => {
                 executor.submit_step(graph, uploads, requires_empty_queue, blocks_following)
@@ -102,7 +99,7 @@ impl RankExecutorInner {
                 executor.can_submit_step(graph, requires_empty_queue, blocks_following)
             }
             Self::Parallel(executor) => {
-                executor.can_submit(requires_empty_queue || blocks_following)
+                executor.can_submit_step(graph, requires_empty_queue, blocks_following)
             }
             Self::Threaded(executor) => {
                 executor.can_submit_step(graph, requires_empty_queue, blocks_following)

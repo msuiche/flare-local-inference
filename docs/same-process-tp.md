@@ -91,9 +91,11 @@ Non-terminal `Prefill` pipelines when `plan_requires_feedback`
 setting `requires_empty_queue = false` (`plan_requires_empty_queue = false`) so they may chain
 behind a committed non-feedback `Prefill` frame when no grammar constraint, active age-priced
 stream, prompt-logprobs barrier, already-armed checkpoint capture, completion input, stale/probe
-cost, or other barrier is active. All other blocking operations require an empty window, and
-multi-process `RankPeers::Processes` (`TensorParallelExecutor`) conservatively drains the window
-whenever either `requires_empty_queue` or `blocks_following` is set.
+cost, or other barrier is active. All other blocking operations require an empty window;
+single-rank `GraphExecutor`, same-process `ThreadedExecutor`, and multi-process
+`RankPeers::Processes` (`TensorParallelExecutor`) all enforce the same split
+`(requires_empty_queue, blocks_following)` rules via `can_submit_pending_step` and
+`step_requires_empty_queue`.
 
 ## 4. Execution modes and preparation diagnostics
 

@@ -351,7 +351,7 @@ fn prepare_packets_preserve_large_and_partial_uploads_on_both_transports() {
     manifest.graphs[0].input_bindings[2].nbytes = buffer.nbytes;
     manifest.input_frame_bytes = 16 + buffer.nbytes;
     manifest.validate().unwrap();
-    assert_eq!(u64::from_le_bytes(layout(&manifest)[..8].try_into().unwrap()), 10);
+    assert_eq!(u64::from_le_bytes(layout(&manifest)[..8].try_into().unwrap()), 11);
     for (sender, receiver) in [crate::execution::rank_stream::test_pair().unwrap(),
                                (client.into(), server.into())] {
         let mut sender = Channel::new(sender).unwrap();
@@ -364,7 +364,7 @@ fn prepare_packets_preserve_large_and_partial_uploads_on_both_transports() {
                             buffer: "tokens", offset: 8 + index * 80 * 1024 * 1024 / parts, bytes,
                         }).collect();
                     let mut packets = 0;
-                    wire::prepare(&manifest, Fence(7), 0, true, &uploads, |tag, data| {
+                    wire::prepare_into(&mut Vec::new(), &manifest, Fence(7), 0, true, true, &uploads, |tag, data| {
                         assert!(data.len() <= 64 * 1024 * 1024);
                         assert_eq!(tag, if packets == 0 { PREPARE_MORE } else { PREPARE });
                         packets += 1;
@@ -374,9 +374,12 @@ fn prepare_packets_preserve_large_and_partial_uploads_on_both_transports() {
                     sender.send(DRAIN, &[]).unwrap();
                 });
                 let (tag, packet) = receiver.wait(false).unwrap();
-                let (fence, graph, grammar, owned) =
+                let (fence, graph, requires_empty_queue, blocks_following, owned) =
                     receive_prepare(&mut receiver, &manifest, tag, packet).unwrap();
-                assert_eq!((fence, graph, grammar), (Fence(7), 0, true));
+                assert_eq!(
+                    (fence, graph, requires_empty_queue, blocks_following),
+                    (Fence(7), 0, true, true)
+                );
                 assert_eq!(owned.len(), 1);
                 let mut offset = 8;
                 for upload in &owned {
@@ -406,16 +409,62 @@ fn small_prepare_preserves_one_packet_and_upload_extents() {
     let (sender, receiver) = crate::execution::rank_stream::test_pair().unwrap();
     let mut sender = Channel::new(sender).unwrap();
     let mut receiver = Channel::new(receiver).unwrap();
-    wire::prepare(&manifest, Fence(3), 0, false, &input, |tag, data| {
+    wire::prepare_into(&mut Vec::new(), &manifest, Fence(3), 0, false, false, &input, |tag, data| {
         assert_eq!(tag, PREPARE);
         sender.send(tag, data)
     }).unwrap();
     let (tag, packet) = receiver.wait(false).unwrap();
-    let (fence, graph, grammar, owned) = receive_prepare(&mut receiver, &manifest, tag, packet).unwrap();
-    assert_eq!((fence, graph, grammar), (Fence(3), 0, false));
+    let (fence, graph, requires_empty_queue, blocks_following, owned) =
+        receive_prepare(&mut receiver, &manifest, tag, packet).unwrap();
+    assert_eq!(
+        (fence, graph, requires_empty_queue, blocks_following),
+        (Fence(3), 0, false, false)
+    );
     assert_eq!(owned.len(), 1);
     assert_eq!(owned[0].offset, 8);
     assert_eq!(owned[0].bytes, bytes);
+}
+
+#[test]
+fn prepare_step_flags_roundtrip_all_combinations() {
+    let manifest = super::super::tests::manifest();
+    let (sender, receiver) = crate::execution::rank_stream::test_pair().unwrap();
+    let mut sender = Channel::new(sender).unwrap();
+    let mut receiver = Channel::new(receiver).unwrap();
+    let mut packet = Vec::new();
+    for (index, (req_empty, blocks_following)) in [
+        (false, false),
+        (false, true),
+        (true, false),
+        (true, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let fence = Fence(index as u64 + 1);
+        wire::prepare_into(
+            &mut packet,
+            &manifest,
+            fence,
+            0,
+            req_empty,
+            blocks_following,
+            &[],
+            |tag, data| {
+                assert_eq!(tag, PREPARE);
+                sender.send(tag, data)
+            },
+        )
+        .unwrap();
+        let (tag, bytes) = receiver.wait(false).unwrap();
+        let (got_fence, got_graph, got_req_empty, got_blocks, owned) =
+            receive_prepare(&mut receiver, &manifest, tag, bytes).unwrap();
+        assert_eq!(
+            (got_fence, got_graph, got_req_empty, got_blocks),
+            (fence, 0, req_empty, blocks_following)
+        );
+        assert!(owned.is_empty());
+    }
 }
 
 #[test]
@@ -433,7 +482,9 @@ fn prepare_continuations_reject_identity_changes_wrong_tags_and_frame_overflow()
         (PREPARE, packet(8, 0, 0, 8), "identity differs"),
         (PREPARE, packet(7, 1, 0, 8), "identity differs"),
         (PREPARE, packet(7, 0, 1, 8), "identity differs"),
-        (PREPARE, packet(7, 0, 2, 8), "invalid grammar"),
+        (PREPARE, packet(7, 0, 2, 8), "identity differs"),
+        (PREPARE, packet(7, 0, 3, 8), "identity differs"),
+        (PREPARE, packet(7, 0, 4, 8), "invalid step barrier flags"),
         (COMMIT, vec![], "expected rank prepare"),
         (PREPARE, packet(7, 0, 0, 32), "input-frame extent"),
     ] {
@@ -669,7 +720,7 @@ fn logprob_uploads_budget_count_and_prefix_wire_bytes_separately() {
     let manifest = super::super::tests::with_logprobs(crate::execution::MAX_LOGPROB_TOKEN_IDS);
     let measure = |uploads: &[Upload<'_>]| {
         let mut size = 0;
-        wire::prepare(&manifest, Fence(1), 0, false, uploads, |_, bytes| {
+        wire::prepare_into(&mut Vec::new(), &manifest, Fence(1), 0, false, false, uploads, |_, bytes| {
             size += bytes.len();
             Ok(())
         })
@@ -713,7 +764,7 @@ fn two_frame_window_retains_preparing_and_unconsumed_completions() {
     let mut manifest = crate::execution::tests::manifest();
     manifest.graphs[0].kind = crate::execution::GraphKind::Decode;
     let frame = |sequence| Pending {
-        fence: Fence(sequence), graph: 0, grammar: false, uploads: Vec::new(),
+        fence: Fence(sequence), graph: 0, requires_empty_queue: false, blocks_following: false, uploads: Vec::new(),
         dispatched: Instant::now(), committed: false, queued: sequence > 1,
         ready: vec![false; 3], completions: (0..4).map(|_| None).collect(),
     };
@@ -929,7 +980,7 @@ fn receive_prepare_coalesces_split_uploads_across_64mib_packet_boundaries() {
         receive_prepare(&mut rx, &rx_manifest, tag, bytes).unwrap()
     });
     let mut packet_count = 0usize;
-    wire::prepare(&manifest, Fence(1), 0, false, &uploads, |tag, packet| {
+    wire::prepare_into(&mut Vec::new(), &manifest, Fence(1), 0, false, false, &uploads, |tag, packet| {
         packet_count += 1;
         tx.send(tag, packet)
     })
@@ -939,8 +990,11 @@ fn receive_prepare_coalesces_split_uploads_across_64mib_packet_boundaries() {
         "test must split uploads across multiple prepare packets"
     );
 
-    let (fence, graph, grammar, received) = receiver.join().unwrap();
-    assert_eq!((fence, graph, grammar), (Fence(1), 0, false));
+    let (fence, graph, requires_empty_queue, blocks_following, received) = receiver.join().unwrap();
+    assert_eq!(
+        (fence, graph, requires_empty_queue, blocks_following),
+        (Fence(1), 0, false, false)
+    );
     let received_hashes: Vec<_> = received
         .iter()
         .filter(|u| u.buffer == "engram_hashes")
@@ -1045,7 +1099,7 @@ mod coordinator_tests {
     struct FakeParallelEngine {
         manifest: ExecutionManifest,
         next_fence: u64,
-        in_flight: VecDeque<(Fence, usize)>,
+        in_flight: VecDeque<(Fence, usize, bool)>,
         release_fence: Arc<AtomicU64>,
         trace: Arc<FakeTrace>,
         on_submit: Option<SubmitHook>,
@@ -1141,42 +1195,95 @@ mod coordinator_tests {
             false
         }
         fn can_submit(&self, grammar: bool) -> bool {
-            !self.closed && (self.in_flight.len() < 2 && (!grammar || self.in_flight.is_empty()))
+            !self.closed
+                && self.in_flight.len() < 2
+                && !self.in_flight.iter().any(|&(_, _, blocks)| blocks)
+                && (!grammar || self.in_flight.is_empty())
+        }
+        fn can_submit_step(
+            &self,
+            graph: usize,
+            requires_empty_queue: bool,
+            blocks_following: bool,
+        ) -> bool {
+            let Some(descriptor) = self.manifest.graphs.get(graph) else {
+                return false;
+            };
+            let (requires_empty_queue, blocks_following) = protocol::effective_step_barriers(
+                descriptor,
+                requires_empty_queue,
+                blocks_following,
+            );
+            let pending_matches_predecessor =
+                protocol::trailing_barrier_predecessor(descriptor.kind).is_some_and(|pred| {
+                    self.in_flight
+                        .iter()
+                        .all(|&(_, g, blocks)| !blocks && self.manifest.graphs[g].kind == pred)
+                });
+            let must_be_empty = protocol::step_requires_empty_queue(
+                descriptor.kind,
+                requires_empty_queue,
+                blocks_following,
+                pending_matches_predecessor,
+            );
+            !self.closed
+                && self.in_flight.len() < 2
+                && !self.in_flight.iter().any(|&(_, _, blocks)| blocks)
+                && (!must_be_empty || self.in_flight.is_empty())
         }
         fn next_fence(&self) -> Result<Fence> {
             Ok(Fence(self.next_fence))
         }
-        fn validate_submission(
+        fn validate_submission_step(
             &mut self,
-            _graph: usize,
+            graph: usize,
             _uploads: &[Upload<'_>],
-            grammar: bool,
+            requires_empty_queue: bool,
+            blocks_following: bool,
         ) -> Result<Option<Fence>> {
-            if !self.can_submit(grammar) {
+            if graph >= self.manifest.graphs.len() {
+                return Err(Error::execution(
+                    crate::ExecutionError::Upload,
+                    "graph index out of range",
+                ));
+            }
+            if !self.can_submit_step(graph, requires_empty_queue, blocks_following) {
                 return Ok(None);
             }
             Ok(Some(Fence(self.next_fence)))
         }
-        fn submit(
+        fn submit_step(
             &mut self,
             graph: usize,
             _uploads: &[Upload<'_>],
-            grammar: bool,
+            requires_empty_queue: bool,
+            blocks_following: bool,
         ) -> Result<Option<Fence>> {
-            if !self.can_submit(grammar) {
+            if graph >= self.manifest.graphs.len() {
+                return Err(Error::execution(
+                    crate::ExecutionError::Upload,
+                    "graph index out of range",
+                ));
+            }
+            if !self.can_submit_step(graph, requires_empty_queue, blocks_following) {
                 return Ok(None);
             }
+            let (_, blocks_following) = protocol::effective_step_barriers(
+                &self.manifest.graphs[graph],
+                requires_empty_queue,
+                blocks_following,
+            );
             let fence = Fence(self.next_fence);
             if let Some(hook) = &mut self.on_submit {
                 hook(fence, graph)?;
             }
             self.next_fence += 1;
-            self.in_flight.push_back((fence, graph));
+            self.in_flight.push_back((fence, graph, blocks_following));
             self.trace.submitted.lock().unwrap().push(fence);
             Ok(Some(fence))
         }
         fn poll(&mut self) -> Result<Option<FrameCompletion>> {
-            let Some(&(fence, graph)) = self.in_flight.front() else {
+            let Some(&(fence, graph, _)) = self.in_flight.front() else {
                 return Ok(None);
             };
             if self.release_fence.load(Ordering::Acquire) < fence.0 {
@@ -1261,24 +1368,41 @@ mod coordinator_tests {
         fn can_submit(&self, grammar: bool) -> bool {
             self.inner.can_submit(grammar)
         }
+        fn can_submit_step(
+            &self,
+            graph: usize,
+            requires_empty_queue: bool,
+            blocks_following: bool,
+        ) -> bool {
+            self.inner
+                .can_submit_step(graph, requires_empty_queue, blocks_following)
+        }
         fn next_fence(&self) -> Result<Fence> {
             self.inner.next_fence()
         }
-        fn validate_submission(
+        fn validate_submission_step(
             &mut self,
             graph: usize,
             uploads: &[Upload<'_>],
-            grammar: bool,
+            requires_empty_queue: bool,
+            blocks_following: bool,
         ) -> Result<Option<Fence>> {
-            self.inner.validate_submission(graph, uploads, grammar)
+            self.inner.validate_submission_step(
+                graph,
+                uploads,
+                requires_empty_queue,
+                blocks_following,
+            )
         }
-        fn submit(
+        fn submit_step(
             &mut self,
             graph: usize,
             uploads: &[Upload<'_>],
-            grammar: bool,
+            requires_empty_queue: bool,
+            blocks_following: bool,
         ) -> Result<Option<Fence>> {
-            self.inner.submit(graph, uploads, grammar)
+            self.inner
+                .submit_step(graph, uploads, requires_empty_queue, blocks_following)
         }
         fn poll(&mut self) -> Result<Option<FrameCompletion>> {
             self.inner.poll()
@@ -2366,7 +2490,7 @@ mod handoff_perf_tests {
     struct MockInFlight {
         fence: Fence,
         graph: usize,
-        grammar: bool,
+        blocks_following: bool,
         dispatched: Instant,
         ready_at: Instant,
     }
@@ -2409,19 +2533,52 @@ mod handoff_perf_tests {
         fn can_submit(&self, grammar: bool) -> bool {
             !self.closed
                 && self.pending.len() < 2
-                && !self.pending.iter().any(|frame| frame.grammar)
+                && !self.pending.iter().any(|frame| frame.blocks_following)
                 && (!grammar || self.pending.is_empty())
+        }
+
+        fn can_submit_step(
+            &self,
+            graph: usize,
+            requires_empty_queue: bool,
+            blocks_following: bool,
+        ) -> bool {
+            let Some(descriptor) = self.manifest.graphs.get(graph) else {
+                return false;
+            };
+            let (requires_empty_queue, blocks_following) = protocol::effective_step_barriers(
+                descriptor,
+                requires_empty_queue,
+                blocks_following,
+            );
+            let pending_matches_predecessor =
+                protocol::trailing_barrier_predecessor(descriptor.kind).is_some_and(|pred| {
+                    self.pending.iter().all(|frame| {
+                        !frame.blocks_following && self.manifest.graphs[frame.graph].kind == pred
+                    })
+                });
+            let must_be_empty = protocol::step_requires_empty_queue(
+                descriptor.kind,
+                requires_empty_queue,
+                blocks_following,
+                pending_matches_predecessor,
+            );
+            !self.closed
+                && self.pending.len() < 2
+                && !self.pending.iter().any(|frame| frame.blocks_following)
+                && (!must_be_empty || self.pending.is_empty())
         }
 
         fn next_fence(&self) -> Result<Fence> {
             Ok(Fence(self.next_sequence))
         }
 
-        fn validate_submission(
+        fn validate_submission_step(
             &mut self,
             graph: usize,
             _uploads: &[Upload<'_>],
-            grammar: bool,
+            requires_empty_queue: bool,
+            blocks_following: bool,
         ) -> Result<Option<Fence>> {
             if let Some(message) = &self.fail_on_validate {
                 return Err(invalid(message.clone()));
@@ -2429,21 +2586,33 @@ mod handoff_perf_tests {
             if graph >= self.manifest.graphs.len() {
                 return Err(invalid("mock graph index out of range"));
             }
-            if !self.can_submit(grammar) {
+            if !self.can_submit_step(graph, requires_empty_queue, blocks_following) {
                 return Ok(None);
             }
             Ok(Some(Fence(self.next_sequence)))
         }
 
-        fn submit(
+        fn submit_step(
             &mut self,
             graph: usize,
             uploads: &[Upload<'_>],
-            grammar: bool,
+            requires_empty_queue: bool,
+            blocks_following: bool,
         ) -> Result<Option<Fence>> {
-            let Some(fence) = self.validate_submission(graph, uploads, grammar)? else {
+            let Some(fence) = self.validate_submission_step(
+                graph,
+                uploads,
+                requires_empty_queue,
+                blocks_following,
+            )?
+            else {
                 return Ok(None);
             };
+            let (_, blocks_following) = protocol::effective_step_barriers(
+                &self.manifest.graphs[graph],
+                requires_empty_queue,
+                blocks_following,
+            );
             let now = Instant::now();
             let start = self
                 .pending
@@ -2453,7 +2622,7 @@ mod handoff_perf_tests {
             self.pending.push_back(MockInFlight {
                 fence,
                 graph,
-                grammar,
+                blocks_following,
                 dispatched: now,
                 ready_at: start + self.frame_duration,
             });
@@ -2980,7 +3149,7 @@ mod handoff_perf_tests {
             offset: 0,
             bytes: &step_bytes,
         }];
-        wire::prepare(&manifest, Fence(1), 0, false, &uploads, |tag, data| {
+        wire::prepare_into(&mut Vec::new(), &manifest, Fence(1), 0, false, false, &uploads, |tag, data| {
             chan.send(tag, data)
         })
         .unwrap();
