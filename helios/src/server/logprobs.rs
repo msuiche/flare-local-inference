@@ -13,6 +13,16 @@ pub(super) struct Formatted {
     pub offset: usize,
 }
 
+const NONFINITE_LOGPROB_SENTINEL: f32 = -9999.0;
+
+fn finite_logprob(lp: f32) -> f32 {
+    if lp.is_finite() {
+        lp
+    } else {
+        NONFINITE_LOGPROB_SENTINEL
+    }
+}
+
 pub(super) fn format(
     entry: &super::token_spans::ReturnedLogprob,
     options: &super::inference::LogprobOptions,
@@ -20,8 +30,12 @@ pub(super) fn format(
 ) -> Result<Formatted> {
     let token = |id: u32, logprob: f32| -> Result<Value> {
         let bytes = frontend.token_bytes(id)?;
-        Ok(json!({"token":if options.token_ids { format!("token_id:{id}") }
-            else { String::from_utf8_lossy(bytes).into_owned() }, "logprob":logprob, "bytes":bytes}))
+        Ok(json!({
+            "token": if options.token_ids { format!("token_id:{id}") }
+                else { String::from_utf8_lossy(bytes).into_owned() },
+            "logprob": finite_logprob(logprob),
+            "bytes": bytes,
+        }))
     };
     let mut value = token(entry.value.token, entry.value.logprob)?;
     let top = if options.ids.is_empty() {
@@ -72,7 +86,6 @@ pub(super) fn prompt(
         Ok(String::from_utf8_lossy(frontend.token_bytes(id)?).into_owned())
     };
     let displayed = |id, decoded: &str| if token_ids { format!("token_id:{id}") } else { decoded.to_owned() };
-    let number = |lp: f32| if lp.is_finite() { lp } else { -9999. };
     for (&token, value) in tokens.iter().zip(values) {
         let decoded = if value.is_none() { text(token).unwrap_or_default() } else { text(token)? };
         let shown = displayed(token, &decoded);
@@ -97,16 +110,16 @@ pub(super) fn prompt(
                 rank = index + 1;
             }
             let decoded = text(id)?;
-            dictionary.insert(id.to_string(), json!({"logprob":number(lp),"rank":rank,"decoded_token":decoded}));
+            dictionary.insert(id.to_string(), json!({"logprob":finite_logprob(lp),"rank":rank,"decoded_token":decoded}));
             if echo {
-                legacy.entry(displayed(id, &decoded)).or_insert_with(|| json!(number(lp)));
+                legacy.entry(displayed(id, &decoded)).or_insert_with(|| json!(finite_logprob(lp)));
             }
         }
-        dictionary.insert(token.to_string(), json!({"logprob":number(value.value.logprob),"rank":value.rank,"decoded_token":decoded}));
+        dictionary.insert(token.to_string(), json!({"logprob":finite_logprob(value.value.logprob),"rank":value.rank,"decoded_token":decoded}));
         dictionaries.push(Value::Object(dictionary));
         if echo {
-            legacy.entry(shown).or_insert_with(|| json!(number(value.value.logprob)));
-            probabilities.push(json!(number(value.value.logprob)));
+            legacy.entry(shown).or_insert_with(|| json!(finite_logprob(value.value.logprob)));
+            probabilities.push(json!(finite_logprob(value.value.logprob)));
             alternatives.push(Value::Object(legacy));
         }
     }
@@ -514,6 +527,120 @@ mod tests {
                 assert_eq!(available, token_text.as_bytes());
                 assert_eq!(consumed, available.len());
                 assert_eq!(loader_missing, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn nonfinite_logprobs_serialize_as_sentinel_across_protocols() {
+        let frontend = Arc::new(crate::server::output::tests::frontend(&["alpha", "beta", "gamma"]));
+        let mk = |token, logprob, top, offset| super::super::token_spans::ReturnedLogprob {
+            value: TokenLogprobs { token, logprob, top },
+            start: offset, text_offset: offset, silent: false,
+        };
+        let samples = [
+            mk(0, f32::NEG_INFINITY, vec![(0, -0.5), (1, f32::NEG_INFINITY)], 0),
+            mk(1, 0.0, vec![(0, -12.34), (1, -0.0)], 5),
+            mk(0, f32::NAN, vec![(1, f32::INFINITY)], 9),
+        ];
+        for options in [
+            LogprobOptions { top: 2, token_ids: false, ids: vec![] },
+            LogprobOptions { top: 0, token_ids: false, ids: vec![0, 1] },
+        ] {
+            let formatted: Vec<_> = samples.iter()
+                .map(|s| format(s, &options, &frontend).unwrap()).collect();
+            let chat_v = chat(&formatted);
+            let legacy_v = legacy(&formatted);
+            assert!(!serde_json::to_string(&chat_v).unwrap().contains("null"));
+            assert!(!serde_json::to_string(&legacy_v).unwrap().contains("null"));
+            assert_eq!(chat_v["content"][0]["logprob"], json!(-9999.0_f32));
+            assert_eq!(chat_v["content"][0]["top_logprobs"][0]["logprob"], json!(-0.5_f32));
+            assert_eq!(chat_v["content"][0]["top_logprobs"][1]["logprob"], json!(-9999.0_f32));
+            assert_eq!(chat_v["content"][1]["logprob"], json!(0.0_f32));
+            assert_eq!(chat_v["content"][1]["top_logprobs"][0]["logprob"], json!(-12.34_f32));
+            assert_eq!(chat_v["content"][1]["top_logprobs"][1]["logprob"], json!(-0.0_f32));
+            assert_eq!(chat_v["content"][2]["logprob"], json!(-9999.0_f32));
+            assert_eq!(chat_v["content"][2]["top_logprobs"][0]["logprob"], json!(-9999.0_f32));
+            assert_eq!(legacy_v["token_logprobs"], json!([-9999.0_f32, 0.0_f32, -9999.0_f32]));
+            assert_eq!(legacy_v["top_logprobs"][0], json!({"alpha": -0.5_f32, "beta": -9999.0_f32}));
+            assert_eq!(legacy_v["top_logprobs"][1], json!({"alpha": -12.34_f32, "beta": -0.0_f32}));
+        }
+        let prompt_vals = [Some(crate::execution::PromptLogprobs {
+            value: TokenLogprobs {
+                token: 0,
+                logprob: f32::NEG_INFINITY,
+                top: vec![(1, f32::NAN), (2, f32::INFINITY)],
+            },
+            rank: 3,
+        })];
+        let (dict, echo_legacy) = prompt(&[0], &prompt_vals, 2, false, &frontend, &mut 0, true).unwrap();
+        assert!(!serde_json::to_string(&dict).unwrap().contains("null"));
+        assert!(!serde_json::to_string(&echo_legacy).unwrap().contains("null"));
+        assert_eq!(dict[0]["0"]["logprob"], json!(-9999.0_f32));
+        assert_eq!(dict[0]["1"]["logprob"], json!(-9999.0_f32));
+        assert_eq!(dict[0]["2"]["logprob"], json!(-9999.0_f32));
+        assert_eq!(echo_legacy["token_logprobs"], json!([-9999.0_f32]));
+
+        let wire_opts = LogprobOptions { top: 2, token_ids: false, ids: vec![0, 1] };
+        let extract = |protocol, data: &Value| -> (Vec<Value>, Vec<Value>) {
+            match protocol {
+                Protocol::Chat => (
+                    data["choices"][0]["logprobs"]["content"].as_array().cloned().unwrap_or_default(),
+                    vec![],
+                ),
+                Protocol::Completions => (
+                    data["choices"][0]["logprobs"]["token_logprobs"].as_array().cloned().unwrap_or_default(),
+                    data["choices"][0]["logprobs"]["top_logprobs"].as_array().cloned().unwrap_or_default(),
+                ),
+                Protocol::Responses if data["type"] == "response.output_text.delta" => (
+                    data["logprobs"].as_array().cloned().unwrap_or_default(),
+                    vec![],
+                ),
+                Protocol::Responses => (
+                    data["output"][0]["content"][0]["logprobs"].as_array().cloned().unwrap_or_default(),
+                    vec![],
+                ),
+                Protocol::Messages => unreachable!(),
+            }
+        };
+        for protocol in [Protocol::Chat, Protocol::Completions, Protocol::Responses] {
+            for streaming in [false, true] {
+                let mut decoder = Decoder::<OutputPipeline>::new(
+                    &frontend, &[], (protocol == Protocol::Responses).then(|| config(false)),
+                );
+                decoder.track_logprobs(&frontend, protocol == Protocol::Responses);
+                let mut enc = encoder(protocol, frontend.clone(), streaming);
+                enc.set_logprobs(Some(wire_opts.clone()), frontend.clone(), streaming);
+                let (mut entries, mut tops) = (vec![], vec![]);
+                for s in &samples[..2] {
+                    for frame in enc.apply(0, decoder.push_logprob(s.value.clone()).unwrap()).unwrap() {
+                        let (e, t) = extract(protocol, &frame.data);
+                        entries.extend(e);
+                        tops.extend(t);
+                    }
+                }
+                for frame in enc.apply(0, decoder.finish(Termination::OutputLimit).unwrap()).unwrap() {
+                    let (e, t) = extract(protocol, &frame.data);
+                    entries.extend(e);
+                    tops.extend(t);
+                }
+                enc.finish(0, Termination::OutputLimit, 2, 0, None).unwrap();
+                if !streaming {
+                    (entries, tops) = extract(protocol, &enc.response());
+                }
+                assert!(!serde_json::to_string(&entries).unwrap().contains("null"));
+                assert!(!serde_json::to_string(&tops).unwrap().contains("null"));
+                if protocol == Protocol::Completions {
+                    assert_eq!(json!(entries), json!([-9999.0_f32, 0.0_f32]));
+                    assert_eq!(tops[0]["beta"], json!(-9999.0_f32));
+                    assert_eq!(tops[1]["alpha"], json!(-12.34_f32));
+                } else {
+                    assert_eq!(entries.len(), 2);
+                    assert_eq!(entries[0]["logprob"], json!(-9999.0_f32));
+                    assert_eq!(entries[0]["top_logprobs"][1]["logprob"], json!(-9999.0_f32));
+                    assert_eq!(entries[1]["logprob"], json!(0.0_f32));
+                    assert_eq!(entries[1]["top_logprobs"][0]["logprob"], json!(-12.34_f32));
+                }
             }
         }
     }

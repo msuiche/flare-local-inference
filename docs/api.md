@@ -49,10 +49,10 @@ in subsequent turns.
 
 Logprobs report raw full-vocabulary `logit(token) - logsumexp(logits)` in FP32
 before temperature, penalties, grammar masks, or filters (using the target
-distribution at each committed speculative position). The chosen token is
-always included; natural alternatives sort by decreasing logprob, then
-increasing token ID. Cores provide up to 20 alternatives (`flare.max_top_logprobs`;
-requesting more returns HTTP 400).
+distribution at each committed speculative position; non-finite values serialize
+as `-9999.0`). The chosen token is always included; natural alternatives sort by
+decreasing logprob, then increasing token ID. Cores provide up to 20
+alternatives (`flare.max_top_logprobs`; requesting more returns HTTP 400).
 
 - **Chat Completions.** `logprobs: true`, optional `top_logprobs: 0..20`
   (positive requires `logprobs: true`). One entry per returned generated token
