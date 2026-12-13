@@ -382,7 +382,13 @@ struct HttpState {
     last_activity_ms: AtomicU64,
     shutdown_tx: watch::Sender<bool>,
     admin_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Shared in-flight auto-wake handle so concurrent callers coalesce onto one
+    /// detached wake task and cancelling any caller never drops admission restoration.
+    in_flight_wake: Mutex<Option<AutoWakeReceiver>>,
 }
+
+type AutoWakeResult = std::result::Result<(), (StatusCode, String)>;
+type AutoWakeReceiver = watch::Receiver<Option<AutoWakeResult>>;
 /// Distinguishes one server start from another; the standard hasher's keys are random.
 fn run_id() -> u64 {
     use std::hash::BuildHasher;
@@ -660,6 +666,7 @@ impl Server {
             last_activity_ms: AtomicU64::new(0),
             shutdown_tx: shutdown_watch_tx,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_wake: Mutex::new(None),
         });
         let server_state = state.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
@@ -1104,14 +1111,47 @@ async fn wait_for_ingress_drain(state: &HttpState, timeout: Duration) -> bool {
 
 fn restore_sleep_paused_admission(state: &HttpState) {
     let mut accepting = state.accepting.lock().unwrap_or_else(|e| e.into_inner());
+    if state.runtime.sleep_or_transitioning() {
+        return;
+    }
     if state
         .sleep_paused_admission
         .swap(false, Ordering::AcqRel)
         && state.runtime.healthy()
         && !state.ingress_slots.is_closed()
-        && !state.runtime.sleep_or_transitioning()
     {
         *accepting = true;
+    }
+}
+
+struct RestoreAdmissionOnDrop {
+    state: Arc<HttpState>,
+    armed: bool,
+}
+
+impl Drop for RestoreAdmissionOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            restore_sleep_paused_admission(&self.state);
+        }
+    }
+}
+
+async fn execute_wake_locked(
+    state: &Arc<HttpState>,
+) -> std::result::Result<WakeReport, (StatusCode, String)> {
+    let runtime = state.runtime.clone();
+    match tokio::task::spawn_blocking(move || runtime.wake_up()).await {
+        Ok(Ok(report)) => {
+            state.touch_activity();
+            restore_sleep_paused_admission(state);
+            Ok(report)
+        }
+        Ok(Err(err)) => Err((status(&err), err.to_string())),
+        Err(_) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "wake task panicked before completion".to_owned(),
+        )),
     }
 }
 
@@ -1134,29 +1174,61 @@ async fn sleep_handler(
         Ok(parsed) => parsed,
         Err(message) => return error(StatusCode::BAD_REQUEST, message),
     };
-    let _admin = state.admin_lock.lock().await;
+    let admin = state.admin_lock.clone().lock_owned().await;
+    if *state.shutdown_tx.borrow() || !state.runtime.healthy() {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "prepared model runtime is unavailable",
+        );
+    }
     if let Err(err) = state.runtime.validate_sleep(level) {
         return error(status(&err), err);
     }
     let started = Instant::now();
     let already_sleeping = state.runtime.sleep_status().is_sleeping;
+    let mut rollback_on_cancel = RestoreAdmissionOnDrop {
+        state: state.clone(),
+        armed: false,
+    };
     if !already_sleeping {
         let mut accepting = state.accepting.lock().unwrap_or_else(|e| e.into_inner());
         if *accepting {
             *accepting = false;
             state.sleep_paused_admission.store(true, Ordering::Release);
+            rollback_on_cancel.armed = true;
         }
     }
     if !already_sleeping && !wait_for_ingress_drain(&state, timeout).await {
-        restore_sleep_paused_admission(&state);
         return error(
             StatusCode::CONFLICT,
             "timed out waiting for active requests to finish before sleep",
         );
     }
+    // Native sleep is now starting and cannot be cancelled; transfer admin_lock
+    // and failure-rollback ownership into a detached task so client disconnect
+    // cannot drop admin_lock early or wedge admission on failure.
+    rollback_on_cancel.armed = false;
     let remaining = timeout.saturating_sub(started.elapsed()).max(Duration::from_secs(1));
-    let runtime = state.runtime.clone();
-    let result = tokio::task::spawn_blocking(move || runtime.sleep(level, remaining)).await;
+    let sleep_state = state.clone();
+    let result = tokio::spawn(async move {
+        let _admin = admin;
+        let runtime = sleep_state.runtime.clone();
+        match tokio::task::spawn_blocking(move || runtime.sleep(level, remaining)).await {
+            Ok(Ok(report)) => Ok(report),
+            Ok(Err(err)) => {
+                restore_sleep_paused_admission(&sleep_state);
+                Err((status(&err), err.to_string()))
+            }
+            Err(_) => {
+                restore_sleep_paused_admission(&sleep_state);
+                Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "sleep task panicked before completion".to_owned(),
+                ))
+            }
+        }
+    })
+    .await;
     match result {
         Ok(Ok(report)) => Json(json!({
             "is_sleeping": true,
@@ -1169,12 +1241,7 @@ async fn sleep_handler(
             "elapsed_ms": started.elapsed().as_millis() as u64,
         }))
         .into_response(),
-        Ok(Err(err)) => {
-            if !state.runtime.sleep_status().is_sleeping {
-                restore_sleep_paused_admission(&state);
-            }
-            error(status(&err), err)
-        }
+        Ok(Err((code, message))) => error(code, message),
         Err(_) => error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "sleep task panicked before completion",
@@ -1193,29 +1260,30 @@ async fn wake_up_handler(
             return error(StatusCode::BAD_REQUEST, format!("invalid JSON body: {err}"));
         }
     }
-    let _admin = state.admin_lock.lock().await;
-    if !state.runtime.healthy() {
-        return error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "prepared model runtime is unavailable",
-        );
-    }
-    let started = Instant::now();
-    let runtime = state.runtime.clone();
-    let result = tokio::task::spawn_blocking(move || runtime.wake_up()).await;
-    match result {
-        Ok(Ok(report)) => {
-            state.touch_activity();
-            restore_sleep_paused_admission(&state);
-            Json(json!({
-                "is_sleeping": false,
-                "level": Value::Null,
-                "restored_bytes": report.restored_bytes,
-                "elapsed_ms": started.elapsed().as_millis() as u64,
-            }))
-            .into_response()
+    let wake_state = state.clone();
+    let result = tokio::spawn(async move {
+        let _admin = wake_state.admin_lock.clone().lock_owned().await;
+        if *wake_state.shutdown_tx.borrow() || !wake_state.runtime.healthy() {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "prepared model runtime is unavailable".to_owned(),
+            ));
         }
-        Ok(Err(err)) => error(status(&err), err),
+        let started = Instant::now();
+        execute_wake_locked(&wake_state)
+            .await
+            .map(|report| (report, started.elapsed()))
+    })
+    .await;
+    match result {
+        Ok(Ok((report, elapsed))) => Json(json!({
+            "is_sleeping": false,
+            "level": Value::Null,
+            "restored_bytes": report.restored_bytes,
+            "elapsed_ms": elapsed.as_millis() as u64,
+        }))
+        .into_response(),
+        Ok(Err((code, message))) => error(code, message),
         Err(_) => error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "wake task panicked before completion",
@@ -1332,7 +1400,105 @@ async fn idle_sleep_loop(state: Arc<HttpState>, idle_timeout: Duration) {
     }
 }
 
-async fn wake_for_request(state: &Arc<HttpState>) -> std::result::Result<(), (StatusCode, String)> {
+struct ClearInFlightWake {
+    state: Arc<HttpState>,
+    cleared: bool,
+}
+
+impl ClearInFlightWake {
+    fn clear(&mut self) {
+        if !self.cleared {
+            self.cleared = true;
+            *self
+                .state
+                .in_flight_wake
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+}
+
+impl Drop for ClearInFlightWake {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+async fn run_detached_auto_wake(
+    state: &Arc<HttpState>,
+    clear_guard: &mut ClearInFlightWake,
+) -> AutoWakeResult {
+    let mut shutdown_rx = state.shutdown_tx.subscribe();
+    let admin = loop {
+        if *shutdown_rx.borrow() {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "prepared model runtime is unavailable".into(),
+            ));
+        }
+        tokio::select! {
+            guard = state.admin_lock.clone().lock_owned() => break guard,
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    return Err((
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "prepared model runtime is unavailable".into(),
+                    ));
+                }
+            }
+        }
+    };
+    let outcome = if *shutdown_rx.borrow() || !state.runtime.healthy() {
+        Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "prepared model runtime is unavailable".into(),
+        ))
+    } else if !state.runtime.sleep_or_transitioning() {
+        restore_sleep_paused_admission(state);
+        Ok(())
+    } else if !state.sleep_paused_admission.load(Ordering::Acquire) {
+        Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "HTTP admission is paused".into(),
+        ))
+    } else {
+        execute_wake_locked(state).await.map(|_| ())
+    };
+    // Clear the singleflight slot before releasing admin_lock so awakened waiters
+    // observe restored admission and an uncontended lock, while post-failure
+    // arrivals can initiate a fresh wake attempt.
+    clear_guard.clear();
+    drop(admin);
+    outcome
+}
+
+fn start_or_join_auto_wake(state: &Arc<HttpState>) -> AutoWakeReceiver {
+    let mut slot = state
+        .in_flight_wake
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(rx) = slot.as_ref() {
+        return rx.clone();
+    }
+    let (tx, rx) = watch::channel(None);
+    *slot = Some(rx.clone());
+    drop(slot);
+
+    let wake_state = state.clone();
+    tokio::spawn(async move {
+        let mut clear_guard = ClearInFlightWake {
+            state: wake_state.clone(),
+            cleared: false,
+        };
+        let outcome = run_detached_auto_wake(&wake_state, &mut clear_guard).await;
+        clear_guard.clear();
+        let _ = tx.send(Some(outcome));
+    });
+
+    rx
+}
+
+async fn wake_for_request(state: &Arc<HttpState>) -> AutoWakeResult {
     let mut shutdown_rx = state.shutdown_tx.subscribe();
     if *shutdown_rx.borrow() {
         return Err((
@@ -1340,43 +1506,32 @@ async fn wake_for_request(state: &Arc<HttpState>) -> std::result::Result<(), (St
             "prepared model runtime is unavailable".into(),
         ));
     }
-    let _admin = tokio::select! {
-        guard = state.admin_lock.lock() => guard,
-        _ = shutdown_rx.changed() => {
-            return Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                "prepared model runtime is unavailable".into(),
-            ));
+    let mut rx = start_or_join_auto_wake(state);
+    loop {
+        if let Some(outcome) = rx.borrow_and_update().clone() {
+            return outcome;
         }
-    };
-    if !state.runtime.healthy() {
-        return Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            "prepared model runtime is unavailable".into(),
-        ));
-    }
-    if !state.runtime.sleep_status().is_sleeping {
-        return Ok(());
-    }
-    if !state.sleep_paused_admission.load(Ordering::Acquire) {
-        return Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            "HTTP admission is paused".into(),
-        ));
-    }
-    let runtime = state.runtime.clone();
-    let result = tokio::task::spawn_blocking(move || runtime.wake_up()).await;
-    match result {
-        Ok(Ok(_report)) => {
-            state.touch_activity();
-            restore_sleep_paused_admission(state);
-            Ok(())
+        tokio::select! {
+            changed = rx.changed() => {
+                if let Some(outcome) = rx.borrow_and_update().clone() {
+                    return outcome;
+                }
+                if changed.is_err() {
+                    return Err((
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "wake task exited before completion".into(),
+                    ));
+                }
+            }
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    return Err((
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "prepared model runtime is unavailable".into(),
+                    ));
+                }
+            }
         }
-        Ok(Err(err)) => Err((status(&err), err.to_string())),
-        Err(_) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "wake task panicked before completion".into(),
-        )),
     }
 }
 
@@ -1623,26 +1778,40 @@ fn error(status: StatusCode, message: impl std::fmt::Display) -> Response {
         .into_response()
 }
 
-fn admit_generation(
-    state: &HttpState,
-) -> std::result::Result<Arc<OwnedSemaphorePermit>, (StatusCode, String)> {
+enum AdmitOutcome {
+    Admitted(Arc<OwnedSemaphorePermit>),
+    SleepPaused((StatusCode, String)),
+    Rejected((StatusCode, String)),
+}
+
+fn try_admit_generation(state: &HttpState) -> AdmitOutcome {
     if !state.runtime.healthy() {
-        return Err((
+        return AdmitOutcome::Rejected((
             StatusCode::SERVICE_UNAVAILABLE,
             "prepared model runtime is unavailable".into(),
         ));
     }
-    match acquire_ingress(&state.accepting, &state.ingress_slots) {
-        Ok(permit) => Ok(Arc::new(permit)),
-        Err(IngressRejection::Paused) => {
+    let result = acquire_ingress_checked(
+        &state.accepting,
+        &state.sleep_paused_admission,
+        &state.ingress_slots,
+    );
+    match result {
+        Ok(permit) => AdmitOutcome::Admitted(Arc::new(permit)),
+        Err((IngressRejection::Paused, sleep_paused)) => {
             let message = if state.runtime.sleep_status().is_sleeping {
                 "server is sleeping"
             } else {
                 "HTTP admission is paused"
             };
-            Err((StatusCode::SERVICE_UNAVAILABLE, message.into()))
+            let err = (StatusCode::SERVICE_UNAVAILABLE, message.into());
+            if sleep_paused {
+                AdmitOutcome::SleepPaused(err)
+            } else {
+                AdmitOutcome::Rejected(err)
+            }
         }
-        Err(IngressRejection::Full) => {
+        Err((IngressRejection::Full, _)) => {
             let mut message = format!(
                 "native HTTP admission is full: {} requests are active or queued",
                 state.ingress_capacity
@@ -1650,25 +1819,30 @@ fn admit_generation(
             if !state.capacity_hint.is_empty() {
                 message = format!("{message}; {}", state.capacity_hint);
             }
-            Err((StatusCode::TOO_MANY_REQUESTS, message))
+            AdmitOutcome::Rejected((StatusCode::TOO_MANY_REQUESTS, message))
         }
+    }
+}
+
+fn admit_generation(
+    state: &HttpState,
+) -> std::result::Result<Arc<OwnedSemaphorePermit>, (StatusCode, String)> {
+    match try_admit_generation(state) {
+        AdmitOutcome::Admitted(permit) => Ok(permit),
+        AdmitOutcome::SleepPaused(err) | AdmitOutcome::Rejected(err) => Err(err),
     }
 }
 
 async fn admit_generation_with_wake(
     state: &Arc<HttpState>,
 ) -> std::result::Result<Arc<OwnedSemaphorePermit>, (StatusCode, String)> {
-    let permit = match admit_generation(state) {
-        Ok(permit) => permit,
-        Err((StatusCode::SERVICE_UNAVAILABLE, _))
-            if state.wake_on_request
-                && state.sleep_paused_admission.load(Ordering::Acquire)
-                && state.runtime.healthy() =>
-        {
+    let permit = match try_admit_generation(state) {
+        AdmitOutcome::Admitted(permit) => permit,
+        AdmitOutcome::SleepPaused(_) if state.wake_on_request && state.runtime.healthy() => {
             wake_for_request(state).await?;
             admit_generation(state)?
         }
-        Err(err) => return Err(err),
+        AdmitOutcome::SleepPaused(err) | AdmitOutcome::Rejected(err) => return Err(err),
     };
     state.touch_activity();
     Ok(permit)
@@ -1695,10 +1869,30 @@ enum IngressRejection { Paused, Full }
 #[derive(Clone, Copy)]
 struct AdmittedAt(Instant);
 
-fn acquire_ingress(accepting: &Mutex<bool>, slots: &Arc<Semaphore>) -> std::result::Result<OwnedSemaphorePermit, IngressRejection> {
+fn acquire_ingress_checked(
+    accepting: &Mutex<bool>,
+    sleep_paused_admission: &AtomicBool,
+    slots: &Arc<Semaphore>,
+) -> std::result::Result<OwnedSemaphorePermit, (IngressRejection, bool)> {
     let accepting = accepting.lock().unwrap_or_else(|e| e.into_inner());
-    if !*accepting { return Err(IngressRejection::Paused); }
-    slots.clone().try_acquire_owned().map_err(|_| IngressRejection::Full)
+    if !*accepting {
+        return Err((
+            IngressRejection::Paused,
+            sleep_paused_admission.load(Ordering::Acquire),
+        ));
+    }
+    slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| (IngressRejection::Full, false))
+}
+
+#[cfg(test)]
+fn acquire_ingress(
+    accepting: &Mutex<bool>,
+    slots: &Arc<Semaphore>,
+) -> std::result::Result<OwnedSemaphorePermit, IngressRejection> {
+    acquire_ingress_checked(accepting, &AtomicBool::new(false), slots).map_err(|(err, _)| err)
 }
 
 #[cfg(test)]

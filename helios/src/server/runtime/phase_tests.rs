@@ -5114,6 +5114,7 @@ fn http_state_for(
         frontend_slots: Arc::new(Semaphore::new(1)),
         ingress_slots: Arc::new(Semaphore::new(4)),
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+        in_flight_wake: Mutex::new(None),
         max_body_bytes: 65536,
         frontend_capacity: 1,
         ingress_capacity: 4,
@@ -15175,6 +15176,7 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
         frontend_slots: Arc::new(Semaphore::new(1)),
         ingress_slots: Arc::new(Semaphore::new(4)),
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+        in_flight_wake: Mutex::new(None),
         max_body_bytes: 65536,
         frontend_capacity: 1,
         ingress_capacity: 4,
@@ -15515,6 +15517,7 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
         frontend_slots: Arc::new(Semaphore::new(1)),
         ingress_slots: Arc::new(Semaphore::new(4)),
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+        in_flight_wake: Mutex::new(None),
         max_body_bytes: 65536,
         frontend_capacity: 1,
         ingress_capacity: 4,
@@ -16330,6 +16333,7 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
         last_activity_ms: std::sync::atomic::AtomicU64::new(0),
         shutdown_tx: shutdown_tx.clone(),
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+        in_flight_wake: Mutex::new(None),
     });
 
     let idle_state = state.clone();
@@ -16643,6 +16647,7 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
         last_activity_ms: std::sync::atomic::AtomicU64::new(0),
         shutdown_tx: shutdown_tx.clone(),
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+        in_flight_wake: Mutex::new(None),
     });
 
     let router = super::super::router(state.clone(), &[], 65536);
@@ -16822,6 +16827,7 @@ async fn idle_sleep_loop_exits_once_on_permanent_feature_error() {
         last_activity_ms: std::sync::atomic::AtomicU64::new(0),
         shutdown_tx,
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+        in_flight_wake: Mutex::new(None),
     });
 
     tokio::time::timeout(
@@ -17122,6 +17128,7 @@ async fn idle_sleep_loop_rechecks_ingress_and_activity_inside_accepting_lock() {
         last_activity_ms: std::sync::atomic::AtomicU64::new(0),
         shutdown_tx: shutdown_tx.clone(),
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+        in_flight_wake: Mutex::new(None),
     });
 
     let loop_task = tokio::spawn(super::super::idle_sleep_loop(state.clone(), idle_timeout));
@@ -17519,4 +17526,789 @@ fn gdsf_host_restore_hint_uses_active_inbound_rate_under_contention() {
         fallback_hint_ns > 20_000_000 && fallback_hint_ns < 60_000_000,
         "unset active_inbound_rate should fall back to INITIAL_STAGED_DISK_RATE (~35 ms), not wall inbound_rate (~100 s), got {fallback_hint_ns} ns"
     );
+}
+
+
+struct ControlledWakeMock {
+    wake_calls: std::sync::atomic::AtomicUsize,
+    sleep_calls: std::sync::atomic::AtomicUsize,
+    entered_tx: std::sync::mpsc::SyncSender<()>,
+    release_rx: Mutex<std::sync::mpsc::Receiver<()>>,
+    sleep_gate: Mutex<Option<(std::sync::mpsc::SyncSender<()>, std::sync::mpsc::Receiver<()>)>>,
+    fail_next_sleep: Mutex<Option<String>>,
+    fail_next_wake: Mutex<Option<String>>,
+    state: Mutex<crate::execution::SleepStatus>,
+}
+
+impl crate::execution::SleepController for ControlledWakeMock {
+    fn validate(&self, _level: crate::execution::SleepLevel) -> Result<()> {
+        Ok(())
+    }
+
+    fn status(&self) -> crate::execution::SleepStatus {
+        *self.state.lock().unwrap()
+    }
+
+    fn sleep(
+        &self,
+        level: crate::execution::SleepLevel,
+    ) -> Result<crate::execution::SleepOutcome> {
+        self.sleep_calls.fetch_add(1, Ordering::AcqRel);
+        if let Some((entered_tx, release_rx)) = self.sleep_gate.lock().unwrap().as_ref() {
+            let _ = entered_tx.try_send(());
+            let _ = release_rx.recv();
+        }
+        if let Some(message) = self.fail_next_sleep.lock().unwrap().clone() {
+            return Err(Error::admission(AdmissionError::Capacity, message));
+        }
+        let mut status = self.state.lock().unwrap();
+        status.is_sleeping = true;
+        status.level = Some(level.as_u8());
+        status.reclaimed_bytes = 4u64 << 30;
+        Ok(crate::execution::SleepOutcome {
+            level: level.as_u8(),
+            reclaimed_bytes: 4u64 << 30,
+            kept_mapped_bytes: 0,
+            host_backup_bytes: 0,
+        })
+    }
+
+    fn wake(&self) -> Result<crate::execution::WakeOutcome> {
+        self.wake_calls.fetch_add(1, Ordering::AcqRel);
+        let _ = self.entered_tx.try_send(());
+        let _ = self.release_rx.lock().unwrap().recv();
+        if let Some(message) = self.fail_next_wake.lock().unwrap().clone() {
+            return Err(Error::admission(AdmissionError::Capacity, message));
+        }
+        let mut status = self.state.lock().unwrap();
+        if !status.is_sleeping {
+            return Ok(crate::execution::WakeOutcome { restored_bytes: 0 });
+        }
+        *status = crate::execution::SleepStatus::default();
+        Ok(crate::execution::WakeOutcome {
+            restored_bytes: 4u64 << 30,
+        })
+    }
+}
+
+struct ControlledWakeHarness {
+    state: Arc<super::super::HttpState>,
+    model: Arc<ModelRuntime>,
+    mock: Arc<ControlledWakeMock>,
+    entered_rx: std::sync::mpsc::Receiver<()>,
+    release_tx: std::sync::mpsc::SyncSender<()>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    addr: std::net::SocketAddr,
+    serving: tokio::task::JoinHandle<()>,
+    worker_handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ControlledWakeHarness {
+    async fn start(wake_on_request: bool) -> Self {
+        use super::super::{HttpState, ServingRuntime};
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Instant;
+        use tokio::sync::Semaphore;
+
+        let fixture = Fixture::new();
+        let (sender, _receiver) = mpsc::sync_channel(4);
+        let (admin_tx, admin_rx) = mpsc::sync_channel(4);
+        let (entered_tx, entered_rx) = mpsc::sync_channel(8);
+        let (release_tx, release_rx) = mpsc::sync_channel(8);
+        let sleep_controller: Arc<Mutex<Option<Arc<dyn crate::execution::SleepController>>>> =
+            Arc::new(Mutex::new(None));
+        let sleep_state = Arc::new(Mutex::new(crate::execution::SleepStatus::default()));
+        let mock = Arc::new(ControlledWakeMock {
+            wake_calls: AtomicUsize::new(0),
+            sleep_calls: AtomicUsize::new(0),
+            entered_tx,
+            release_rx: Mutex::new(release_rx),
+            sleep_gate: Mutex::new(None),
+            fail_next_sleep: Mutex::new(None),
+            fail_next_wake: Mutex::new(None),
+            state: Mutex::new(crate::execution::SleepStatus::default()),
+        });
+        let controller_for_worker: Arc<dyn crate::execution::SleepController> = mock.clone();
+        let state_for_worker = sleep_state.clone();
+        let worker_handle = std::thread::spawn(move || {
+            while let Ok(command) = admin_rx.recv() {
+                match command {
+                    AdminCommand::CacheReset(reply) => {
+                        let _ = reply.send(Ok(crate::execution::CacheResetReport::default()));
+                    }
+                    AdminCommand::Sleep {
+                        level,
+                        timeout: _,
+                        reply,
+                    } => {
+                        let result = controller_for_worker.sleep(level).map(|outcome| {
+                            let status = controller_for_worker.status();
+                            *state_for_worker.lock().unwrap() = status;
+                            SleepReport {
+                                level: outcome.level,
+                                reclaimed_bytes: outcome.reclaimed_bytes,
+                                kept_mapped_bytes: outcome.kept_mapped_bytes,
+                                host_backup_bytes: outcome.host_backup_bytes,
+                                evicted_checkpoints: 0,
+                                evicted_pages: 0,
+                            }
+                        });
+                        let _ = reply.send(result);
+                    }
+                    AdminCommand::Wake(reply) => {
+                        let result = controller_for_worker.wake().map(|outcome| {
+                            let status = controller_for_worker.status();
+                            *state_for_worker.lock().unwrap() = status;
+                            WakeReport {
+                                restored_bytes: outcome.restored_bytes,
+                            }
+                        });
+                        let _ = reply.send(result);
+                    }
+                }
+            }
+        });
+
+        let grammar = crate::grammar::GrammarCompiler::new(
+            fixture.frontend.tokenizer(),
+            fixture.config.contract.vocabulary,
+            &fixture.config.eos_token_ids,
+            &[],
+        )
+        .unwrap();
+        let capabilities = Arc::new(
+            crate::model::CoreCapabilities::from_contract(
+                &fixture.config.contract,
+                &crate::model::testing::manifest(&fixture.config),
+            )
+            .unwrap(),
+        );
+        let model = Arc::new(ModelRuntime {
+            sender,
+            admin_tx,
+            stop: Arc::new(AtomicBool::new(false)),
+            healthy: Arc::new(AtomicBool::new(true)),
+            sleep_controller,
+            sleep_state,
+            sleep_transitioning: Arc::new(AtomicBool::new(false)),
+            config: Arc::new(fixture.config),
+            diffusion_catalog: None,
+            event_capacity: 64,
+            capacity: Arc::new(Semaphore::new(4)),
+            thread: Mutex::new(None),
+            shutdown: Mutex::new(None),
+            finished: Arc::new((Mutex::new(false), Condvar::new())),
+            metrics: fixture.metrics,
+            input_store: None,
+        });
+        model.attach_sleep_controller(mock.clone());
+
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+        let state = Arc::new(HttpState {
+            first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
+            log_to_stderr: false,
+            runtime: ServingRuntime::Text {
+                model: model.clone(),
+                grammar: Arc::new(grammar),
+            },
+            capabilities,
+            frontend: Arc::new(fixture.frontend),
+            images: None,
+            frontend_slots: Arc::new(Semaphore::new(4)),
+            ingress_slots: Arc::new(Semaphore::new(4)),
+            max_body_bytes: 65536,
+            frontend_capacity: 4,
+            ingress_capacity: 4,
+            run: crate::server::run_id(),
+            ids: Default::default(),
+            api_key: None,
+            thinking_token_budget: None,
+            context_hint: String::new(),
+            capacity_hint: String::new(),
+            response_model: "test-model".into(),
+            started: Instant::now(),
+            generated: Default::default(),
+            accepting: Mutex::new(true),
+            sleep_paused_admission: AtomicBool::new(false),
+            sleep_on_idle: None,
+            sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+            wake_on_request,
+            last_activity_ms: std::sync::atomic::AtomicU64::new(0),
+            shutdown_tx: shutdown_tx.clone(),
+            admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_wake: Mutex::new(None),
+        });
+
+        let router = super::super::router(state.clone(), &[], 65536);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serving = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        Self {
+            state,
+            model,
+            mock,
+            entered_rx,
+            release_tx,
+            shutdown_tx,
+            addr,
+            serving,
+            worker_handle: Some(worker_handle),
+        }
+    }
+
+    async fn send(&self, method: &str, path: &str, body: &str) -> (u16, serde_json::Value) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(self.addr).await.unwrap();
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.unwrap();
+        let text = String::from_utf8_lossy(&resp).into_owned();
+        let (head, body_part) = text.split_once("\r\n\r\n").unwrap();
+        let code: u16 = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let json: serde_json::Value =
+            serde_json::from_str(body_part).unwrap_or(serde_json::Value::Null);
+        (code, json)
+    }
+
+    async fn send_without_reading(&self, method: &str, path: &str, body: &str) -> tokio::net::TcpStream {
+        use tokio::io::AsyncWriteExt;
+        let mut stream = tokio::net::TcpStream::connect(self.addr).await.unwrap();
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        stream
+    }
+
+    async fn shutdown(mut self) {
+        let _ = self.shutdown_tx.send(true);
+        self.serving.abort();
+        let _ = self.serving.await;
+        drop(self.state);
+        drop(self.model);
+        drop(self.release_tx);
+        if let Some(worker) = self.worker_handle.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wake_on_request_client_disconnect_mid_wake_restores_admission() {
+    use std::time::{Duration, Instant};
+
+    let harness = ControlledWakeHarness::start(true).await;
+    let req_body = r#"{"model":"test-model","messages":[]}"#;
+
+    let (sleep_code, sleep_body) = harness.send("POST", "/v1/sleep", r#"{"level":1}"#).await;
+    assert_eq!(sleep_code, 200, "{sleep_body}");
+    assert!(harness.model.sleep_status().is_sleeping);
+
+    // Trigger auto-wake and disconnect the initiating TCP client while native wake is in flight.
+    let initiating_stream = harness
+        .send_without_reading("POST", "/v1/chat/completions", req_body)
+        .await;
+    harness
+        .entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("initiating request must enter native wake_up()");
+
+    drop(initiating_stream);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // The detached wake task must retain admin_lock until native wake completes.
+    assert!(
+        harness.state.admin_lock.try_lock().is_err(),
+        "admin_lock must remain held while detached native wake is still running"
+    );
+
+    // Release native wake and wait for it to finish.
+    harness.release_tx.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while (harness.model.sleep_status().is_sleeping
+        || harness.state.admin_lock.try_lock().is_err())
+        && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!harness.model.sleep_status().is_sleeping);
+    assert!(harness.state.admin_lock.try_lock().is_ok());
+
+    let (health_code, _) = harness.send("GET", "/health", "").await;
+    assert_eq!(health_code, 200);
+    let (status_code, status_body) = harness.send("GET", "/v1/sleep", "").await;
+    assert_eq!(status_code, 200);
+    assert_eq!(status_body["is_sleeping"], false);
+
+    // Subsequent inference request must pass admission instead of wedging with 503 "HTTP admission is paused".
+    assert!(*harness.state.accepting.lock().unwrap());
+    assert!(!harness.state.sleep_paused_admission.load(Ordering::Acquire));
+    let (next_code, next_body) = harness
+        .send("POST", "/v1/chat/completions", req_body)
+        .await;
+    // Empty messages passes admit_http and fails request validation with 400 (whereas wedged admission returns 503).
+    assert_eq!(
+        next_code, 400,
+        "subsequent request after mid-wake client disconnect must pass admission into validation, got {next_code}: {next_body}"
+    );
+    let permit = super::super::admit_generation(&harness.state)
+        .expect("admit_generation must grant an ingress permit after mid-wake disconnect");
+    drop(permit);
+    assert_eq!(harness.mock.wake_calls.load(Ordering::Acquire), 1);
+
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wake_on_request_initiator_disconnect_preserves_waiter_and_coalesces_failure() {
+    use std::time::Duration;
+
+    let harness = ControlledWakeHarness::start(true).await;
+    let req_body = r#"{"model":"test-model","messages":[]}"#;
+
+    // Part A: Initiator disconnects while a second caller is waiting; waiter succeeds on single wake.
+    let (sleep_code, _) = harness.send("POST", "/v1/sleep", r#"{"level":1}"#).await;
+    assert_eq!(sleep_code, 200);
+
+    let initiator = harness
+        .send_without_reading("POST", "/v1/chat/completions", req_body)
+        .await;
+    harness
+        .entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("initiator must enter native wake_up()");
+
+    let addr = harness.addr;
+    let waiter = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{req_body}",
+            req_body.len()
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.unwrap();
+        let text = String::from_utf8_lossy(&resp).into_owned();
+        let (head, body_part) = text.split_once("\r\n\r\n").unwrap();
+        let code: u16 = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (code, body_part.to_owned())
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(initiator);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    harness.release_tx.send(()).unwrap();
+
+    let (waiter_code, waiter_body) = waiter.await.unwrap();
+    // Empty messages passes admit_http and fails validation with 400 rather than 503.
+    assert_eq!(
+        waiter_code, 400,
+        "coalesced waiter must pass admission when initiator disconnects mid-wake: {waiter_body}"
+    );
+    assert!(*harness.state.accepting.lock().unwrap());
+    assert!(!harness.state.sleep_paused_admission.load(Ordering::Acquire));
+    assert_eq!(harness.mock.wake_calls.load(Ordering::Acquire), 1);
+
+    // Part B: Failing wake delivers shared failure to all concurrent waiters without retrying.
+    let (sleep_code, _) = harness.send("POST", "/v1/sleep", r#"{"level":1}"#).await;
+    assert_eq!(sleep_code, 200);
+    *harness.mock.fail_next_wake.lock().unwrap() =
+        Some("simulated CUDA OOM during wake".to_owned());
+
+    let state_a = harness.state.clone();
+    let state_b = harness.state.clone();
+    let state_c = harness.state.clone();
+    let caller_a = tokio::spawn(async move { super::super::admit_generation_with_wake(&state_a).await });
+    harness
+        .entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("caller_a must enter failing wake_up()");
+
+    let caller_b = tokio::spawn(async move { super::super::admit_generation_with_wake(&state_b).await });
+    let caller_c = tokio::spawn(async move { super::super::admit_generation_with_wake(&state_c).await });
+    // Ensure caller_b and caller_c have both attached to the shared in-flight wake receiver.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Cancel the initiator mid-failing-wake too.
+    caller_a.abort();
+    let _ = caller_a.await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    harness.release_tx.send(()).unwrap();
+    let res_b = caller_b.await.unwrap();
+    let res_c = caller_c.await.unwrap();
+
+    let err_b = res_b.expect_err("caller_b must receive shared wake failure");
+    let err_c = res_c.expect_err("caller_c must receive shared wake failure");
+    assert_eq!(err_b.0, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(err_c.0, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    assert!(err_b.1.contains("simulated CUDA OOM during wake"), "{err_b:?}");
+    assert!(err_c.1.contains("simulated CUDA OOM during wake"), "{err_c:?}");
+    assert_eq!(
+        harness.mock.wake_calls.load(Ordering::Acquire),
+        2,
+        "concurrent waiters must share the failed wake outcome instead of triggering duplicate wakes"
+    );
+    assert!(harness.model.sleep_status().is_sleeping);
+    assert!(harness.state.sleep_paused_admission.load(Ordering::Acquire));
+
+    // After the transient failure clears, a subsequent arrival starts a fresh wake and succeeds.
+    *harness.mock.fail_next_wake.lock().unwrap() = None;
+    let state_d = harness.state.clone();
+    let caller_d = tokio::spawn(async move { super::super::admit_generation_with_wake(&state_d).await });
+    harness
+        .entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("fresh post-failure request must initiate a new wake");
+    harness.release_tx.send(()).unwrap();
+    let permit_d = caller_d
+        .await
+        .unwrap()
+        .expect("post-failure retry after OOM clears must succeed");
+    drop(permit_d);
+    assert_eq!(harness.mock.wake_calls.load(Ordering::Acquire), 3);
+    assert!(!harness.model.sleep_status().is_sleeping);
+
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wake_on_request_respects_operator_pause_and_shutdown_during_inflight_wake() {
+    use std::time::{Duration, Instant};
+
+    let harness = ControlledWakeHarness::start(true).await;
+    let req_body = r#"{"model":"test-model","messages":[]}"#;
+
+    // Part A: Explicit operator pause during an in-flight auto-wake must NOT be overridden.
+    let (sleep_code, _) = harness.send("POST", "/v1/sleep", r#"{"level":1}"#).await;
+    assert_eq!(sleep_code, 200);
+
+    let initiator = harness
+        .send_without_reading("POST", "/v1/chat/completions", req_body)
+        .await;
+    harness
+        .entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("initiator must enter wake_up()");
+
+    {
+        let mut accepting = harness.state.accepting.lock().unwrap();
+        harness
+            .state
+            .sleep_paused_admission
+            .store(false, Ordering::Release);
+        *accepting = false;
+    }
+    drop(initiator);
+    harness.release_tx.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while harness.model.sleep_status().is_sleeping && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!harness.model.sleep_status().is_sleeping);
+    let (paused_code, paused_body) = harness
+        .send("POST", "/v1/chat/completions", req_body)
+        .await;
+    assert_eq!(paused_code, 503, "{paused_body}");
+    assert!(
+        paused_body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("paused"),
+        "{paused_body}"
+    );
+
+    // Part B: Explicit operator pause while auto-wake is queued on admin_lock must skip wake_up().
+    *harness.state.accepting.lock().unwrap() = true;
+    let (sleep_code, _) = harness.send("POST", "/v1/sleep", r#"{"level":1}"#).await;
+    assert_eq!(sleep_code, 200);
+    let wake_calls_before = harness.mock.wake_calls.load(Ordering::Acquire);
+    let admin_hold = harness.state.admin_lock.clone().lock_owned().await;
+    let state_queued = harness.state.clone();
+    let queued =
+        tokio::spawn(async move { super::super::admit_generation_with_wake(&state_queued).await });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    {
+        let mut accepting = harness.state.accepting.lock().unwrap();
+        harness
+            .state
+            .sleep_paused_admission
+            .store(false, Ordering::Release);
+        *accepting = false;
+    }
+    drop(admin_hold);
+    let queued_err = tokio::time::timeout(Duration::from_secs(2), queued)
+        .await
+        .expect("queued auto-wake must finish after admin_lock release")
+        .unwrap()
+        .expect_err("explicit operator pause before wake_up() must reject with 503");
+    assert_eq!(queued_err.0, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    assert!(queued_err.1.contains("paused"), "{queued_err:?}");
+    assert_eq!(
+        harness.mock.wake_calls.load(Ordering::Acquire),
+        wake_calls_before,
+        "operator pause while waiting on admin_lock must prevent native wake_up()"
+    );
+
+    // Part C: Re-arm sleep_paused_admission and verify shutdown unblocks waiters immediately.
+    harness
+        .state
+        .sleep_paused_admission
+        .store(true, Ordering::Release);
+
+    let state_waiter = harness.state.clone();
+    let waiter =
+        tokio::spawn(async move { super::super::admit_generation_with_wake(&state_waiter).await });
+    harness
+        .entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("waiter must enter wake_up()");
+
+    let _ = harness.shutdown_tx.send(true);
+    let err = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("shutdown must unblock waiter without waiting on blocked wake")
+        .unwrap()
+        .expect_err("waiter must return 503 on shutdown");
+    assert_eq!(err.0, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    assert!(err.1.contains("unavailable"), "{err:?}");
+
+    // Unblock the mock wake thread so worker thread joins cleanly.
+    let _ = harness.release_tx.send(());
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manual_wake_up_client_disconnect_mid_wake_restores_admission() {
+    use std::time::{Duration, Instant};
+
+    let harness = ControlledWakeHarness::start(false).await;
+    let req_body = r#"{"model":"test-model","messages":[]}"#;
+
+    let (sleep_code, _) = harness.send("POST", "/v1/sleep", r#"{"level":1}"#).await;
+    assert_eq!(sleep_code, 200);
+    assert!(harness.model.sleep_status().is_sleeping);
+
+    let wake_stream = harness.send_without_reading("POST", "/v1/wake_up", "{}").await;
+    harness
+        .entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("POST /v1/wake_up must enter native wake_up()");
+
+    drop(wake_stream);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        harness.state.admin_lock.try_lock().is_err(),
+        "admin_lock must remain held while detached manual wake is still running"
+    );
+
+    harness.release_tx.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while (harness.model.sleep_status().is_sleeping
+        || harness.state.admin_lock.try_lock().is_err())
+        && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!harness.model.sleep_status().is_sleeping);
+
+    assert!(*harness.state.accepting.lock().unwrap());
+    assert!(!harness.state.sleep_paused_admission.load(Ordering::Acquire));
+    let (next_code, next_body) = harness
+        .send("POST", "/v1/chat/completions", req_body)
+        .await;
+    assert_eq!(
+        next_code, 400,
+        "subsequent request after mid-POST /v1/wake_up disconnect must pass admission into validation, got {next_code}: {next_body}"
+    );
+    let permit = super::super::admit_generation(&harness.state)
+        .expect("admit_generation must grant an ingress permit after mid-POST /v1/wake_up disconnect");
+    drop(permit);
+    assert_eq!(harness.mock.wake_calls.load(Ordering::Acquire), 1);
+
+    harness.shutdown().await;
+}
+
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sleep_handler_client_disconnect_mid_drain_and_mid_sleep_preserve_admission() {
+    use std::time::{Duration, Instant};
+
+    let harness = ControlledWakeHarness::start(true).await;
+    let req_body = r#"{"model":"test-model","messages":[]}"#;
+
+    // Part A: Client disconnects while POST /v1/sleep is waiting on ingress drain.
+    // Admission must immediately roll back to accepting without wedging.
+    let active_permit = harness.state.ingress_slots.clone().try_acquire_owned().unwrap();
+    let drain_sleep_stream = harness
+        .send_without_reading("POST", "/v1/sleep", r#"{"level":1,"timeout_seconds":30}"#)
+        .await;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while *harness.state.accepting.lock().unwrap() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!*harness.state.accepting.lock().unwrap());
+    assert!(harness.state.sleep_paused_admission.load(Ordering::Acquire));
+
+    drop(drain_sleep_stream);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while (!*harness.state.accepting.lock().unwrap()
+        || harness.state.admin_lock.try_lock().is_err())
+        && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(*harness.state.accepting.lock().unwrap());
+    assert!(!harness.state.sleep_paused_admission.load(Ordering::Acquire));
+    assert!(!harness.model.sleep_status().is_sleeping);
+    assert_eq!(harness.mock.sleep_calls.load(Ordering::Acquire), 0);
+    drop(active_permit);
+
+    // Part B: Client disconnects mid-native-sleep while a --wake-on-request caller arrives.
+    // Detached sleep_handler must keep admin_lock held until native sleep completes so the
+    // arriving request queues cleanly and wakes the server afterwards without corrupting admission.
+    let (sleep_entered_tx, sleep_entered_rx) = std::sync::mpsc::sync_channel(4);
+    let (sleep_release_tx, sleep_release_rx) = std::sync::mpsc::sync_channel(4);
+    *harness.mock.sleep_gate.lock().unwrap() = Some((sleep_entered_tx, sleep_release_rx));
+
+    let sleep_stream = harness
+        .send_without_reading("POST", "/v1/sleep", r#"{"level":1}"#)
+        .await;
+    sleep_entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("POST /v1/sleep must enter native sleep()");
+    drop(sleep_stream);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        harness.state.admin_lock.try_lock().is_err(),
+        "admin_lock must remain held while detached native sleep is in flight"
+    );
+
+    // Concurrent auto-wake arrival must wait behind the detached sleep instead of restoring early.
+    let wake_state = harness.state.clone();
+    let wake_waiter =
+        tokio::spawn(async move { super::super::admit_generation_with_wake(&wake_state).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !*harness.state.accepting.lock().unwrap(),
+        "concurrent auto-wake must not reopen accepting while native sleep is in flight"
+    );
+    assert!(
+        harness.state.sleep_paused_admission.load(Ordering::Acquire),
+        "sleep_paused_admission must not be erased while native sleep is in flight"
+    );
+    assert_eq!(harness.mock.wake_calls.load(Ordering::Acquire), 0);
+
+    // Finish native sleep -> queued auto-wake now enters native wake_up() and restores admission.
+    sleep_release_tx.send(()).unwrap();
+    harness
+        .entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("queued auto-wake must enter native wake_up() after detached sleep finishes");
+    harness.release_tx.send(()).unwrap();
+    let permit = tokio::time::timeout(Duration::from_secs(3), wake_waiter)
+        .await
+        .expect("queued auto-wake must complete")
+        .unwrap()
+        .expect("queued auto-wake must obtain ingress permit");
+    drop(permit);
+    assert!(!harness.model.sleep_status().is_sleeping);
+    assert!(*harness.state.accepting.lock().unwrap());
+    assert!(!harness.state.sleep_paused_admission.load(Ordering::Acquire));
+
+    // Part C: Client disconnects mid-native-sleep and native sleep fails; detached task must
+    // still restore sleep-paused admission so subsequent requests are not wedged with 503.
+    *harness.mock.fail_next_sleep.lock().unwrap() = Some("simulated sleep failure".to_owned());
+    let failing_sleep_stream = harness
+        .send_without_reading("POST", "/v1/sleep", r#"{"level":1}"#)
+        .await;
+    sleep_entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("failing POST /v1/sleep must enter native sleep()");
+    drop(failing_sleep_stream);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    sleep_release_tx.send(()).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while (!*harness.state.accepting.lock().unwrap()
+        || harness.state.admin_lock.try_lock().is_err())
+        && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(*harness.state.accepting.lock().unwrap());
+    assert!(!harness.state.sleep_paused_admission.load(Ordering::Acquire));
+    assert!(!harness.model.sleep_status().is_sleeping);
+    let (code, body) = harness
+        .send("POST", "/v1/chat/completions", req_body)
+        .await;
+    assert_eq!(
+        code, 400,
+        "subsequent request after failed detached sleep must pass admission, got {code}: {body}"
+    );
+
+    *harness.mock.sleep_gate.lock().unwrap() = None;
+    drop(sleep_release_tx);
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restore_sleep_paused_admission_preserves_flag_while_sleep_transitioning() {
+    let harness = ControlledWakeHarness::start(true).await;
+    {
+        let mut accepting = harness.state.accepting.lock().unwrap();
+        *accepting = false;
+        harness
+            .state
+            .sleep_paused_admission
+            .store(true, Ordering::Release);
+    }
+    harness
+        .model
+        .sleep_transitioning
+        .store(true, Ordering::Release);
+
+    super::super::restore_sleep_paused_admission(&harness.state);
+    assert!(
+        !*harness.state.accepting.lock().unwrap(),
+        "accepting must remain false while sleep_transitioning is true"
+    );
+    assert!(
+        harness.state.sleep_paused_admission.load(Ordering::Acquire),
+        "sleep_paused_admission must not be cleared while sleep_transitioning is true"
+    );
+
+    harness
+        .model
+        .sleep_transitioning
+        .store(false, Ordering::Release);
+    super::super::restore_sleep_paused_admission(&harness.state);
+    assert!(*harness.state.accepting.lock().unwrap());
+    assert!(!harness.state.sleep_paused_admission.load(Ordering::Acquire));
+
+    harness.shutdown().await;
 }

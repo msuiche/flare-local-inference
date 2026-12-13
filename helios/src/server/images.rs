@@ -2269,6 +2269,7 @@ mod tests {
             last_activity_ms: std::sync::atomic::AtomicU64::new(0),
             shutdown_tx: watch::channel(false).0,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_wake: Mutex::new(None),
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3977,6 +3978,7 @@ mod tests {
             last_activity_ms: std::sync::atomic::AtomicU64::new(0),
             shutdown_tx: watch::channel(false).0,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_wake: Mutex::new(None),
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4511,6 +4513,7 @@ mod tests {
             last_activity_ms: std::sync::atomic::AtomicU64::new(0),
             shutdown_tx: watch::channel(false).0,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_wake: Mutex::new(None),
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5191,6 +5194,7 @@ mod tests {
             last_activity_ms: std::sync::atomic::AtomicU64::new(0),
             shutdown_tx: watch::channel(false).0,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_wake: Mutex::new(None),
         });
         let app = router(state, &[], 4 * 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5624,6 +5628,7 @@ mod tests {
             last_activity_ms: std::sync::atomic::AtomicU64::new(0),
             shutdown_tx: watch::channel(false).0,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_wake: Mutex::new(None),
         });
         let app = router(state, &[], 4 * 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5950,6 +5955,7 @@ mod tests {
             last_activity_ms: std::sync::atomic::AtomicU64::new(0),
             shutdown_tx: watch::channel(false).0,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_wake: Mutex::new(None),
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6125,6 +6131,7 @@ mod tests {
             last_activity_ms: std::sync::atomic::AtomicU64::new(0),
             shutdown_tx: watch::channel(false).0,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_wake: Mutex::new(None),
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6487,6 +6494,7 @@ mod tests {
             last_activity_ms: std::sync::atomic::AtomicU64::new(0),
             shutdown_tx: watch::channel(false).0,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_wake: Mutex::new(None),
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
