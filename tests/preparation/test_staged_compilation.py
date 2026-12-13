@@ -314,31 +314,34 @@ def test_staged_compilation_cuda_end_to_end_and_namespace_sharing(tmp_path):
             functions, signatures, session=session, device=device, stream=stream, pool=pool,
             cache_root=tmp_path, before_run=reset_state,
         )
-        # Second run hits the cache for every stage and plain forward.
-        assert compiled["fwd_a"].cache_hit is True
-        assert compiled["fwd_b"].cache_hit is True
-        assert compiled["plain"].cache_hit is True
+        try:
+            # Second run hits the cache for every stage and plain forward.
+            assert compiled["fwd_a"].cache_hit is True
+            assert compiled["fwd_b"].cache_hit is True
+            assert compiled["plain"].cache_hit is True
 
-        state_pool.zero_()
-        out_a.zero_()
-        with torch.cuda.stream(stream):
-            graphs["fwd_a"].replay()
-        stream.synchronize()
-        assert torch.allclose(out_a, ref_a, atol=1e-4, rtol=1e-4)
-        assert torch.allclose(state_pool, ref_state_a, atol=1e-4, rtol=1e-4)
+            state_pool.zero_()
+            out_a.zero_()
+            with torch.cuda.stream(stream):
+                graphs["fwd_a"].replay()
+            stream.synchronize()
+            assert torch.allclose(out_a, ref_a, atol=1e-4, rtol=1e-4)
+            assert torch.allclose(state_pool, ref_state_a, atol=1e-4, rtol=1e-4)
 
-        state_pool.zero_()
-        out_b.zero_()
-        with torch.cuda.stream(stream):
-            graphs["fwd_b"].replay()
-        stream.synchronize()
-        assert torch.allclose(out_b, ref_b, atol=1e-4, rtol=1e-4)
+            state_pool.zero_()
+            out_b.zero_()
+            with torch.cuda.stream(stream):
+                graphs["fwd_b"].replay()
+            stream.synchronize()
+            assert torch.allclose(out_b, ref_b, atol=1e-4, rtol=1e-4)
 
-        plain_out.zero_()
-        with torch.cuda.stream(stream):
-            graphs["plain"].replay()
-        stream.synchronize()
-        assert torch.allclose(plain_out, inp * 2.0 + 1.0, atol=1e-5)
+            plain_out.zero_()
+            with torch.cuda.stream(stream):
+                graphs["plain"].replay()
+            stream.synchronize()
+            assert torch.allclose(plain_out, inp * 2.0 + 1.0, atol=1e-5)
+        finally:
+            capture.reset_captured_graphs(graphs, drain_device=device)
 
         # 3. Different offload namespace shares excluded stem and plain forward cache hits.
         cache_off = ForwardCache(

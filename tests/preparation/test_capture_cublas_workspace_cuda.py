@@ -122,9 +122,9 @@ def test_first_capture_binds_workspace_from_the_recording_pool():
             torch.cuda.synchronize()
             torch.testing.assert_close(output, expected)
         finally:
-            for call in graphs:
-                for graph in call.values():
-                    graph.reset()
+            _capture.reset_captured_graphs(
+                [graph for call in graphs for graph in call.values()]
+            )
     finally:
         torch.backends.cuda.preferred_blas_library(previous_blas)
 
@@ -582,3 +582,92 @@ finally:
     torch.backends.cuda.preferred_blas_library(previous_blas)
 """
     subprocess.run([sys.executable, "-c", script], check=True, timeout=120)
+
+
+def test_sibling_graph_reset_guard_preserves_live_sibling_workspace_on_shared_stream():
+    from ignition.preparation.capture import (
+        _dedicated_capture_stream,
+        capture_forwards,
+        close_captured_graphs,
+        reset_captured_graphs,
+    )
+    from ignition.preparation.execution import GraphSignature
+
+    previous_device = torch.cuda.current_device()
+    previous_blas = torch.backends.cuda.preferred_blas_library()
+    torch.cuda.set_device(0)
+    torch.backends.cuda.preferred_blas_library("cublaslt")
+    try:
+        source = torch.randn((512, 512), device="cuda").bfloat16()
+        weight = torch.randn((512, 512), device="cuda").bfloat16()
+        expected = torch.mm(source, weight)
+        out_a = torch.empty_like(source)
+        out_b = torch.empty_like(source)
+        graph_pool = torch.cuda.MemPool()
+        transient = torch.cuda.MemPool()
+        storage = SimpleNamespace(transient=lambda: torch.cuda.use_mem_pool(transient))
+        session = SimpleNamespace(capture=nullcontext)
+
+        shared_stream, release_shared = _dedicated_capture_stream(0)
+        graphs = None
+        capture_failed = False
+        try:
+            try:
+                graphs, _ = capture_forwards(
+                    {
+                        "first": lambda: torch.mm(source, weight, out=out_a),
+                        "second": lambda: torch.mm(source, weight, out=out_b),
+                    },
+                    {
+                        "first": GraphSignature("decode", 1, 1),
+                        "second": GraphSignature("decode", 1, 1),
+                    },
+                    session=session,
+                    device=0,
+                    stream=shared_stream,
+                    pool=graph_pool.id,
+                    warmup_storage=storage,
+                    compile_decoder=False,
+                )
+            except BaseException:
+                capture_failed = True
+                raise
+            blocks_before = _active_pool_blocks(graph_pool.id)
+            assert blocks_before, "shared stream capture must allocate cuBLASLt workspace in graph pool"
+
+            # Direct reset of one sibling while the other is live must fail closed.
+            with pytest.raises(RuntimeError, match="second"):
+                graphs["first"].reset()
+            # Partial close must also fail closed without disturbing the workspace.
+            with pytest.raises(RuntimeError, match="second"):
+                close_captured_graphs(0, {"first": graphs["first"]}, clear_owners=lambda: None)
+
+            assert set(blocks_before) <= set(_active_pool_blocks(graph_pool.id))
+            with torch.cuda.stream(shared_stream), torch.cuda.use_mem_pool(graph_pool):
+                scratch = torch.full((8 * 1024 * 1024,), 0x7F, dtype=torch.int32, device="cuda")
+                shared_stream.synchronize()
+                del scratch
+
+            out_b.zero_()
+            graphs["second"].replay()
+            torch.cuda.synchronize(0)
+            torch.testing.assert_close(out_b, expected)
+
+            # Resetting both siblings together succeeds and clears the stream group cleanly.
+            reset_captured_graphs(graphs)
+            graphs = None
+            release_shared()
+            release_shared = None
+        finally:
+            if graphs:
+                close_captured_graphs(
+                    0,
+                    graphs,
+                    clear_owners=lambda: None,
+                    release_stream=release_shared,
+                )
+            elif release_shared is not None and not capture_failed:
+                release_shared()
+    finally:
+        torch.backends.cuda.preferred_blas_library(previous_blas)
+        torch.cuda.set_device(previous_device)

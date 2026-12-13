@@ -14,7 +14,7 @@ import pytest
 import torch
 
 from ignition.preparation.aot import ForwardCache
-from ignition.preparation.capture import capture_forwards
+from ignition.preparation.capture import capture_forwards, reset_captured_graphs
 from ignition.preparation.core_storage import CoreStorage
 from ignition.preparation.execution import GraphSignature
 
@@ -80,8 +80,7 @@ def test_capture_pool_reuses_larger_compiled_request_on_fresh_and_cached_load(tm
                         assert before[key] == after[key]
                     assert functions[name].output.item() == value
         finally:
-            for graph in graphs.values():
-                graph.reset()
+            reset_captured_graphs(graphs)
             graphs.clear()
             compiled.clear()
 

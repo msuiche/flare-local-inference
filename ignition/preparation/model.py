@@ -214,9 +214,9 @@ class PreparedModel(PreparedExecution):
                 raise RuntimeError("native streams did not drain; prepared resources remain retained")
         elif self._consumed and not self._rank_drained:
             raise RuntimeError("externally started executor must retain this model until its own shutdown")
-        torch.cuda.synchronize(self.device)
-        for graph in self.graphs.values():
-            graph.reset()
+        from .capture import reset_captured_graphs
+
+        reset_captured_graphs(self.graphs, drain_device=self.device)
         for resource in self._graph_resources:
             resource.close()
         self.session.close()

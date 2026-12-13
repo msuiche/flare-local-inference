@@ -140,8 +140,9 @@ def _rank(rank, directory):
                 if prepared is not None:
                     prepared.close()
                 else:
-                    for graph in graphs.values():
-                        graph.reset()
+                    from ignition.preparation.capture import reset_captured_graphs
+
+                    reset_captured_graphs(graphs)
                     if session is not None:
                         session.close()
                     for runtime in runtimes:

@@ -109,8 +109,9 @@ class StepRunner:
         self.stream = torch.cuda.Stream(self.device)
         replay_startup_tuning(model, self.stream)
         if eager:
-            for graph in model.graphs.values():
-                graph.reset()
+            from ignition.preparation.capture import reset_captured_graphs
+
+            reset_captured_graphs(model.graphs)
             torch.cuda.empty_cache()
         self.started = torch.cuda.Event(enable_timing=True)
         self.finished = torch.cuda.Event(enable_timing=True)

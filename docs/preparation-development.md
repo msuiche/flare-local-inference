@@ -219,6 +219,20 @@ across TP ranks; uncompiled forwards follow in catalog order). Escaping values
 belong in explicit storage, and pools, kernel owners, graph executables, and
 library allocations must survive drain.
 
+Graphs returned by `capture_forwards` on the same `(device, stream)` share a
+process-local cuBLAS/cuBLASLt workspace lifetime group (direct `capture_graph()`
+and raw `torch.cuda.CUDAGraph` captures outside `capture_forwards` are not
+tracked). Reset sibling graphs together via `reset_captured_graphs(...)` (or
+`close_captured_graphs(...)`), or isolate independent capture groups with
+`isolated_capture_stream(...)`; resetting a subset while live siblings remain
+raises `RuntimeError`, and once a shared stream is
+invalidated by reset or un-reset sibling garbage collection, surviving
+`graph.replay()` calls and new captures on that stream fail closed with
+`RuntimeError` until all siblings on that stream are torn down. If a multi-graph
+capture fails on a stream that already holds live siblings, partially captured
+graphs are retained as orphans (blocking stream destruction) until the surviving
+group tears down.
+
 Every serving graph writes scratch before reading it; export zeros disposable
 storage and omits preparation contents. Derive constants from geometry, rewrite
 them per graph, or store them persistently, and validate native replay with
