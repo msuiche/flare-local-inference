@@ -90,11 +90,15 @@ fn decode_json_body(
         )
     };
     let reader: Box<dyn Read + '_> = match encoding {
-        "" | "identity" => Box::new(bytes),
-        "gzip" => Box::new(flate2::read::MultiGzDecoder::new(bytes)),
-        "deflate" => Box::new(flate2::read::ZlibDecoder::new(bytes)),
-        "br" => Box::new(brotli::Decompressor::new(bytes, 4096)),
-        "zstd" => {
+        name if name.is_empty() || name.eq_ignore_ascii_case("identity") => Box::new(bytes),
+        name if name.eq_ignore_ascii_case("gzip") => {
+            Box::new(flate2::read::MultiGzDecoder::new(bytes))
+        }
+        name if name.eq_ignore_ascii_case("deflate") => {
+            Box::new(flate2::read::ZlibDecoder::new(bytes))
+        }
+        name if name.eq_ignore_ascii_case("br") => Box::new(brotli::Decompressor::new(bytes, 4096)),
+        name if name.eq_ignore_ascii_case("zstd") => {
             let mut reader = zstd::stream::read::Decoder::new(bytes).map_err(invalid)?;
             reader.window_log_max(25).map_err(invalid)?;
             Box::new(reader)
@@ -1081,21 +1085,27 @@ mod tests {
             let mut writer = brotli::CompressorWriter::new(&mut brotli, 4096, 5, 22);
             writer.write_all(body).unwrap();
         }
-        for (encoding, data) in [
-            ("identity", body.to_vec()),
-            ("gzip", gzip.finish().unwrap()),
-            ("deflate", deflate.finish().unwrap()),
-            ("br", brotli),
-            ("zstd", zstd::stream::encode_all(&body[..], 1).unwrap()),
+        for (encodings, data) in [
+            (["gzip", "GZip"], gzip.finish().unwrap()),
+            (["deflate", "Deflate"], deflate.finish().unwrap()),
+            (["br", "BR"], brotli),
+            (
+                ["zstd", "Zstd"],
+                zstd::stream::encode_all(&body[..], 1).unwrap(),
+            ),
+            (["identity", "Identity"], body.to_vec()),
         ] {
-            assert_eq!(
-                decode_body(&data, encoding, 100).unwrap(),
-                json!({"input":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"})
-            );
-            assert_eq!(
-                decode_body(&data, encoding, 10).unwrap_err().0,
-                StatusCode::PAYLOAD_TOO_LARGE
-            );
+            for encoding in encodings {
+                assert_eq!(
+                    decode_body(&data, encoding, 100),
+                    Ok(json!({"input":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"})),
+                    "Content-Encoding: {encoding}"
+                );
+                assert_eq!(
+                    decode_body(&data, encoding, 10).unwrap_err().0,
+                    StatusCode::PAYLOAD_TOO_LARGE
+                );
+            }
         }
         assert_eq!(
             decode_body(b"{}", "unknown", 100).unwrap_err().0,
