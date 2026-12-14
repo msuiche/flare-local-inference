@@ -2847,12 +2847,14 @@ impl Root {
                     }
                 }
             }
+            let tensor_parallel = schema::effective_tensor_parallel(&body)
+                .ok_or_else(|| invalid("deployment has no ranks"))?;
             let contract = body.contract;
             let deployment_id = body.deployment_id.clone();
             let ready = ready_ids.is_empty() || ready_ids.contains(deployment_id.as_str());
             deployments.push(DeploymentSummary {
                 id: deployment_id,
-                tensor_parallel: body.tensor_parallel,
+                tensor_parallel,
                 ready,
                 pages: contract.as_ref().map(|contract| contract.pages),
                 state_rows: contract.as_ref().map(|contract| contract.state_rows),
@@ -7064,7 +7066,7 @@ mod tests {
                     body: pwire::DeploymentBody {
                         deployment_id: "sm120-tp2".into(),
                         architecture: vec![12, 0],
-                        tensor_parallel: 2,
+                        tensor_parallel: 0, // Implicit size from the two rank commitments.
                         contract: Some(Default::default()),
                         ..Default::default()
                     },
@@ -7135,6 +7137,30 @@ mod tests {
         };
         export::publish(&request, &key, Destination::Directory(directory)).unwrap();
         publisher
+    }
+
+    #[test]
+    fn summary_resolves_implicit_tensor_parallel_from_rank_count() {
+        let temporary = Temporary::new();
+        let root = temporary.root();
+        let directory = temporary.0.join("source");
+        let publisher = publish_two_deployment_fixture(&directory, b"AAAABBBB", b"CCCCDDDD");
+        let source = CoreSource::open(
+            &directory,
+            &[publisher],
+            protection::Selection::Deployment {
+                deployment: 1,
+                rank: None,
+            },
+        )
+        .unwrap();
+        let entry = root
+            .install_core(source, "two-deployment", "entry")
+            .unwrap();
+        let summary = root.summarize_entry(&entry).unwrap();
+        let ready = summary.deployments.iter().find(|d| d.ready).unwrap();
+        assert_eq!(ready.id, "sm120-tp2");
+        assert_eq!(ready.tensor_parallel, 2);
     }
 
     #[test]
