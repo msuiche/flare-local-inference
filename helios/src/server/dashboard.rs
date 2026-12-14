@@ -425,11 +425,17 @@ impl History {
 
     /// Records `snapshot` taken at `now` and appends one rate point.
     pub fn sample(&mut self, now: Instant, snapshot: Snapshot) {
-        while self.previous.len() > 1 && now.duration_since(self.previous[1].0) >= WINDOW {
+        while self
+            .previous
+            .front()
+            .is_some_and(|(at, _)| now.duration_since(*at) > WINDOW)
+        {
             self.previous.pop_front();
         }
-        let (then, before) = self.previous[0];
-        let elapsed = now.duration_since(then).as_secs_f64();
+        // After a polling gap, this sample is its own baseline.
+        self.previous.push_back((now, snapshot));
+        let (then, before) = &self.previous[0];
+        let elapsed = now.duration_since(*then).as_secs_f64();
         let per_second = |after: u64, before: u64| {
             if elapsed > 0.0 {
                 after.saturating_sub(before) as f64 / elapsed
@@ -467,7 +473,6 @@ impl History {
         {
             self.points.pop_front();
         }
-        self.previous.push_back((now, snapshot));
         self.snapshot = snapshot;
     }
 
@@ -984,6 +989,54 @@ mod tests {
             },
         );
         assert_eq!(history.rates.depth, Some(0.0));
+    }
+
+    #[test]
+    fn serving_rates_exclude_expired_samples_after_a_polling_gap() {
+        let start = Instant::now();
+        let mut history = History::new(start, Snapshot::default());
+        let resumed = start + Duration::from_secs(10);
+        let burst = Snapshot {
+            prefill_tokens: 64,
+            generated_tokens: 5,
+            verify_steps: 1,
+            verification_drafts: 3,
+            verification_rounds: 1,
+            accepted_drafts: 3,
+            draft_rounds: 1,
+            decode_weight_bytes: 1000,
+            ..Default::default()
+        };
+        history.sample(resumed, burst);
+        let baseline = history.rates();
+
+        // One round after polling resumes accepts one of two drafts.
+        let next = Snapshot {
+            generated_tokens: 7,
+            verify_steps: 2,
+            verification_drafts: 5,
+            verification_rounds: 2,
+            accepted_drafts: 4,
+            draft_rounds: 2,
+            ..burst
+        };
+        history.sample(resumed + Duration::from_secs(1), next);
+        let rates = history.rates();
+        assert_eq!(rates.generated, 2.0);
+        assert_eq!(rates.prefill, 0.0);
+        assert_eq!(rates.verify, 1.0);
+        assert_eq!(rates.weights, 1000.0);
+        assert_eq!(rates.depth, Some(2.0));
+        assert_eq!(rates.acceptance, Some(1.0));
+        assert_eq!(baseline.generated, 0.0);
+        assert_eq!(baseline.acceptance, None);
+
+        history.sample(resumed + Duration::from_secs(2), next);
+        assert_eq!(history.rates().generated, 1.0);
+        history.sample(resumed + Duration::from_millis(2500), next);
+        assert_eq!(history.rates().generated, 0.0);
+        assert_eq!(history.rates().depth, None);
+        assert_eq!(history.rates().acceptance, None);
     }
 
     #[test]
