@@ -19,7 +19,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Ipv6Addr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -295,12 +295,13 @@ fn option_value(args: &[String], name: &str) -> Option<String> {
 
 /// The base HTTP URL of rank zero for its last `--host` and `--port` options, falling back to
 /// `config`'s `[server]` host/port and then `127.0.0.1:8000`; a wildcard bind is reached through
-/// the loopback address.
+/// loopback in the same address family, since IPv6 listeners need not accept IPv4.
 pub fn base_url_with_config(rank_zero: &[String], config: &crate::config::Configuration) -> String {
     let raw_host = option_value(rank_zero, "--host")
         .or_else(|| config.server.host.map(|h| h.to_string()));
     let host = match raw_host.as_deref() {
-        None | Some("0.0.0.0") | Some("::") => "127.0.0.1".to_owned(),
+        None | Some("0.0.0.0") => "127.0.0.1".to_owned(),
+        Some(host) if host.parse() == Ok(Ipv6Addr::UNSPECIFIED) => "[::1]".to_owned(),
         Some(host) if host.contains(':') => format!("[{host}]"),
         Some(host) => host.to_owned(),
     };
@@ -6473,6 +6474,28 @@ pub mod tests {
     }
 
     #[test]
+    fn ipv6_wildcard_uses_ipv6_loopback_for_rank_zero() {
+        use crate::cli::{Cli, Command, OrbitCommand};
+        use clap::Parser;
+
+        let cfg =
+            crate::config::Configuration::parse("[server]\nhost = '::'\nport = 9123\n").unwrap();
+        assert_eq!(base_url_with_config(&[], &cfg), "http://[::1]:9123");
+
+        let cli = Cli::try_parse_from(["flare", "orbit", "run", "model", "--host", "::"]).unwrap();
+        let Command::Orbit(args) = cli.command else {
+            panic!()
+        };
+        let OrbitCommand::Run(run) = args.command else {
+            panic!()
+        };
+        assert_eq!(
+            metrics_url(&run.rank_zero_options()),
+            "http://[::1]:8000/metrics?format=json"
+        );
+    }
+
+    #[test]
     fn metrics_urls_follow_rank_zero_bind_options() {
         assert_eq!(
             metrics_url(&[]),
@@ -6541,7 +6564,11 @@ pub mod tests {
             ),
             (
                 &["--host=::", "--port=9000"],
-                "http://127.0.0.1:9000/metrics?format=json",
+                "http://[::1]:9000/metrics?format=json",
+            ),
+            (
+                &["--host", "0:0:0:0:0:0:0:0", "--port", "9001"],
+                "http://[::1]:9001/metrics?format=json",
             ),
         ];
         for (options, expected) in cases {
