@@ -124,7 +124,10 @@ fn legacy_summary(root: &Root, entry: &Entry) -> Result<EntrySummary> {
     let cache = value.get("cache").cloned().unwrap_or_default();
     Ok(EntrySummary {
         form: "legacy",
-        format_version: 4,
+        format_version: value["core"]["format_version"]
+            .as_u64()
+            .and_then(|version| u32::try_from(version).ok())
+            .ok_or("invalid legacy model index version")?,
         model_identity,
         hardware_identity,
         deployments: vec![DeploymentSummary {
@@ -5467,6 +5470,19 @@ mod tests {
         assert!(root.versions("../invalid").is_err());
         fs::write(root.path().join("models").join("broken"), b"not a directory").unwrap();
         assert!(root.versions("broken").is_err());
+    }
+
+    #[test]
+    fn legacy_summary_reports_the_model_index_version() {
+        let temporary = Temporary::new();
+        let root = temporary.root();
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        for (name, version) in [("legacy-custom", 4), ("legacy-cluster-custom", 5)] {
+            let primary = fixtures.join(name).join("model.safetensors");
+            let entry = root.import_legacy(&primary, name, "entry").unwrap();
+            let summary = root.summarize_entry(&entry).unwrap();
+            assert_eq!(summary.format_version, version, "{name}");
+        }
     }
 
     #[test]
