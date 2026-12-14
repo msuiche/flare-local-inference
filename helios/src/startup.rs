@@ -152,7 +152,8 @@ impl StartupProgress {
     pub fn stderr_rows() -> Self {
         Self {
             enabled: true,
-            terminal: std::io::stderr().is_terminal(),
+            terminal: std::io::stderr().is_terminal()
+                && !std::env::var("TERM").is_ok_and(|term| term == "dumb"),
             output: Arc::new(Mutex::new(Output)),
             observation: None,
             started: Instant::now(),
@@ -242,7 +243,7 @@ impl StartupProgress {
     }
 
     fn show_banner(&self) {
-        if !self.terminal || std::env::var("TERM").is_ok_and(|term| term == "dumb") {
+        if !self.terminal {
             return;
         }
         let (width, _) = terminal_size();
