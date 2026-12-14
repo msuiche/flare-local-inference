@@ -153,3 +153,66 @@ fn byte_starts(pending: &[Pending<'_>], text: &str) -> Option<Vec<(usize, bool)>
         (start, pending.silent || pending.bytes.is_empty() || source <= stripped)
     }).collect())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frontend::{Asset, FrontendAssets};
+    use crate::server::{inference::LogprobOptions, logprobs};
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
+    #[test]
+    fn byte_level_logprobs_preserve_literal_added_tokens_and_partial_bytes() {
+        let name = "Café de Paris";
+        let tokenizer = crate::grammar::tests::byte_tokenizer_with(&[name]);
+        let token = tokenizer.token_to_id(name).unwrap();
+        let root = std::env::temp_dir().join(format!("flare-logprob-bytes-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let asset = |file: &str, bytes: &[u8]| {
+            let path = root.join(file);
+            std::fs::write(&path, bytes).unwrap();
+            Asset {
+                path,
+                range: None,
+                sha256: format!("{:x}", Sha256::digest(bytes)),
+            }
+        };
+        let frontend = Frontend::load(
+            FrontendAssets {
+                tokenizer: asset(
+                    "tokenizer.json",
+                    tokenizer.to_string(false).unwrap().as_bytes(),
+                ),
+                tokens: Default::default(),
+                chat_template: Some(asset(
+                    "template.jinja",
+                    b"{% mark %}{{ messages[0].content }}",
+                )),
+            },
+            Default::default(),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+
+        let value = TokenLogprobs {
+            token,
+            logprob: -2.0,
+            top: vec![(tokenizer.token_to_id("ä").unwrap(), -1.0)],
+        };
+        let mut spans = TokenSpans::new(&frontend);
+        let span = spans.push(token, Some(value)).unwrap().unwrap();
+        assert_eq!(span.text, name);
+        let options = LogprobOptions {
+            ids: vec![],
+            top: 1,
+            token_ids: false,
+        };
+        let entry = span.tokens[0].logprob.as_ref().unwrap();
+        let formatted = logprobs::format(entry, &options, &frontend).unwrap();
+        let content = &logprobs::chat(&[formatted])["content"][0];
+        assert_eq!(content["token"], span.text);
+        assert_eq!(content["bytes"], json!(name.as_bytes()));
+        assert_eq!(content["top_logprobs"][0]["bytes"], json!([0xe4]));
+    }
+}

@@ -77,7 +77,8 @@ fn decode_piece(
                 if let Some(byte) = mapping.get(&character) {
                     output.push(*byte);
                 } else {
-                    output.extend(character.to_string().bytes());
+                    // ByteLevel treats the entire token as literal UTF-8 if any character is unmapped.
+                    return Ok(text.into_bytes());
                 }
             }
             Ok(output)
