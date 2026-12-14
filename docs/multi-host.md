@@ -200,10 +200,10 @@ payloads.
 
 ## Prepare the core
 
-Multi-host preparation runs directly on each host via `ignition export` and `ignition join`
-(never through Orbit agents). This repository provides the recipe-free `ignition-core` entry
-point (`pyproject.toml`); official model recipes, supported rank counts, and the
-recipe-bundled `ignition` CLI live in
+Multi-host preparation runs `ignition export` on rank zero and `ignition join` on the peers.
+Operators can start these processes directly or use paired Orbit agents as described below.
+This repository provides the recipe-free `ignition-core` entry point (`pyproject.toml`);
+official model recipes, supported rank counts, and the recipe-bundled `ignition` CLI live in
 [`local-inference-lab/hyperflare-recipes`](https://github.com/local-inference-lab/hyperflare-recipes).
 Every host must run matching Flare, Ignition, and FlashInfer sources
 (`flashinfer-python` tracks `local-inference-lab/flashinfer` `main` in
@@ -211,9 +211,13 @@ Every host must run matching Flare, Ignition, and FlashInfer sources
 
 `HostRendezvous` ([`ignition/preparation/host_ranks.py`](../ignition/preparation/host_ranks.py))
 admits 2 through 16 ranks (`2..=16`); `--rendezvous` and `ignition join` require `IPv4:PORT`.
-Provision identical `[preparation] checkpoint_token_file` contents (default
-`~/.config/flare/agent.token`, mode `0600`, at least 32 random bytes, separate from Orbit
-keys) on every host for unencrypted HMAC frame authentication:
+Preparation can run directly on each host (below) or through paired Orbit agents via
+`flare orbit prepare` (which generates and distributes an ephemeral 32-byte `0600` token per
+run and overrides `[preparation] checkpoint_token_file` automatically via
+`--checkpoint-token-file`; see [Orbit](orbit.md)). For direct runs, provision identical
+`[preparation] checkpoint_token_file` contents (default `~/.config/flare/agent.token`, mode
+`0600`, at least 32 random bytes, separate from Orbit keys) on every host for unencrypted
+HMAC frame authentication:
 
 ```sh
 .venv/bin/ignition export RECIPE --ranks 4 --rendezvous 10.200.0.12:29630 --gpus 0 [--roce-ring | --roce-chain]
@@ -252,8 +256,8 @@ mutually exclusive, and ranks reject shape mismatches before route planning:
   Every rank opens direct RC queue pairs to every peer (`relays() == false`, zero CPU relay
   mailboxes), relying on ConnectX-7 NIC-level hardware hairpin (`tc flower skip_sw` `in_hw`)
   on intermediate hosts to forward non-neighbor RoCEv2 UDP/4791 packets directly in hardware.
-  `flare run` also accepts explicit `--roce-hairpin` (mutually exclusive with `--roce-proxy`)
-  so Orbit agents fail fast against pre-hairpin executables.
+  `flare run` and `flare orbit run` also accept explicit `--roce-hairpin` (mutually exclusive
+  with `--roce-proxy`) so Orbit agents fail fast against pre-hairpin executables.
 - **Host CPU proxy relay (`--roce-ring --roce-proxy` / `--roce-chain --roce-proxy`,
   `Shape::Ring` / `Shape::Chain`, `2..=16` ranks):** Connects neighboring queue pairs only
   (even on a switch) and forwards non-neighbor transfers on host CPUs—following the shorter

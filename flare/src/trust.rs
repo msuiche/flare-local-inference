@@ -607,8 +607,8 @@ impl Review {
         &self.core
     }
 
-    /// Bind explicit consent to the authenticated fingerprint and exact signed namespace.
-    pub fn accept(
+    /// Verify and authorize a reviewed core without writing to the persistent trust store.
+    pub fn authorize_without_persisting(
         self,
         acceptance: &Acceptance,
         verify_weights: bool,
@@ -627,26 +627,43 @@ impl Review {
             verify_payloads,
             progress,
         )?;
+        Ok((authorized, publisher))
+    }
+
+    /// Bind explicit consent to the authenticated fingerprint and exact signed namespace.
+    pub fn accept(
+        self,
+        acceptance: &Acceptance,
+        verify_weights: bool,
+        verify_payloads: bool,
+        progress: Option<&flare_helios::startup::StartupProgress>,
+    ) -> Result<(AuthorizedCore, Publisher)> {
+        let identity_label = match self.resolved.identity {
+            Identity::Verified => "huggingface.co",
+            _ => "profile",
+        };
+        let remembered = self.resolved.remembered.clone();
+        let store_path = self.resolved.store_path.clone();
+        let (authorized, publisher) = self.authorize_without_persisting(
+            acceptance,
+            verify_weights,
+            verify_payloads,
+            progress,
+        )?;
         let entry = Entry {
             fingerprint: acceptance.fingerprint.clone(),
             namespace: acceptance.namespace.clone(),
             public_key: Some(hex(&publisher.public_key)),
             name: Some(publisher.name.clone()),
-            identity: Some(
-                match self.resolved.identity {
-                    Identity::Verified => "huggingface.co",
-                    _ => "profile",
-                }
-                .into(),
-            ),
+            identity: Some(identity_label.into()),
         };
-        let current = self.resolved.remembered.as_ref().is_some_and(|previous| {
+        let current = remembered.as_ref().is_some_and(|previous| {
             previous.public_key == entry.public_key
                 && previous.name == entry.name
                 && previous.identity == entry.identity
         });
         if !current {
-            modify(&self.resolved.store_path, |store| {
+            modify(&store_path, |store| {
                 store.trusted.retain(|previous| {
                     !(previous.fingerprint == entry.fingerprint
                         && previous.namespace == entry.namespace)

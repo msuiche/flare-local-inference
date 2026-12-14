@@ -318,6 +318,33 @@ and PTR/TXT up to 75 min). Startup failures (UDP 5353, no multicast interface,
 hostname error) log `Could not advertise over mDNS: REASON` once without
 delaying serving. mDNS does not cross routers or Docker bridge networks.
 
+### Orbit agent advertisement (`_flare-agent._tcp.local.`)
+
+A resident Orbit agent (`flare agent`) advertises `_flare-agent._tcp.local.` on
+non-loopback listener addresses using the same interface-scoping rules above,
+unless `--no-mdns` (or `flare agent install --no-mdns`) is specified. Unlike
+`flare run`, whose default bind address is `127.0.0.1`, `flare agent` defaults
+to `0.0.0.0:29900`, so agent advertisement is active by default on non-loopback
+interfaces.
+
+The instance name is `<hostname>:<port>`, the SRV target is
+`flare-agent-<fp_prefix>.local.` (using up to 16 alphanumeric characters of the
+node fingerprint, or the port if empty), and the TXT record carries these five
+keys:
+
+| Key | Value |
+| --- | --- |
+| `v` | Agent wire protocol version (currently `7`) |
+| `fp` | Node public-key fingerprint (64 lowercase hex characters) |
+| `paired` | `1` when an authorized controller set is present, otherwise `0` |
+| `gpu` | First GPU product name read without creating a CUDA context, or empty |
+| `rails` | RoCE endpoints as `name address/prefix` per IPv4 device, or `name -` otherwise |
+
+The agent refreshes the live TXT record after `PAIR` and `CONTROLLERS` updates
+and sends an mDNS goodbye when it exits cleanly. `flare orbit discover` browses
+`_flare-agent._tcp.local.` (default 3 seconds) and `flare orbit pair` resolves
+bare advertised names against discovered fingerprints.
+
 ## Conversation and tool semantics
 
 `helios/src/server/inference.rs` holds neutral conversation parts,

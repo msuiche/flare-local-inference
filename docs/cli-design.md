@@ -55,9 +55,11 @@ See `flare-cli/src/cli.rs` for the full `flare` subcommand and flag grammar:
   aliasing `flare download`, `downloads`, `select`, `remove`, `gc`);
   `--core-cache` accepts aliases `--model-cache` and `--package-cache`.
 - Multi-host (Unix only; Windows rejects them): `agent` (`install`, `pair`,
-  `reset`), `orbit` (`pair`, `controllers`, `status`, `run`, `attach`, `stop`,
-  `sleep`, `wake`, `rm`, `forget`, `push`, `cores` aliasing `packages`, `ls`,
-  `dashboard`); see [multi-host serving](multi-host.md) and [Orbit](orbit.md).
+  `reset`; `--no-mdns` suppresses `_flare-agent._tcp.local.` broadcast), `orbit`
+  (`discover`, `pair`, `controllers`, `check`, `prepare`, `apply`, `status`,
+  `run`, `attach`, `stop`, `sleep`, `wake`, `rm`, `forget`, `push`, `cores` aliasing `packages`,
+  `ls`, `dashboard`); see [multi-host serving](multi-host.md) and
+  [Orbit](orbit.md).
 
 `flare run --hosts` runs rank 0 locally and forwards resolved options to paired
 peers. `flare orbit run` applies serving flags (including `--roce-switch-only`)
@@ -440,7 +442,7 @@ below; additional optional keys are accepted when added manually:
 | `[publishing]` | *(empty table header)* | `signing_key`, `namespace`, `official_source` |
 | `[server]` | `host`, `port`, `api_key`, `thinking_token_budget` | `advertise` (`flare run` disables mDNS if `false`; desktop advertises only if `true`), `scheduler_checkpoint_extra_work_fraction` |
 | `[defaults]` | `model`, `max_concurrency` | — |
-| `[preparation]` | `compile_workers`, `autotune_effort` | `checkpoint_token_file` |
+| `[preparation]` | `compile_workers`, `autotune_effort` | `checkpoint_token_file`, `checkout` |
 | `[memory]` | `reserve` | `pool_vram`, `pool_ram` (`0`, `12G`, `-8G`, `0.25`), `kv_cache_extend` (`off`, `auto`, `ram`, `512k`, `2M`) |
 | `[prefix_cache]` | *(omitted)* | `memory`, `background_batch_bytes` (`1M..=16M`), `disk_limit`, `drain_on_shutdown`, `max_age`, `compression` (`deny_unknown_fields` in native Flare) |
 | `[models.<name>]` | *(omitted)* | `max_concurrency` |
@@ -604,7 +606,7 @@ recipe obligations, see [model development](model-development.md).
 `ignition export` and `ignition debug-serve` accept `--roce-ring` or
 `--roce-chain` with `--ranks N`; `flare run`, `flare orbit run`, and
 `flare orbit push` accept mutually exclusive `--roce-ring` or `--roce-chain`
-with optional `--roce-proxy` for multi-host cores (`flare run` also accepts
+with optional `--roce-proxy` for multi-host cores (`flare run` and `flare orbit run` also accept
 explicit `--roce-hairpin`, mutually exclusive with `--roce-proxy`, so Orbit
 agents fail fast against executables without hardware-hairpin support). Both
 `--roce-ring` and `--roce-chain` default to ConnectX-7 NIC hardware-hairpin

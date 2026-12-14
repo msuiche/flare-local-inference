@@ -380,8 +380,18 @@ impl Session {
         self.role
     }
 
+    /// Clone the underlying TCP socket so another thread can shut down a blocking read immediately.
+    pub fn shutdown_handle(&self) -> io::Result<TcpStream> {
+        self.stream.try_clone()
+    }
+
     pub fn set_read_timeout(&mut self, timeout: Option<Duration>) -> Result<(), Failure> {
         self.stream.set_read_timeout(timeout)?;
+        Ok(())
+    }
+
+    pub fn set_write_timeout(&mut self, timeout: Option<Duration>) -> Result<(), Failure> {
+        self.stream.set_write_timeout(timeout)?;
         Ok(())
     }
 

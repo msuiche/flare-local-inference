@@ -24,6 +24,7 @@ pub struct Configuration {
     pub prefix_cache: PrefixCache,
     pub paths: Paths,
     pub roce: Roce,
+    pub preparation: Preparation,
 }
 
 #[derive(Default, Deserialize)]
@@ -89,6 +90,12 @@ pub struct Paths {
     pub hub_cache: Option<String>,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct Preparation {
+    pub checkout: Option<String>,
+}
+
 impl Configuration {
     pub fn load(path: &Path, required: bool) -> Result<Self, Failure> {
         let text = match fs::read_to_string(path) {
@@ -103,8 +110,11 @@ impl Configuration {
 
     pub fn parse(text: &str) -> Result<Self, Failure> {
         let configuration: Self = toml::from_str(text)?;
-        if configuration.server.scheduler_checkpoint_extra_work_fraction.is_some_and(|value|
-            !value.is_finite() || !(0.0..=1.0).contains(&value)) {
+        if configuration
+            .server
+            .scheduler_checkpoint_extra_work_fraction
+            .is_some_and(|value| !value.is_finite() || !(0.0..=1.0).contains(&value))
+        {
             return Err("server.scheduler_checkpoint_extra_work_fraction must be finite and between zero and one".into());
         }
         configuration.sleep_on_idle()?;
@@ -176,6 +186,12 @@ impl Configuration {
         nonempty(self.paths.hub_cache.as_deref()).map(|path| expand(home, Path::new(path)))
     }
 
+    /// Checkout directory whose `.venv` runs `ignition` for Orbit-managed preparation.
+    pub fn preparation_checkout(&self, home: &Path) -> Option<PathBuf> {
+        nonempty(self.preparation.checkout.as_deref())
+            .map(|path| expand(home, Path::new(path.trim())))
+    }
+
     pub fn api_key(&self, file: Option<&Path>) -> Result<String, Failure> {
         match file {
             Some(path) => fs::read_to_string(path)
@@ -229,5 +245,26 @@ pub fn expand(home: &Path, path: &Path) -> PathBuf {
     match path.strip_prefix("~") {
         Ok(rest) => home.join(rest),
         Err(_) => path.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preparation_checkout_trims_whitespace_before_tilde_expansion() {
+        let cfg: Configuration = toml::from_str(
+            r#"
+[preparation]
+checkout = "  ~/src/hyperflare-inference  "
+"#,
+        )
+        .unwrap();
+        let home = Path::new("/tmp/test-home");
+        assert_eq!(
+            cfg.preparation_checkout(home),
+            Some(home.join("src/hyperflare-inference"))
+        );
     }
 }

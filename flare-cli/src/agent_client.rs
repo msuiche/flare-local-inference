@@ -47,8 +47,22 @@ impl Client {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn save(&self) -> Result<(), Failure> {
+        let _lock = crate::orbit::store::OrbitFileLock::acquire(&self.orbit_path)?;
         self.orbit.save(&self.orbit_path)
+    }
+
+    /// Persist `orbit` while the caller already holds `OrbitFileLock` for `self.orbit_path`,
+    /// avoiding self-deadlocking on a second exclusive `flock` open file description.
+    pub(crate) fn save_locked(
+        &mut self,
+        orbit: Orbit,
+        _lock: &crate::orbit::store::OrbitFileLock,
+    ) -> Result<(), Failure> {
+        orbit.save(&self.orbit_path)?;
+        self.orbit = orbit;
+        Ok(())
     }
 
     pub(crate) fn revision(&self) -> Result<u64, Failure> {
@@ -58,6 +72,19 @@ impl Client {
     // ---- sessions ------------------------------------------------------------------------------
 
     pub(crate) fn node_session(&self, node: &Node) -> Result<(Session, Hello), Failure> {
+        self.node_session_with_sync(node, true)
+    }
+
+    /// Connect and authenticate `node` without sending `CONTROLLERS` updates (for read-only previews).
+    pub(crate) fn node_session_readonly(&self, node: &Node) -> Result<(Session, Hello), Failure> {
+        self.node_session_with_sync(node, false)
+    }
+
+    fn node_session_with_sync(
+        &self,
+        node: &Node,
+        sync_controllers: bool,
+    ) -> Result<(Session, Hello), Failure> {
         let (mut session, mut hello) = self.handshake(&node.address)?;
         let expected = node.key()?;
         if session.remote() != expected {
@@ -69,7 +96,9 @@ impl Client {
             )
             .into());
         }
-        hello.controllers_revision = self.synchronize(&mut session, &hello)?;
+        if sync_controllers {
+            hello.controllers_revision = self.synchronize(&mut session, &hello)?;
+        }
         Ok((session, hello))
     }
 
@@ -121,18 +150,64 @@ impl Client {
     /// controller. Prints each node's name and fingerprint for comparison with what
     /// `flare agent install` printed on the host.
     pub fn pair(&mut self, hosts: &[String], code: Option<&str>) -> Result<(), Failure> {
+        let needs_discovery = hosts.iter().any(|host| {
+            let trimmed = host.trim();
+            !trimmed.is_empty()
+                && trimmed.parse::<std::net::IpAddr>().is_err()
+                && trimmed.parse::<std::net::SocketAddr>().is_err()
+                && !trimmed.contains(':')
+        });
+        let discovered = if needs_discovery {
+            match flare::mdns::discover_agents(std::time::Duration::from_secs(
+                crate::orbit::phase2::DEFAULT_DISCOVER_SECONDS,
+            )) {
+                Ok(found) => found,
+                Err(error) => {
+                    eprintln!(
+                        "warning: mDNS agent discovery failed ({error}); falling back to direct host resolution"
+                    );
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        self.pair_with_discovered(hosts, code, &discovered)
+    }
+
+    /// Pair with `hosts`, resolving bare advertised names against `discovered` before falling back
+    /// to direct hostname resolution.
+    pub fn pair_with_discovered(
+        &mut self,
+        hosts: &[String],
+        code: Option<&str>,
+        discovered: &[flare::mdns::DiscoveredAgent],
+    ) -> Result<(), Failure> {
         let record = self.pairing_record()?;
         let code_key = code.map(join_key);
         let mut failed = Vec::new();
         for host in hosts {
-            match self.pair_one(&with_port(host), &record, code_key.as_ref()) {
+            let target = match crate::orbit::phase2::resolve_pair_target(host, discovered) {
+                Ok(target) => target,
+                Err(error) => {
+                    eprintln!("{host}: {error}");
+                    failed.push(format!("{host}: {error}"));
+                    continue;
+                }
+            };
+            match self.pair_one_checked(
+                &target.address,
+                &record,
+                code_key.as_ref(),
+                target.expected_fingerprint.as_deref(),
+            ) {
                 Ok(node) => println!(
                     "paired {}  fingerprint {}  address {}",
                     node.name, node.fingerprint, node.address
                 ),
                 Err(error) => {
                     eprintln!("{host}: {error}");
-                    failed.push(host.as_str());
+                    failed.push(format!("{host}: {error}"));
                 }
             }
         }
@@ -142,14 +217,24 @@ impl Client {
         Ok(())
     }
 
-    pub(crate) fn pair_one(
+    pub(crate) fn pair_one_checked(
         &mut self,
         address: &str,
         record: &Signed,
         code_key: Option<&[u8; 32]>,
+        expected_fingerprint: Option<&str>,
     ) -> Result<Node, Failure> {
         let (mut session, hello) = self.handshake(address)?;
         let key = session.remote();
+        if let Some(expected) = expected_fingerprint
+            && key.fingerprint() != expected
+        {
+            return Err(format!(
+                "{address} authenticated fingerprint {}, differing from mDNS advertisement {expected}",
+                key.fingerprint()
+            )
+            .into());
+        }
         if let Some(known) = self
             .orbit
             .node
@@ -183,7 +268,7 @@ impl Client {
         if let Some(code_key) = code_key {
             let expected = hmac_sha256(code_key, &[b"node".as_slice(), &hash].concat());
             let proof = reply["proof"].as_str().map(unhex).transpose()?;
-            if !proof.is_some_and(|proof| constant_time_equal(&proof, &expected)) {
+            if !proof.is_some_and(|proof| crate::orbit::constant_time_equal(&proof, &expected)) {
                 return Err(
                     "the node did not prove the join code, so it may not be the host where the \
                      code was installed; it was not recorded"
@@ -197,8 +282,34 @@ impl Client {
             public_key: key.to_hex(),
             address: address.to_owned(),
         };
-        self.orbit.upsert(node.clone());
-        self.save()?;
+        let on_disk = Orbit::load(&self.orbit_path)?;
+        if let Some(latest) = &on_disk.controllers {
+            let sent_set: ControllerSet = record.verify(|_| true)?;
+            let latest_set: ControllerSet = latest.verify(|_| true)?;
+            if latest_set.revision > sent_set.revision
+                || (latest_set.revision == sent_set.revision && latest_set.keys != sent_set.keys)
+            {
+                let _ = session.request(frame::CONTROLLERS, &serde_json::to_value(latest)?)?;
+            }
+        }
+        let lock = crate::orbit::store::OrbitFileLock::acquire(&self.orbit_path)?;
+        let mut on_disk = Orbit::load(&self.orbit_path)?;
+        if let Some(known) = on_disk
+            .node
+            .iter()
+            .find(|n| n.name == node.name && n.public_key != node.public_key)
+        {
+            return Err(format!(
+                "the orbit file records another node named {} (fingerprint {}); remove it with `flare orbit forget {}` before pairing this host",
+                known.name, known.fingerprint, known.name
+            )
+            .into());
+        }
+        if on_disk.controllers.is_none() {
+            on_disk.controllers = self.orbit.controllers.clone();
+        }
+        on_disk.upsert(node.clone());
+        self.save_locked(on_disk, &lock)?;
         Ok(node)
     }
 
@@ -216,8 +327,15 @@ impl Client {
             }],
         };
         let record = Signed::sign(&self.key, &set)?;
-        self.orbit.controllers = Some(record.clone());
-        self.save()?;
+        let lock = crate::orbit::store::OrbitFileLock::acquire(&self.orbit_path)?;
+        let mut on_disk = Orbit::load(&self.orbit_path)?;
+        if let Some(record) = &on_disk.controllers {
+            let record = record.clone();
+            self.orbit = on_disk;
+            return Ok(record);
+        }
+        on_disk.controllers = Some(record.clone());
+        self.save_locked(on_disk, &lock)?;
         Ok(record)
     }
 
@@ -291,24 +409,32 @@ impl Client {
         &mut self,
         change: impl FnOnce(&mut Vec<ControllerKey>) -> Result<(), Failure>,
     ) -> Result<(), Failure> {
-        let set = self
-            .orbit
-            .controller_set()?
-            .ok_or("the orbit file has no controller set; pair a node first")?;
-        if !set.contains(&self.key.public()) {
-            return Err(self.not_a_member());
-        }
-        let mut keys = set.keys.clone();
-        change(&mut keys)?;
-        if keys.is_empty() {
-            return Err("the controller set must keep at least one controller".into());
-        }
-        let next = ControllerSet {
-            revision: set.revision + 1,
-            keys,
+        let next = {
+            let lock = crate::orbit::store::OrbitFileLock::acquire(&self.orbit_path)?;
+            let mut on_disk = if self.orbit_path.exists() {
+                Orbit::load(&self.orbit_path)?
+            } else {
+                self.orbit.clone()
+            };
+            let set = on_disk
+                .controller_set()?
+                .ok_or("the orbit file has no controller set; pair a node first")?;
+            if !set.contains(&self.key.public()) {
+                return Err(self.not_a_member());
+            }
+            let mut keys = set.keys.clone();
+            change(&mut keys)?;
+            if keys.is_empty() {
+                return Err("the controller set must keep at least one controller".into());
+            }
+            let next = ControllerSet {
+                revision: set.revision + 1,
+                keys,
+            };
+            on_disk.controllers = Some(Signed::sign(&self.key, &next)?);
+            self.save_locked(on_disk, &lock)?;
+            next
         };
-        self.orbit.controllers = Some(Signed::sign(&self.key, &next)?);
-        self.save()?;
         println!("controller set revision {}:", next.revision);
         for key in &next.keys {
             let fingerprint = PublicKey::from_hex(&key.public_key)?.fingerprint();
@@ -335,12 +461,14 @@ impl Client {
 
     /// Remove a node from the orbit file. Clusters that list it fail to resolve until edited.
     pub fn forget(&mut self, name: &str) -> Result<(), Failure> {
-        let before = self.orbit.node.len();
-        self.orbit.node.retain(|n| n.name != name);
-        if self.orbit.node.len() == before {
+        let lock = crate::orbit::store::OrbitFileLock::acquire(&self.orbit_path)?;
+        let mut on_disk = Orbit::load(&self.orbit_path)?;
+        let before = on_disk.node.len();
+        on_disk.node.retain(|n| n.name != name);
+        if on_disk.node.len() == before {
             return Err(format!("the orbit file has no node named {name}").into());
         }
-        self.save()
+        self.save_locked(on_disk, &lock)
     }
 
     /// Resolve explicitly listed paired peers without cluster placement or saved groups.
@@ -367,6 +495,56 @@ impl Client {
         Ok(result)
     }
 }
-fn constant_time_equal(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0, |d, (x, y)| d | (x ^ y)) == 0
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(name: &str) -> Node {
+        let identity = name.bytes().fold(0u8, |sum, byte| sum.wrapping_add(byte));
+        Node {
+            name: name.to_owned(),
+            fingerprint: format!("{identity:02x}").repeat(32),
+            public_key: format!("{:02x}", identity.wrapping_add(1)).repeat(32),
+            address: "127.0.0.1:29900".to_owned(),
+        }
+    }
+
+    #[test]
+    fn mutations_reload_disk_state_and_preserve_other_writers_updates() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("orbit.toml");
+        let mut initial = Orbit::default();
+        initial.upsert(node("remove"));
+        initial.upsert(node("keep"));
+        initial.save(&path).unwrap();
+
+        let mut client = Client::new(
+            Key::generate().unwrap(),
+            Orbit::load(&path).unwrap(),
+            path.clone(),
+        );
+        let mut concurrent = Orbit::load(&path).unwrap();
+        concurrent.upsert(node("from-record-writer"));
+        concurrent.save(&path).unwrap();
+        client.ensure_record().unwrap();
+        let after_record = Orbit::load(&path).unwrap();
+        assert!(after_record.controllers.is_some());
+        assert!(after_record.node("from-record-writer").is_some());
+        assert!(after_record.node("keep").is_some());
+
+        let mut client = Client::new(
+            Key::generate().unwrap(),
+            Orbit::load(&path).unwrap(),
+            path.clone(),
+        );
+        let mut concurrent = after_record;
+        concurrent.upsert(node("from-forget-writer"));
+        concurrent.save(&path).unwrap();
+        client.forget("remove").unwrap();
+        let after_forget = Orbit::load(&path).unwrap();
+        assert!(after_forget.node("remove").is_none());
+        assert!(after_forget.node("from-forget-writer").is_some());
+        assert!(after_forget.node("keep").is_some());
+    }
 }

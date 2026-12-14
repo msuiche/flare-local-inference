@@ -72,6 +72,7 @@ impl Peers {
             public_key: client.key.public().to_hex(),
             address: String::new(),
             gpus: Vec::new(),
+            rank_bytes: None,
         }];
         for (index, node) in nodes.iter().enumerate() {
             let (mut session, hello) = client.node_session(node)?;
@@ -106,6 +107,7 @@ impl Peers {
                 public_key: node.public_key.clone(),
                 address: node.address.clone(),
                 gpus,
+                rank_bytes: None,
             });
             sessions.push(session);
         }
@@ -172,6 +174,7 @@ impl Peers {
                 args.roce_proxy,
             )
             .is_hairpin(),
+            spec_digest: None,
             transfer_fabric: None,
             single_host: false,
             issued,

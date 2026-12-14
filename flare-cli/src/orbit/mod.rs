@@ -23,6 +23,7 @@ pub mod fabric;
 pub mod gpu;
 pub mod grant;
 pub mod identity;
+pub mod phase2;
 pub mod plan;
 #[cfg(test)]
 mod repository_tests;
@@ -68,6 +69,10 @@ pub mod frame {
     pub const SLEEP: u8 = 24;
     /// Remap GPU physical memory and resume serving for a sleeping rank-zero group.
     pub const WAKE: u8 = 25;
+    /// Authenticated fabric rail liveness/latency check on an idle node.
+    pub const FABRIC_CHECK: u8 = 26;
+    /// Agent-managed Ignition preparation (source-identity check and rank execution).
+    pub const PREPARE: u8 = 27;
 }
 
 pub fn hex(bytes: &[u8]) -> String {
@@ -135,11 +140,48 @@ pub fn hostname() -> String {
         .unwrap_or_else(|| "node".into())
 }
 
-/// `HOST[:PORT]` with the agent's default port applied.
+/// Shared interrupt flag set by signal handlers in the controller so blocking helpers such as
+/// `OrbitFileLock::acquire` can abort on `EINTR` instead of looping indefinitely.
+pub(crate) static INTERRUPTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn take_interrupted() -> bool {
+    INTERRUPTED.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn clear_interrupted() {
+    INTERRUPTED.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Constant-time byte-slice comparison for MACs and pairing proofs.
+pub(crate) fn constant_time_equal(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
+}
+
+/// `HOST[:PORT]` with the agent's default port applied, preserving IPv6 brackets cleanly.
 pub fn with_port(host: &str) -> String {
-    match host.rsplit_once(':') {
-        Some((_, port)) if port.parse::<u16>().is_ok() => host.to_owned(),
-        _ => format!("{host}:{PORT}"),
+    if let Ok(addr) = host.parse::<std::net::SocketAddr>() {
+        return addr.to_string();
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return std::net::SocketAddr::new(ip, PORT).to_string();
+    }
+    if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+        && let Ok(ip) = inner.parse::<std::net::IpAddr>()
+    {
+        return std::net::SocketAddr::new(ip, PORT).to_string();
+    }
+    if let Some((prefix, port)) = host.rsplit_once(':')
+        && port.parse::<u16>().is_ok()
+        && !prefix.is_empty()
+        && (!prefix.contains(':') || (prefix.starts_with('[') && prefix.ends_with(']')))
+    {
+        return host.to_owned();
+    }
+    if host.matches(':').count() >= 2 && !host.starts_with('[') {
+        format!("[{host}]:{PORT}")
+    } else {
+        format!("{host}:{PORT}")
     }
 }
 
@@ -184,4 +226,31 @@ pub fn normalize_code(text: &str) -> String {
         .filter(|c| c.is_ascii_alphanumeric())
         .map(|c| c.to_ascii_uppercase())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn with_port_handles_bare_and_bracketed_ipv6_ipv4_and_hostnames() {
+        assert_eq!(with_port("fe80::1"), format!("[fe80::1]:{PORT}"));
+        assert_eq!(with_port("fd00::1234"), format!("[fd00::1234]:{PORT}"));
+        assert_eq!(with_port("fd00::abcd"), format!("[fd00::abcd]:{PORT}"));
+        assert_eq!(with_port("[fd00::1]"), format!("[fd00::1]:{PORT}"));
+        assert_eq!(with_port("[fd00::1]:30000"), "[fd00::1]:30000");
+        assert_eq!(with_port("fe80::1%eth0"), format!("[fe80::1%eth0]:{PORT}"));
+        assert_eq!(with_port("[fe80::1%eth0]:30000"), "[fe80::1%eth0]:30000");
+        assert_eq!(with_port("10.0.0.1"), format!("10.0.0.1:{PORT}"));
+        assert_eq!(with_port("10.0.0.1:30000"), "10.0.0.1:30000");
+        assert_eq!(with_port("spark-1"), format!("spark-1:{PORT}"));
+        assert_eq!(with_port("spark-1:30000"), "spark-1:30000");
+    }
+
+    #[test]
+    fn constant_time_equal_matches_exact_bytes_only() {
+        assert!(constant_time_equal(b"abcdef", b"abcdef"));
+        assert!(!constant_time_equal(b"abcdef", b"abcdeg"));
+        assert!(!constant_time_equal(b"abc", b"abcd"));
+    }
 }

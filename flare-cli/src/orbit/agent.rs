@@ -439,6 +439,11 @@ pub struct Group {
     /// True when every rank of this group runs on this node (single-host standby overlap eligible).
     single_host: bool,
     pub core: String,
+    pub spec_digest: Option<String>,
+    /// Controller public key hex that signed the RUN grant (scopes declarative ownership).
+    pub owner: Option<String>,
+    pub world_size: Option<usize>,
+    pub rank_bytes: Option<u64>,
     /// UUIDs of the GPUs the rank holds while it runs.
     pub gpus: Vec<String>,
     pub pid: i32,
@@ -819,7 +824,10 @@ fn verify_core_inner(
     }))
 }
 
-type SpawnRequest = (Command, mpsc::SyncSender<std::io::Result<std::process::Child>>);
+type SpawnRequest = (
+    Command,
+    mpsc::SyncSender<std::io::Result<std::process::Child>>,
+);
 
 /// Persistent thread that forks rank processes on behalf of per-connection RPC handlers.
 ///
@@ -865,10 +873,59 @@ impl RankSpawner {
 
 impl Drop for RankSpawner {
     fn drop(&mut self) {
-        if let Some((tx, handle)) = self.state.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+        if let Some((tx, handle)) = self
+            .state
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
             drop(tx);
             let _ = handle.join();
         }
+    }
+}
+
+#[derive(Default)]
+struct ExclusiveOps {
+    prepares: usize,
+    checks: usize,
+    probe_listeners: usize,
+    probe_cancels: Vec<(Vec<u8>, std::sync::Weak<std::sync::atomic::AtomicBool>)>,
+}
+
+#[derive(Clone, Copy)]
+enum ExclusiveKind {
+    Prepare,
+    FabricCheck,
+}
+
+struct ExclusiveOpGuard {
+    ops: Arc<Mutex<ExclusiveOps>>,
+    kind: ExclusiveKind,
+}
+
+impl Drop for ExclusiveOpGuard {
+    fn drop(&mut self) {
+        let mut ops = self.ops.lock().unwrap();
+        match self.kind {
+            ExclusiveKind::Prepare => ops.prepares = ops.prepares.saturating_sub(1),
+            ExclusiveKind::FabricCheck => ops.checks = ops.checks.saturating_sub(1),
+        }
+    }
+}
+
+/// Holds both one slot in the node-wide probe-listener budget and a reference to the parent
+/// `FabricCheck` exclusive guard so admission stays held until every listener thread exits.
+struct ProbeListenerHold {
+    ops: Arc<Mutex<ExclusiveOps>>,
+    _check_guard: Arc<ExclusiveOpGuard>,
+}
+
+impl Drop for ProbeListenerHold {
+    fn drop(&mut self) {
+        let mut ops = self.ops.lock().unwrap();
+        ops.probe_listeners = ops.probe_listeners.saturating_sub(1);
+        ops.probe_cancels.retain(|(_, w)| w.strong_count() > 0);
     }
 }
 
@@ -885,11 +942,20 @@ pub struct Agent {
     hub_cache: Option<PathBuf>,
     /// The RoCE devices this agent's configuration admits for fabric transfers.
     roce: Selection,
+    /// Checkout whose `.venv` runs `ignition` for Orbit-managed preparation (`[preparation] checkout`).
+    preparation_checkout: Option<PathBuf>,
     /// The executable running this agent, also used for serving unless RUN overrides it.
     executable: PathBuf,
     pins: Pins,
     /// Groups started by this agent, oldest first; finished ones are retained up to a limit.
     groups: Mutex<Vec<Arc<Group>>>,
+    /// Active exclusive Phase 2 operations (`PREPARE` / `FABRIC_CHECK`), serialized with `groups`.
+    exclusive_ops: Arc<Mutex<ExclusiveOps>>,
+    /// Active `_flare-agent._tcp.local.` advertisement and bound socket address, refreshed on
+    /// pairing and controller-set updates so `flare orbit discover` reflects live pairing state.
+    mdns: Mutex<Option<(std::net::SocketAddr, flare::mdns::AgentAdvertisement)>>,
+    /// Short-lived fabric discovery snapshot shared by explicit fabric requests and mDNS refreshes.
+    fabric_cache: Mutex<Option<(Instant, Vec<u8>)>>,
     spawner: RankSpawner,
     verifier: Verifier,
     /// True for production `Agent::new`; checks metadata envelope before launching `flare run`.
@@ -902,6 +968,34 @@ pub struct Agent {
     unusable_canonical: Mutex<std::collections::HashMap<(String, String), EntryDiskIdentity>>,
     #[cfg(test)]
     fabric_endpoints: Option<Vec<u8>>,
+    #[cfg(test)]
+    prepare_identity: Option<String>,
+    #[cfg(test)]
+    prepare_runner: Option<
+        Arc<
+            dyn Fn(
+                    usize,
+                    usize,
+                    &str,
+                    Option<&str>,
+                    Option<u32>,
+                    &Path,
+                    &[String],
+                ) -> Result<(Vec<String>, i32), Failure>
+                + Send
+                + Sync,
+        >,
+    >,
+    #[cfg(test)]
+    fabric_prober: Option<
+        Arc<
+            dyn Fn(&[super::phase2::RailProbeTarget], &[u8]) -> Vec<super::phase2::RailProbeOutcome>
+                + Send
+                + Sync,
+        >,
+    >,
+    #[cfg(test)]
+    download_requests: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// How often the sampler reads GPUs and scrapes running rank-zero groups.
@@ -1124,12 +1218,7 @@ fn move_staged_tree(
 }
 
 /// Collect regular non-hidden file entries and total allocated disk bytes under `root`.
-fn entry_inventory(
-    root: &Path,
-    relative: &Path,
-    files: &mut Vec<Value>,
-    bytes: &mut u64,
-) {
+fn entry_inventory(root: &Path, relative: &Path, files: &mut Vec<Value>, bytes: &mut u64) {
     use std::os::unix::fs::MetadataExt;
     let current = if relative.as_os_str().is_empty() {
         root.to_path_buf()
@@ -1186,7 +1275,8 @@ fn entry_file_path(entry: &CacheEntry, primary: &str, name: &str) -> PathBuf {
 
 impl Agent {
     pub fn new(dir: AgentDir, cache: PathBuf) -> Result<Self, Failure> {
-        let mut agent = Self::with_fakes(dir, cache, Box::new(verify_core), Box::new(gpu::enumerate))?;
+        let mut agent =
+            Self::with_fakes(dir, cache, Box::new(verify_core), Box::new(gpu::enumerate))?;
         agent.verify_envelope_on_run = true;
         Ok(agent)
     }
@@ -1212,9 +1302,13 @@ impl Agent {
             name: super::hostname(),
             hub_cache: None,
             roce: Selection::default(),
+            preparation_checkout: None,
             executable: std::env::current_exe()?,
             pins: Pins::default(),
             groups: Mutex::new(Vec::new()),
+            exclusive_ops: Arc::new(Mutex::new(ExclusiveOps::default())),
+            mdns: Mutex::new(None),
+            fabric_cache: Mutex::new(None),
             spawner: RankSpawner::new(),
             verifier,
             verify_envelope_on_run: false,
@@ -1223,6 +1317,14 @@ impl Agent {
             unusable_canonical: Mutex::new(std::collections::HashMap::new()),
             #[cfg(test)]
             fabric_endpoints: None,
+            #[cfg(test)]
+            prepare_identity: None,
+            #[cfg(test)]
+            prepare_runner: None,
+            #[cfg(test)]
+            fabric_prober: None,
+            #[cfg(test)]
+            download_requests: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         agent.init_core_cache()?;
         Ok(agent)
@@ -1233,6 +1335,219 @@ impl Agent {
         self.core_cache = canonical_core_cache(core_cache)?;
         self.init_core_cache()?;
         Ok(self)
+    }
+
+    /// Set the host-local preparation checkout from `[preparation] checkout`.
+    pub fn with_preparation_checkout(mut self, checkout: Option<PathBuf>) -> Self {
+        self.preparation_checkout = checkout;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_fabric_endpoints(mut self, endpoints: Vec<u8>) -> Self {
+        self.fabric_endpoints = Some(endpoints);
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_prepare_hooks(
+        mut self,
+        identity: String,
+        runner: impl Fn(
+            usize,
+            usize,
+            &str,
+            Option<&str>,
+            Option<u32>,
+            &Path,
+            &[String],
+        ) -> Result<(Vec<String>, i32), Failure>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.prepare_identity = Some(identity);
+        self.prepare_runner = Some(Arc::new(runner));
+        self
+    }
+
+    #[cfg(test)]
+    pub fn download_request_count(&self) -> usize {
+        self.download_requests
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub fn with_fabric_prober(
+        mut self,
+        prober: impl Fn(
+            &[super::phase2::RailProbeTarget],
+            &[u8],
+        ) -> Vec<super::phase2::RailProbeOutcome>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.fabric_prober = Some(Arc::new(prober));
+        self
+    }
+
+    #[cfg(test)]
+    pub fn spawn_test_group(
+        self: &Arc<Self>,
+        id: &str,
+        name: &str,
+        rank: usize,
+        gpus: Vec<String>,
+        spec_digest: Option<String>,
+        owner: Option<String>,
+    ) -> Arc<Group> {
+        let mut command = Command::new("sleep");
+        command
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        unsafe {
+            command.pre_exec(|| {
+                libc::setpgid(0, 0);
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().expect("spawn sleep");
+        let group = Arc::new(Group {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            rank,
+            single_host: true,
+            core: "/test/model.safetensors".into(),
+            spec_digest,
+            owner,
+            world_size: Some(1),
+            rank_bytes: Some(40 << 30),
+            gpus,
+            pid: child.id() as i32,
+            reap: Mutex::new(()),
+            exited: AtomicBool::new(false),
+            metrics_url: None,
+            api_url: None,
+            api_key_file: None,
+            config_file: None,
+            started: Instant::now(),
+            metrics: Mutex::new(None),
+            sleep_state: Mutex::new(GroupSleepState::Awake),
+            log: Mutex::new(Log {
+                lines: VecDeque::new(),
+                bytes: 0,
+                exit: None,
+                subscribers: Vec::new(),
+                pins: None,
+                core_lease: None,
+                staging_lease: None,
+            }),
+        });
+        self.groups.lock().unwrap().push(group.clone());
+        let watched = group.clone();
+        thread::spawn(move || {
+            let status = child.wait();
+            let _reap = watched.reap.lock().unwrap();
+            watched.exited.store(true, Ordering::Release);
+            let code = status.ok().and_then(|s| s.code()).unwrap_or(-1);
+            watched.finish(code);
+        });
+        group
+    }
+
+    fn fabric_record(&self) -> Result<Vec<u8>, Failure> {
+        #[cfg(test)]
+        if let Some(endpoints) = &self.fabric_endpoints {
+            return Ok(endpoints.clone());
+        }
+        let now = Instant::now();
+        if let Some((cached_at, raw)) = self.fabric_cache.lock().unwrap().as_ref()
+            && now.saturating_duration_since(*cached_at) < Duration::from_secs(5)
+        {
+            return Ok(raw.clone());
+        }
+        let raw = super::fabric::discover(&self.roce)?;
+        *self.fabric_cache.lock().unwrap() = Some((Instant::now(), raw.clone()));
+        Ok(raw)
+    }
+
+    /// Atomically admit a Phase 2 exclusive operation (`PREPARE` or `FABRIC_CHECK`) under the
+    /// `groups` lock so it cannot race with serving `RUN` or another exclusive operation.
+    fn acquire_exclusive(&self, kind: ExclusiveKind) -> Result<ExclusiveOpGuard, Failure> {
+        let groups = self.groups.lock().unwrap();
+        if groups.iter().any(|group| group.running()) {
+            return Err(match kind {
+                ExclusiveKind::FabricCheck => {
+                    "fabric check requires a node with no running group".into()
+                }
+                ExclusiveKind::Prepare => {
+                    "preparation requires a node with no running group".into()
+                }
+            });
+        }
+        let mut ops = self.exclusive_ops.lock().unwrap();
+        match kind {
+            ExclusiveKind::Prepare => {
+                if ops.prepares > 0 || ops.checks > 0 {
+                    return Err(
+                        "another preparation or fabric check is already active on this node".into(),
+                    );
+                }
+                ops.prepares += 1;
+            }
+            ExclusiveKind::FabricCheck => {
+                if ops.prepares > 0 {
+                    return Err("fabric check cannot run while preparation is active".into());
+                }
+                ops.checks += 1;
+            }
+        }
+        Ok(ExclusiveOpGuard {
+            ops: self.exclusive_ops.clone(),
+            kind,
+        })
+    }
+
+    fn mdns_endpoint(&self, address: std::net::SocketAddr) -> flare::mdns::AgentEndpoint {
+        let paired = self.dir.controllers().ok().flatten().is_some();
+        let gpu = (self.gpus)()
+            .ok()
+            .and_then(|gpus| gpus.into_iter().next().map(|g| g.name))
+            .unwrap_or_default();
+        let rails = self
+            .fabric_record()
+            .map(|raw| flare::mdns::format_rails_txt(&raw))
+            .unwrap_or_default();
+        flare::mdns::AgentEndpoint {
+            address,
+            name: self.name.clone(),
+            version: PROTOCOL_VERSION,
+            fingerprint: self.key.public().fingerprint(),
+            paired,
+            gpu,
+            rails,
+        }
+    }
+
+    /// Refresh the live `_flare-agent._tcp.local.` TXT record (for example after pairing or
+    /// controller-set changes) so `flare orbit discover` reflects the updated pairing state.
+    pub fn refresh_mdns(&self) {
+        let addr = {
+            let guard = self.mdns.lock().unwrap();
+            guard.as_ref().map(|(addr, _)| *addr)
+        };
+        let Some(addr) = addr else {
+            return;
+        };
+        let endpoint = self.mdns_endpoint(addr);
+        if let Some((_, adv)) = self.mdns.lock().unwrap().as_mut()
+            && let Err(error) = adv.update(&endpoint)
+        {
+            eprintln!("could not refresh agent mDNS advertisement: {error}");
+        }
     }
 
     fn init_core_cache(&self) -> Result<(), Failure> {
@@ -1257,7 +1572,10 @@ impl Agent {
 
     /// Resolve a published verified Orbit or serving-bootstrap entry in `core_cache`.
     #[cfg(test)]
-    pub(crate) fn resolve_orbit_entry(&self, directory: &str) -> Result<Option<CacheEntry>, Failure> {
+    pub(crate) fn resolve_orbit_entry(
+        &self,
+        directory: &str,
+    ) -> Result<Option<CacheEntry>, Failure> {
         self.resolve_orbit_entry_matching(directory, None)
     }
 
@@ -1935,6 +2253,10 @@ impl Agent {
 
     /// Verify a grant against this node's controllers and reject expired grants.
     fn grant(&self, signed: &Value) -> Result<Grant, Failure> {
+        Ok(self.grant_with_signer(signed)?.0)
+    }
+
+    fn grant_with_signer(&self, signed: &Value) -> Result<(Grant, String), Failure> {
         let signed: Signed = serde_json::from_value(signed.clone())?;
         let Some((_, set)) = self.dir.controllers()? else {
             return Err("this node is not paired with any controller".into());
@@ -1946,7 +2268,7 @@ impl Agent {
         if !grant.current(now()) {
             return Err(GRANT_EXPIRED.into());
         }
-        Ok(grant)
+        Ok((grant, signed.signer))
     }
 
     fn groups(&self) -> Vec<Arc<Group>> {
@@ -2083,6 +2405,8 @@ pub fn serve(
     core_cache: PathBuf,
     hub_cache: PathBuf,
     roce: Selection,
+    preparation_checkout: Option<PathBuf>,
+    advertise_mdns: bool,
 ) -> Result<(), Failure> {
     let listener =
         TcpListener::bind(listen).map_err(|e| format!("cannot listen on {listen}: {e}"))?;
@@ -2090,13 +2414,27 @@ pub fn serve(
         Agent::new(dir, cache)?
             .with_core_cache(core_cache)?
             .with_hub_cache(Some(hub_cache))
-            .with_roce(roce),
+            .with_roce(roce)
+            .with_preparation_checkout(preparation_checkout),
     );
+    let local_addr = listener.local_addr()?;
+    if advertise_mdns {
+        let endpoint = agent.mdns_endpoint(local_addr);
+        match flare::mdns::AgentAdvertisement::register(&endpoint) {
+            Ok(Some(adv)) => {
+                *agent.mdns.lock().unwrap() = Some((local_addr, adv));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                eprintln!("warning: mDNS agent advertisement disabled: {error}");
+            }
+        }
+    }
     eprintln!(
         "flare agent {} ({}) listening on {}; core cache {}; {}",
         agent.name,
         agent.key.public().fingerprint(),
-        listener.local_addr()?,
+        local_addr,
         agent.core_cache.display(),
         match agent.dir.controllers()? {
             Some((_, set)) => format!("controller set revision {}", set.revision),
@@ -2125,7 +2463,9 @@ pub fn serve_on(listener: TcpListener, agent: Arc<Agent>) -> Result<(), Failure>
                 .peer_addr()
                 .map(|a| a.to_string())
                 .unwrap_or_default();
-            eprintln!("shedding connection from {peer}: active session limit ({MAX_SESSIONS}) reached");
+            eprintln!(
+                "shedding connection from {peer}: active session limit ({MAX_SESSIONS}) reached"
+            );
             drop(stream);
             continue;
         };
@@ -2189,18 +2529,34 @@ fn session(
         let result = match tag {
             frame::PAIR => {
                 let request = json_body(&mut session, length)?;
-                pair(agent, &mut session, &hello, &request)
+                let reply = pair(agent, &mut session, &hello, &request);
+                if reply.is_ok() {
+                    agent.refresh_mdns();
+                }
+                reply
             }
             frame::FETCH => {
                 let request = json_body(&mut session, length)?;
-                match fetch(agent, &mut session, &mut pinned, &mut preauth_guard, &request) {
+                match fetch(
+                    agent,
+                    &mut session,
+                    &mut pinned,
+                    &mut preauth_guard,
+                    &request,
+                ) {
                     Ok(()) => continue,
                     Err(error) => Err(error),
                 }
             }
             frame::FETCH_FABRIC => {
                 let request = json_body(&mut session, length)?;
-                match fetch_fabric(agent, &mut session, &mut pinned, &mut preauth_guard, &request) {
+                match fetch_fabric(
+                    agent,
+                    &mut session,
+                    &mut pinned,
+                    &mut preauth_guard,
+                    &request,
+                ) {
                     Ok(()) => continue,
                     Err(error) => Err(error),
                 }
@@ -2260,13 +2616,15 @@ fn session(
                 let request = json_body(&mut session, length)?;
                 stop(agent, &request)
             }
-            frame::SLEEP => {
+            frame::SLEEP | frame::WAKE => {
                 let request = json_body(&mut session, length)?;
-                sleep_group(agent, &request)
-            }
-            frame::WAKE => {
-                let request = json_body(&mut session, length)?;
-                wake_group(agent, &request)
+                if !hello.sleep {
+                    Err("controller did not negotiate sleep/wake".into())
+                } else if tag == frame::SLEEP {
+                    sleep_group(agent, &request)
+                } else {
+                    wake_group(agent, &request)
+                }
             }
             frame::REMOVE => {
                 let request = json_body(&mut session, length)?;
@@ -2278,12 +2636,22 @@ fn session(
             }
             frame::FABRIC => {
                 session.read_body(length, FRAME_LIMIT)?;
-                #[cfg(test)]
-                if let Some(endpoints) = &agent.fabric_endpoints {
-                    session.ok(endpoints)?;
-                    continue;
+                agent.fabric_record()
+            }
+            frame::FABRIC_CHECK => {
+                let request = json_body(&mut session, length)?;
+                fabric_check(agent, &request)
+            }
+            frame::PREPARE => {
+                let request = json_body(&mut session, length)?;
+                match request["action"].as_str() {
+                    Some("identity") => prepare_identity(agent),
+                    Some("start") => match prepare_start(agent, &mut session, &request) {
+                        Ok(()) => return Ok(()),
+                        Err(error) => Err(error),
+                    },
+                    other => Err(format!("unknown PREPARE action {other:?}").into()),
                 }
-                super::fabric::discover(&agent.roce)
             }
             frame::METRICS => {
                 session.read_body(length, FRAME_LIMIT)?;
@@ -2301,6 +2669,10 @@ fn session(
                 stat(&request)
             }
             frame::DOWNLOAD => {
+                #[cfg(test)]
+                agent
+                    .download_requests
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let mut request: DownloadRequest =
                     serde_json::from_value(json_body(&mut session, length)?)?;
                 request.options = node_download_options(
@@ -2361,10 +2733,6 @@ fn session(
     }
 }
 
-fn constant_time_equal(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0, |d, (x, y)| d | (x ^ y)) == 0
-}
-
 fn pair(
     agent: &Agent,
     session: &mut Session,
@@ -2388,7 +2756,7 @@ fn pair(
     match (agent.dir.join_code()?, request["proof"].as_str()) {
         (Some(code), Some(proof)) => {
             let expected = hmac_sha256(&code.key, &[b"controller".as_slice(), &hash].concat());
-            if !constant_time_equal(&super::unhex(proof)?, &expected) {
+            if !super::constant_time_equal(&super::unhex(proof)?, &expected) {
                 return Err("join code proof rejected".into());
             }
             let set = agent.dir.apply_controllers(&record)?;
@@ -3854,7 +4222,9 @@ fn transfer(
             continue;
         }
         if source_key == agent.key.public() {
-            return Err(format!("{directory}: staged file {name} is missing before verification").into());
+            return Err(
+                format!("{directory}: staged file {name} is missing before verification").into(),
+            );
         }
         let started = Instant::now();
         let path = if let Some(source) = fabric_source {
@@ -4165,16 +4535,16 @@ fn fetch(
             .join(name),
         _ => {
             let expected_envelope = grant.core.expected_envelope();
-            if let Some(entry) =
-                agent.resolve_orbit_entry_matching(&grant.complete_directory(), expected_envelope)?
+            if let Some(entry) = agent
+                .resolve_orbit_entry_matching(&grant.complete_directory(), expected_envelope)?
                 && entry_file_path(&entry, grant.primary(), name).is_file()
             {
                 let file_path = entry_file_path(&entry, grant.primary(), name);
                 _lease = Some(entry);
                 file_path
             } else if let Some(rank) = grant.member(&agent.key.public()).map(|m| m.rank)
-                && let Some(entry) =
-                    agent.resolve_orbit_entry_matching(&grant.cache_directory(rank), expected_envelope)?
+                && let Some(entry) = agent
+                    .resolve_orbit_entry_matching(&grant.cache_directory(rank), expected_envelope)?
                 && entry_file_path(&entry, grant.primary(), name).is_file()
             {
                 let file_path = entry_file_path(&entry, grant.primary(), name);
@@ -4276,7 +4646,7 @@ fn core_file_size(path: &Path) -> Result<u64, Failure> {
 }
 
 fn run(agent: &Arc<Agent>, request: &Value) -> Result<Arc<Group>, Failure> {
-    let grant = agent.grant(&request["grant"])?;
+    let (grant, owner) = agent.grant_with_signer(&request["grant"])?;
     let rank = request["rank"].as_u64().ok_or("request lacks rank")? as usize;
     let mine = agent.key.public();
     let member = grant
@@ -4448,19 +4818,7 @@ fn run(agent: &Arc<Agent>, request: &Value) -> Result<Arc<Group>, Failure> {
     if rank == 0 {
         command.args(&grant.rank_zero);
     }
-    if grant.roce_ring {
-        command.arg("--roce-ring");
-    }
-    if grant.roce_chain {
-        command.arg("--roce-chain");
-    }
-    if grant.roce_ring || grant.roce_chain {
-        if grant.roce_hairpin {
-            command.arg("--roce-hairpin");
-        } else {
-            command.arg("--roce-proxy");
-        }
-    }
+    append_rank_shape(&mut command, grant.roce_ring, grant.roce_chain, grant.roce_hairpin);
     // The controller accepted the publisher at its own terminal; the rank still verifies the
     // core and matches the exact key and namespace before loading.
     command
@@ -4514,6 +4872,14 @@ fn run(agent: &Arc<Agent>, request: &Value) -> Result<Arc<Group>, Failure> {
         standby.scrape();
     }
     let mut groups = agent.groups.lock().unwrap();
+    {
+        let ops = agent.exclusive_ops.lock().unwrap();
+        if ops.prepares > 0 || ops.checks > 0 {
+            return Err(
+                "cannot start a serving group while preparation or fabric check is active".into(),
+            );
+        }
+    }
     for current in groups
         .iter()
         .filter(|g| g.running() && !g.can_share_standby_gpus())
@@ -4566,6 +4932,10 @@ fn run(agent: &Arc<Agent>, request: &Value) -> Result<Arc<Group>, Failure> {
         rank,
         single_host: grant.members.len() == 1,
         core: core_display,
+        spec_digest: grant.spec_digest.clone(),
+        owner: Some(owner),
+        world_size: Some(grant.members.len()),
+        rank_bytes: member.rank_bytes,
         gpus,
         pid: child.id() as i32,
         reap: Mutex::new(()),
@@ -4643,9 +5013,7 @@ fn run(agent: &Arc<Agent>, request: &Value) -> Result<Arc<Group>, Failure> {
                         libc::WEXITED | libc::WNOWAIT,
                     )
                 };
-                if rc == 0
-                    || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)
-                {
+                if rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
                     break;
                 }
             }
@@ -4944,6 +5312,10 @@ fn status(agent: &Agent, request: &Value) -> Result<Vec<u8>, Failure> {
             "sleep_level": g.sleep_level(),
             "exit": g.exit(),
             "uptime_seconds": g.started.elapsed().as_secs(),
+            "spec_digest": g.spec_digest,
+            "owner": g.owner,
+            "world_size": g.world_size,
+            "rank_bytes": g.rank_bytes,
         })
     };
     let (gpus, gpus_error) = match (agent.gpus)() {
@@ -4992,6 +5364,7 @@ fn status(agent: &Agent, request: &Value) -> Result<Vec<u8>, Failure> {
         "gpus": gpus,
         "gpus_error": gpus_error,
         "cores": agent.cores(),
+        "supports_spec_digest": true,
     });
     if let Ok(host) = gpu::host_memory() {
         reply["host_memory_total"] = host.total.into();
@@ -5003,6 +5376,727 @@ fn status(agent: &Agent, request: &Value) -> Result<Vec<u8>, Failure> {
     Ok(reply.to_string().into_bytes())
 }
 
+pub(super) fn append_rank_shape(command: &mut Command, ring: bool, chain: bool, hairpin: bool) {
+    if ring || chain {
+        command.arg(if ring { "--roce-ring" } else { "--roce-chain" });
+        command.arg(if hairpin { "--roce-hairpin" } else { "--roce-proxy" });
+    }
+}
+fn ipv4_same_subnet(a: std::net::Ipv4Addr, b: std::net::Ipv4Addr, prefix: u8) -> bool {
+    let mask = if prefix == 0 {
+        0u32
+    } else {
+        !0u32 << (32 - prefix.min(32))
+    };
+    (u32::from(a) & mask) == (u32::from(b) & mask)
+}
+
+fn allowed_probe_subnets(agent: &Agent) -> BTreeMap<String, Vec<(std::net::Ipv4Addr, u8)>> {
+    let mut allowed: BTreeMap<String, Vec<(std::net::Ipv4Addr, u8)>> = BTreeMap::new();
+    if let Ok(raw) = agent.fabric_record()
+        && let Ok(eps) = flare_helios::execution::roce_fabric::decode(&raw)
+    {
+        for ep in eps {
+            if let Some((ip, prefix)) = ep.ipv4 {
+                allowed
+                    .entry(ip.to_string())
+                    .or_default()
+                    .push((ip, prefix));
+            }
+        }
+    }
+    #[cfg(test)]
+    allowed
+        .entry("127.0.0.1".to_owned())
+        .or_default()
+        .push((std::net::Ipv4Addr::LOCALHOST, 8));
+    allowed
+}
+
+fn fabric_check(agent: &Agent, request: &Value) -> Result<Vec<u8>, Failure> {
+    let token = super::unhex(
+        request["token"]
+            .as_str()
+            .ok_or("FABRIC_CHECK requires a hex token")?,
+    )?;
+    if token.len() != 32 {
+        return Err("FABRIC_CHECK token must be 32 bytes".into());
+    }
+    if request["action"].as_str() == Some("release") {
+        let mut ops = agent.exclusive_ops.lock().unwrap();
+        ops.probe_cancels.retain(|(entry_token, weak)| {
+            let Some(cancel) = weak.upgrade() else {
+                return false;
+            };
+            if entry_token == &token {
+                cancel.store(true, std::sync::atomic::Ordering::Release);
+                false
+            } else {
+                true
+            }
+        });
+        return Ok(json!({"released": true}).to_string().into_bytes());
+    }
+    let guard = Arc::new(agent.acquire_exclusive(ExclusiveKind::FabricCheck)?);
+    let allowed_subnets = allowed_probe_subnets(agent);
+    match request["action"].as_str() {
+        Some("listen") => {
+            let raw_ips: Vec<String> = serde_json::from_value(request["ips"].clone())?;
+            let mut ips = Vec::new();
+            let mut seen = std::collections::BTreeSet::new();
+            for ip in raw_ips {
+                if seen.insert(ip.clone()) {
+                    ips.push(ip);
+                }
+            }
+            if ips.is_empty() {
+                return Ok(json!({"listeners": {}}).to_string().into_bytes());
+            }
+            if ips.len() > super::phase2::MAX_FABRIC_CHECK_ITEMS {
+                return Err("FABRIC_CHECK listen IP count exceeds limit".into());
+            }
+            for ip in &ips {
+                if !allowed_subnets.contains_key(ip) {
+                    return Err(format!(
+                        "FABRIC_CHECK listen IP {ip:?} is not in this node's fabric inventory"
+                    )
+                    .into());
+                }
+            }
+            let listener_specs: Vec<(String, usize)> = match &request["expected"] {
+                Value::Null => ips.iter().map(|ip| (ip.clone(), 1usize)).collect(),
+                other => {
+                    let map: BTreeMap<String, usize> = serde_json::from_value(other.clone())
+                        .map_err(|_| {
+                            "FABRIC_CHECK expected must be a map of IP to connection count"
+                        })?;
+                    let mut specs = Vec::with_capacity(ips.len());
+                    for ip in &ips {
+                        let Some(&count) = map.get(ip) else {
+                            return Err(format!(
+                                "FABRIC_CHECK expected map is missing listen IP {ip:?}"
+                            )
+                            .into());
+                        };
+                        if count == 0 || count > super::phase2::MAX_FABRIC_CHECK_ITEMS {
+                            return Err(format!(
+                                "FABRIC_CHECK expected count for {ip:?} must be between 1 and {}",
+                                super::phase2::MAX_FABRIC_CHECK_ITEMS
+                            )
+                            .into());
+                        }
+                        specs.push((ip.clone(), count));
+                    }
+                    specs
+                }
+            };
+            let listener_timeout = match &request["timeout_secs"] {
+                Value::Null => None,
+                other => {
+                    let secs = other.as_u64().ok_or(
+                        "FABRIC_CHECK timeout_secs must be a positive integer number of seconds",
+                    )?;
+                    if secs == 0 {
+                        return Err("FABRIC_CHECK timeout_secs must be nonzero".into());
+                    }
+                    Some(
+                        Duration::from_secs(secs).clamp(
+                            super::phase2::PROBE_LISTENER_MIN_TIMEOUT,
+                            super::phase2::PROBE_LISTENER_MAX_TIMEOUT,
+                        ),
+                    )
+                }
+            };
+            #[cfg(test)]
+            if agent.fabric_prober.is_some() {
+                let mut listeners = BTreeMap::new();
+                for (i, ip) in ips.into_iter().enumerate() {
+                    listeners.insert(ip, 40000 + i as u16);
+                }
+                return Ok(json!({"listeners": listeners}).to_string().into_bytes());
+            }
+            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let holds = {
+                let mut ops = agent.exclusive_ops.lock().unwrap();
+                if ops.probe_listeners.saturating_add(listener_specs.len())
+                    > super::phase2::MAX_FABRIC_CHECK_ITEMS
+                {
+                    return Err(
+                        "node probe listener budget exhausted by active fabric checks".into(),
+                    );
+                }
+                ops.probe_listeners += listener_specs.len();
+                ops.probe_cancels
+                    .push((token.clone(), Arc::downgrade(&cancel)));
+                (0..listener_specs.len())
+                    .map(|_| ProbeListenerHold {
+                        ops: Arc::clone(&agent.exclusive_ops),
+                        _check_guard: Arc::clone(&guard),
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let listeners = super::phase2::spawn_probe_listeners(
+                &listener_specs,
+                &token,
+                listener_timeout,
+                holds,
+                cancel,
+            )?;
+            Ok(json!({"listeners": listeners}).to_string().into_bytes())
+        }
+        Some("probe") => {
+            let targets: Vec<super::phase2::RailProbeTarget> =
+                serde_json::from_value(request["targets"].clone())?;
+            if targets.len() > super::phase2::MAX_FABRIC_CHECK_ITEMS {
+                return Err("FABRIC_CHECK target count exceeds limit".into());
+            }
+            for target in &targets {
+                let Some(subnets) = allowed_subnets.get(&target.local_ip) else {
+                    return Err(format!(
+                        "FABRIC_CHECK local IP {:?} is not in this node's fabric inventory",
+                        target.local_ip
+                    )
+                    .into());
+                };
+                if target.remote_port == 0 {
+                    return Err("FABRIC_CHECK remote port must be nonzero".into());
+                }
+                let remote_ip: std::net::Ipv4Addr = target.remote_ip.parse().map_err(|_| {
+                    Failure::from(format!(
+                        "FABRIC_CHECK remote IP {:?} must be a valid IPv4 address",
+                        target.remote_ip
+                    ))
+                })?;
+                if remote_ip.is_unspecified()
+                    || remote_ip.is_broadcast()
+                    || remote_ip.is_multicast()
+                {
+                    return Err(format!(
+                        "FABRIC_CHECK remote IP {remote_ip} is not a valid unicast target"
+                    )
+                    .into());
+                }
+                if !subnets
+                    .iter()
+                    .any(|&(local_ip, prefix)| ipv4_same_subnet(local_ip, remote_ip, prefix))
+                {
+                    return Err(format!(
+                        "FABRIC_CHECK remote IP {remote_ip} does not share a fabric subnet with local IP {}",
+                        target.local_ip
+                    )
+                    .into());
+                }
+            }
+            #[cfg(test)]
+            let results = if let Some(prober) = &agent.fabric_prober {
+                prober(&targets, &token)
+            } else {
+                super::phase2::run_rail_probes(&targets, &token)
+            };
+            #[cfg(not(test))]
+            let results = super::phase2::run_rail_probes(&targets, &token);
+            Ok(json!({"results": results}).to_string().into_bytes())
+        }
+        other => Err(format!("unknown FABRIC_CHECK action {other:?}").into()),
+    }
+}
+
+fn resolve_preparation_checkout(agent: &Agent) -> Result<PathBuf, Failure> {
+    if let Some(checkout) = &agent.preparation_checkout {
+        return Ok(checkout.clone());
+    }
+    let home = super::home();
+    let cfg_path = home.join(".config/flare/config.toml");
+    let config = flare::configuration::Configuration::load(&cfg_path, false)?;
+    config.preparation_checkout(&home).ok_or_else(|| {
+        format!(
+            "node {} has no [preparation] checkout configured in {}",
+            agent.name,
+            cfg_path.display()
+        )
+        .into()
+    })
+}
+
+fn query_checkout_source_identity(agent: &Agent) -> Result<(String, Option<PathBuf>), Failure> {
+    #[cfg(test)]
+    if let Some(identity) = &agent.prepare_identity {
+        return Ok((identity.clone(), agent.preparation_checkout.clone()));
+    }
+    let checkout = resolve_preparation_checkout(agent)?;
+    let python = checkout.join(".venv/bin/python");
+    if !python.is_file() {
+        return Err(format!(
+            "preparation python {} not found under [preparation] checkout {}",
+            python.display(),
+            checkout.display()
+        )
+        .into());
+    }
+    let mut cmd = Command::new(&python);
+    cmd.current_dir(&checkout)
+        .args([
+            "-c",
+            "from ignition.preparation.host_ranks import source_identity; print(source_identity())",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("cannot query source identity via {}: {e}", python.display()))?;
+    const MAX_QUERY_BYTES: usize = 4096;
+    let (out_tx, out_rx) = mpsc::sync_channel::<Vec<u8>>(1);
+    let (err_tx, err_rx) = mpsc::sync_channel::<Vec<u8>>(1);
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    if let Some(mut s) = stdout {
+        let _ = thread::Builder::new()
+            .name("prepare-id-stdout".into())
+            .spawn(move || {
+                let mut buf = Vec::new();
+                let _ =
+                    std::io::Read::take(&mut s, (MAX_QUERY_BYTES + 1) as u64).read_to_end(&mut buf);
+                let _ = out_tx.send(buf);
+            });
+    } else {
+        let _ = out_tx.send(Vec::new());
+    }
+    if let Some(mut s) = stderr {
+        let _ = thread::Builder::new()
+            .name("prepare-id-stderr".into())
+            .spawn(move || {
+                let mut buf = Vec::new();
+                let _ =
+                    std::io::Read::take(&mut s, (MAX_QUERY_BYTES + 1) as u64).read_to_end(&mut buf);
+                let _ = err_tx.send(buf);
+            });
+    } else {
+        let _ = err_tx.send(Vec::new());
+    }
+
+    let pgid = child.id() as i32;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut timed_out = false;
+    loop {
+        if child_exited_unreaped(pgid) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            timed_out = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    // Always terminate the child's process group while the leader is unreaped (zero PID reuse)
+    // so stray descendants cannot hold stdio pipes open past leader exit or timeout.
+    let exit_code = terminate_unreaped_process_group_and_reap(&mut child);
+    if timed_out {
+        return Err(format!(
+            "source identity query via {} timed out after 15s",
+            python.display()
+        )
+        .into());
+    }
+    let drain_deadline = deadline.min(Instant::now() + Duration::from_secs(1));
+    let out_buf = out_rx
+        .recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
+        .map_err(|_| "source identity stdout did not close after process group teardown")?;
+    let err_buf = err_rx
+        .recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
+        .unwrap_or_default();
+    if exit_code != 0 {
+        let err_str = String::from_utf8_lossy(&err_buf);
+        return Err(format!("source identity query failed: {}", err_str.trim()).into());
+    }
+    if out_buf.len() > MAX_QUERY_BYTES {
+        return Err("preparation source identity query output exceeded 4096 bytes".into());
+    }
+    let identity = String::from_utf8_lossy(&out_buf).trim().to_owned();
+    if identity.is_empty() {
+        return Err("preparation source identity query returned empty output".into());
+    }
+    Ok((identity, Some(checkout)))
+}
+
+fn prepare_identity(agent: &Agent) -> Result<Vec<u8>, Failure> {
+    let (identity, checkout) = query_checkout_source_identity(agent)?;
+    Ok(json!({
+        "node": agent.name,
+        "source_identity": identity,
+        "checkout": checkout,
+    })
+    .to_string()
+    .into_bytes())
+}
+
+/// Observe whether the direct child `pid` has exited WITHOUT reaping it, so its PID and PGID
+/// remain kernel-pinned until all process-group signaling finishes.
+/// Uses POSIX `waitid(P_PID, pid, &mut info, WEXITED | WNOHANG | WNOWAIT)` across all Unix targets.
+fn child_exited_unreaped(pid: i32) -> bool {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    loop {
+        // SAFETY: `info` is valid zeroed storage for POSIX `waitid`; `WNOWAIT` leaves `pid`
+        // unreaped so its PID/PGID remains kernel-pinned until `child.wait()`.
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            return info.si_signo == libc::SIGCHLD;
+        }
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::ECHILD) => return true,
+            _ => return false,
+        }
+    }
+}
+
+/// Signal the child's entire process group (`SIGTERM`, then `SIGKILL` after grace window) BEFORE
+/// reaping the direct leader, guaranteeing the numeric PGID cannot be recycled while signaling.
+fn terminate_unreaped_process_group_and_reap(child: &mut std::process::Child) -> i32 {
+    let pid = child.id() as i32;
+    if pid > 0 {
+        // SAFETY: Child was placed into its own process group (`setpgid(0, 0)`) and has NOT been
+        // reaped yet, so `pid` and PGID `-pid` are pinned by the kernel until `child.wait()`.
+        unsafe {
+            libc::kill(-pid, libc::SIGTERM);
+        }
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < deadline {
+            if child_exited_unreaped(pid) {
+                thread::sleep(Duration::from_millis(50));
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+    child.wait().ok().and_then(|s| s.code()).unwrap_or(-1)
+}
+
+const MAX_PREPARE_LOG_LINE_BYTES: usize = 8192;
+
+fn forward_bounded_lines<R: std::io::Read>(mut stream: R, tx: mpsc::SyncSender<String>) {
+    let mut read_buf = [0u8; 4096];
+    let mut line_buf = Vec::<u8>::new();
+    let flush = |buf: &mut Vec<u8>| -> bool {
+        if buf.is_empty() {
+            return true;
+        }
+        let text = String::from_utf8_lossy(buf).into_owned();
+        buf.clear();
+        tx.send(text).is_ok()
+    };
+    loop {
+        let n = match stream.read(&mut read_buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        for &byte in &read_buf[..n] {
+            if byte == b'\n' || byte == b'\r' {
+                if !flush(&mut line_buf) {
+                    return;
+                }
+                continue;
+            }
+            line_buf.push(byte);
+            if line_buf.len() >= MAX_PREPARE_LOG_LINE_BYTES && !flush(&mut line_buf) {
+                return;
+            }
+        }
+    }
+    let _ = flush(&mut line_buf);
+}
+
+fn prepare_start(agent: &Agent, session: &mut Session, request: &Value) -> Result<(), Failure> {
+    let _guard = agent.acquire_exclusive(ExclusiveKind::Prepare)?;
+    let rank = usize::try_from(
+        request["rank"]
+            .as_u64()
+            .ok_or("PREPARE requires integer rank")?,
+    )
+    .map_err(|_| "PREPARE rank out of range")?;
+    let world = usize::try_from(
+        request["world"]
+            .as_u64()
+            .ok_or("PREPARE requires integer world")?,
+    )
+    .map_err(|_| "PREPARE world out of range")?;
+    let recipe = request["recipe"].as_str().unwrap_or("");
+    let rendezvous = request["rendezvous"].as_str();
+    let gpu = match &request["gpu"] {
+        Value::Null => None,
+        Value::Number(n) => {
+            let v = n
+                .as_u64()
+                .and_then(|u| u32::try_from(u).ok())
+                .ok_or("PREPARE gpu must be a non-negative 32-bit integer")?;
+            Some(v)
+        }
+        _ => return Err("PREPARE gpu must be an integer or null".into()),
+    };
+    let export_options: Vec<String> = match &request["export_options"] {
+        Value::Null => Vec::new(),
+        other => serde_json::from_value(other.clone())
+            .map_err(|_| "PREPARE export_options must be an array of strings")?,
+    };
+    let expected_identity = request["expected_source_identity"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("PREPARE start requires expected_source_identity")?;
+    let (actual_identity, resolved_checkout) = query_checkout_source_identity(agent)?;
+    if actual_identity != expected_identity {
+        return Err(format!(
+            "node {} source identity changed before start (expected {expected_identity}, got {actual_identity})",
+            agent.name
+        )
+        .into());
+    }
+
+    let token = super::unhex(
+        request["token"]
+            .as_str()
+            .ok_or("PREPARE requires a 32-byte hex token")?,
+    )?;
+    let token_dir = agent.dir.root.join("prepare");
+    let ephemeral = super::phase2::EphemeralTokenFile::create(&token_dir, &token)?;
+    let args = super::phase2::build_prepare_command_args(
+        rank,
+        world,
+        recipe,
+        rendezvous,
+        gpu,
+        ephemeral.path(),
+        &export_options,
+    )?;
+
+    #[cfg(test)]
+    if let Some(runner) = &agent.prepare_runner {
+        let (lines, code) = runner(
+            rank,
+            world,
+            recipe,
+            rendezvous,
+            gpu,
+            ephemeral.path(),
+            &export_options,
+        )?;
+        // Unlink ephemeral token BEFORE sending terminal frames so callers never race with cleanup.
+        drop(ephemeral);
+        session.ok(json!({"started": true, "rank": rank})
+            .to_string()
+            .as_bytes())?;
+        for line in lines {
+            session.write_frame(frame::LOG, line.as_bytes())?;
+        }
+        session.write_frame(frame::EXIT, &code.to_le_bytes())?;
+        return Ok(());
+    }
+
+    let checkout = match resolved_checkout {
+        Some(path) => path,
+        None => resolve_preparation_checkout(agent)?,
+    };
+    let ignition = checkout.join(".venv/bin/ignition");
+    if !ignition.is_file() {
+        return Err(format!(
+            "ignition executable {} not found under [preparation] checkout {}",
+            ignition.display(),
+            checkout.display()
+        )
+        .into());
+    }
+    let mut command = Command::new(&ignition);
+    command
+        .current_dir(&checkout)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // Put preparation in its own process group so disconnect or abort terminates the entire tree.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("cannot start {}: {e}", ignition.display()))?;
+
+    let (tx, rx) = mpsc::sync_channel::<String>(256);
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let tx_out = tx.clone();
+    let out_thread = match stdout {
+        Some(stream) => match thread::Builder::new()
+            .name("prepare-stdout".into())
+            .spawn(move || forward_bounded_lines(stream, tx_out))
+        {
+            Ok(handle) => Some(handle),
+            Err(error) => {
+                let _ = terminate_unreaped_process_group_and_reap(&mut child);
+                drop(ephemeral);
+                return Err(format!("cannot spawn prepare stdout reader: {error}").into());
+            }
+        },
+        None => None,
+    };
+    let tx_err = tx.clone();
+    let err_thread = match stderr {
+        Some(stream) => match thread::Builder::new()
+            .name("prepare-stderr".into())
+            .spawn(move || forward_bounded_lines(stream, tx_err))
+        {
+            Ok(handle) => Some(handle),
+            Err(error) => {
+                let _ = terminate_unreaped_process_group_and_reap(&mut child);
+                drop(rx);
+                drop(out_thread);
+                drop(ephemeral);
+                return Err(format!("cannot spawn prepare stderr reader: {error}").into());
+            }
+        },
+        None => None,
+    };
+    drop(tx);
+
+    if let Err(error) = session.ok(json!({"started": true, "pid": child.id(), "rank": rank})
+        .to_string()
+        .as_bytes())
+    {
+        let _ = terminate_unreaped_process_group_and_reap(&mut child);
+        drop(rx);
+        drop(out_thread);
+        drop(err_thread);
+        drop(ephemeral);
+        return Err(error);
+    }
+
+    // Bound LOG and keepalive writes so a stalled controller cannot wedge teardown or admission,
+    // while giving peer nodes headroom past the 15s source-identity check before streaming starts.
+    let _ = session.set_write_timeout(Some(Duration::from_secs(30)));
+    let pgid = child.id() as i32;
+    let mut disconnected = false;
+    let mut pipes_closed = false;
+    let mut last_leader_check = Instant::now();
+    loop {
+        if !pipes_closed {
+            match rx.recv_timeout(Duration::from_millis(250)) {
+                Ok(line) => {
+                    if session.write_frame(frame::LOG, line.as_bytes()).is_err() {
+                        disconnected = true;
+                        break;
+                    }
+                    if last_leader_check.elapsed() < Duration::from_millis(200) {
+                        continue;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    // Keepalive LOG frame detects controller disconnect even when the child is silent.
+                    if session.write_frame(frame::LOG, b"").is_err() {
+                        disconnected = true;
+                        break;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    pipes_closed = true;
+                }
+            }
+        } else {
+            // Keep monitoring child exit and controller liveness even if the child closed stdio.
+            thread::sleep(Duration::from_millis(250));
+            if session.write_frame(frame::LOG, b"").is_err() {
+                disconnected = true;
+                break;
+            }
+        }
+        last_leader_check = Instant::now();
+        if child_exited_unreaped(pgid) {
+            break;
+        }
+    }
+    let code = if disconnected {
+        terminate_unreaped_process_group_and_reap(&mut child)
+    } else {
+        // Give reader threads a brief moment to hit EOF if no descendants hold stdio open.
+        if !pipes_closed {
+            let eof_deadline = Instant::now() + Duration::from_millis(100);
+            while Instant::now() < eof_deadline {
+                match rx.recv_timeout(Duration::from_millis(20)) {
+                    Ok(line) => {
+                        if session.write_frame(frame::LOG, line.as_bytes()).is_err() {
+                            disconnected = true;
+                            break;
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        pipes_closed = true;
+                        break;
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+            }
+        }
+        // Terminate any stray descendants while the leader is still unreaped (PGID pinned),
+        // then reap the leader so its true exit code is preserved.
+        let code = terminate_unreaped_process_group_and_reap(&mut child);
+        // Drain remaining buffered log lines up to a bounded 1s window after process-group
+        // teardown so a descendant that escaped via setsid/setpgid and still holds stdio open
+        // cannot block EXIT, token unlinking, or exclusive-guard release forever.
+        if !disconnected && !pipes_closed {
+            let drain_deadline = Instant::now() + Duration::from_secs(1);
+            while Instant::now() < drain_deadline {
+                match rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(line) => {
+                        if session.write_frame(frame::LOG, line.as_bytes()).is_err() {
+                            disconnected = true;
+                            break;
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if session.write_frame(frame::LOG, b"").is_err() {
+                            disconnected = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        code
+    };
+    // Drop receiver and detach stdio reader threads instead of blocking indefinitely on join():
+    // any reader whose pipe is still held by a setsid-escaped process exits on its next write/EOF
+    // without pinning the ephemeral token file or exclusive admission guard.
+    drop(rx);
+    drop(out_thread);
+    drop(err_thread);
+    // Unlink ephemeral token BEFORE sending EXIT so cleanup is complete when the controller wakes.
+    drop(ephemeral);
+    if !disconnected {
+        let _ = session.write_frame(frame::EXIT, &code.to_le_bytes());
+    }
+    Ok(())
+}
 // ---- install -----------------------------------------------------------------------------------
 
 /// Quote one argument for a systemd `ExecStart=` line, escaping `%` specifiers and quotes.
@@ -5023,12 +6117,13 @@ fn systemd_quote(value: &str) -> String {
     quoted
 }
 
-fn systemd_unit(listen: &str, core_cache: Option<&Path>) -> String {
+fn systemd_unit(listen: &str, core_cache: Option<&Path>, no_mdns: bool) -> String {
     let cache_flag = core_cache
         .map(|path| format!(" --core-cache {}", systemd_quote(&path.to_string_lossy())))
         .unwrap_or_default();
+    let mdns_flag = if no_mdns { " --no-mdns" } else { "" };
     format!(
-        "[Unit]\nDescription=Flare agent: runs this host's rank of an orbit's serving group\nAfter=network-online.target\n\n[Service]\nExecStart=%h/.local/lib/flare-agent/flare agent --listen {listen}{cache_flag}\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n"
+        "[Unit]\nDescription=Flare agent: runs this host's rank of an orbit's serving group\nAfter=network-online.target\n\n[Service]\nExecStart=%h/.local/lib/flare-agent/flare agent --listen {listen}{cache_flag}{mdns_flag}\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n"
     )
 }
 
@@ -5038,6 +6133,7 @@ pub fn install(
     join_code: Option<&str>,
     accept_first: bool,
     core_cache: Option<&Path>,
+    no_mdns: bool,
 ) -> Result<(), Failure> {
     let dir = AgentDir::new(AgentDir::default_root());
     let key = dir.key()?;
@@ -5053,7 +6149,7 @@ pub fn install(
     fs::create_dir_all(&unit_dir)?;
     fs::write(
         unit_dir.join("flare-agent.service"),
-        systemd_unit(listen, core_cache),
+        systemd_unit(listen, core_cache, no_mdns),
     )?;
     let code = if accept_first {
         dir.set_accept_first()?;
@@ -5515,6 +6611,7 @@ pub mod tests {
                     public_key: harness.agent.key.public().to_hex(),
                     address: harness.address.clone(),
                     gpus: vec![],
+                    rank_bytes: None,
                 }],
                 rendezvous: "127.0.0.1:29800".into(),
                 serving: vec!["--max-concurrency".into(), "2".into()],
@@ -5524,6 +6621,7 @@ pub mod tests {
                 roce_chain: false,
                 roce_hairpin: false,
                 single_host: false,
+                spec_digest: None,
                 issued: now(),
                 expires: now() + 60,
             },
@@ -6126,6 +7224,7 @@ pub mod tests {
                     public_key: harness.agent.key.public().to_hex(),
                     address: harness.address.clone(),
                     gpus: gpus.iter().map(|g| (*g).to_owned()).collect(),
+                    rank_bytes: None,
                 }],
                 rendezvous: "127.0.0.1:29800".into(),
                 serving: vec![],
@@ -6135,6 +7234,7 @@ pub mod tests {
                 roce_chain: false,
                 roce_hairpin: false,
                 single_host: false,
+                spec_digest: None,
                 issued: now(),
                 expires: now() + 60,
             },
@@ -6275,6 +7375,10 @@ pub mod tests {
             rank: 0,
             single_host: true,
             core: "model.safetensors".into(),
+            spec_digest: None,
+            owner: None,
+            world_size: Some(1),
+            rank_bytes: None,
             gpus: Vec::new(),
             pid: 0,
             reap: Mutex::new(()),
@@ -6631,6 +7735,7 @@ pub mod tests {
                     public_key: harness.agent.key.public().to_hex(),
                     address: harness.address.clone(),
                     gpus: vec![a.into()],
+                    rank_bytes: None,
                 }],
                 rendezvous: "127.0.0.1:29800".into(),
                 serving: vec![],
@@ -6649,6 +7754,7 @@ pub mod tests {
                 roce_chain: false,
                 roce_hairpin: false,
                 single_host: false,
+                spec_digest: None,
                 issued: now(),
                 expires: now() + 60,
             },
@@ -6744,6 +7850,7 @@ pub mod tests {
                         public_key: node.public_key.clone(),
                         address: node.address.clone(),
                         gpus: vec![],
+                        rank_bytes: None,
                     })
                     .collect(),
                 rendezvous: String::new(),
@@ -6754,6 +7861,7 @@ pub mod tests {
                 roce_hairpin: false,
                 transfer_fabric: Some(fabric::plan(&nodes, &records, ring, false, false, false).unwrap()),
                 single_host: false,
+                spec_digest: None,
                 issued: now(),
                 expires: now() + 60,
             };
@@ -6940,6 +8048,7 @@ pub mod tests {
                         public_key: source.agent.key.public().to_hex(),
                         address: source.address.clone(),
                         gpus: vec![],
+                        rank_bytes: None,
                     },
                     Member {
                         rank: 1,
@@ -6947,6 +8056,7 @@ pub mod tests {
                         public_key: peer.agent.key.public().to_hex(),
                         address: peer.address.clone(),
                         gpus: vec![],
+                        rank_bytes: None,
                     },
                 ],
                 rendezvous: "127.0.0.1:29800".into(),
@@ -6957,6 +8067,7 @@ pub mod tests {
                 roce_chain: false,
                 roce_hairpin: false,
                 single_host: false,
+                spec_digest: None,
                 issued: now(),
                 expires: now() + 60,
             },
@@ -7154,6 +8265,7 @@ pub mod tests {
                         public_key: source.agent.key.public().to_hex(),
                         address: source.address.clone(),
                         gpus: vec![],
+                        rank_bytes: None,
                     },
                     Member {
                         rank: 1,
@@ -7161,6 +8273,7 @@ pub mod tests {
                         public_key: peer.agent.key.public().to_hex(),
                         address: peer.address.clone(),
                         gpus: vec![],
+                        rank_bytes: None,
                     },
                 ],
                 rendezvous: "127.0.0.1:29800".into(),
@@ -7171,6 +8284,7 @@ pub mod tests {
                 roce_chain: false,
                 roce_hairpin: false,
                 single_host: false,
+                spec_digest: None,
                 issued: now().saturating_sub(120),
                 expires: now().saturating_sub(1),
             },
@@ -7235,7 +8349,13 @@ pub mod tests {
         // cache names), pass `--core-cache <agent.core_cache>`, and strip duplicate RoCE flags.
         let script = "#!/bin/sh\necho \"$*\"\n";
         let bin_name = cache::binary_name(script.as_bytes());
-        put(&mut peer_session, "binary", &bin_name, script.as_bytes(), None);
+        put(
+            &mut peer_session,
+            "binary",
+            &bin_name,
+            script.as_bytes(),
+            None,
+        );
         let peer_grant = Signed::sign(
             &peer.controller,
             &Grant {
@@ -7257,6 +8377,7 @@ pub mod tests {
                         public_key: source.agent.key.public().to_hex(),
                         address: source.address.clone(),
                         gpus: vec![],
+                        rank_bytes: None,
                     },
                     Member {
                         rank: 1,
@@ -7264,6 +8385,7 @@ pub mod tests {
                         public_key: peer.agent.key.public().to_hex(),
                         address: peer.address.clone(),
                         gpus: vec![],
+                        rank_bytes: None,
                     },
                 ],
                 rendezvous: "127.0.0.1:29800".into(),
@@ -7274,6 +8396,7 @@ pub mod tests {
                 roce_hairpin: false,
                 transfer_fabric: None,
                 single_host: false,
+                spec_digest: None,
                 issued: now(),
                 expires: now() + 60,
             },
@@ -7344,6 +8467,7 @@ exit 0
                             public_key: harness.agent.key.public().to_hex(),
                             address: harness.address.clone(),
                             gpus: vec![],
+                            rank_bytes: None,
                         },
                         Member {
                             rank: 1,
@@ -7351,6 +8475,7 @@ exit 0
                             public_key: "11".repeat(32),
                             address: "127.0.0.1:29901".into(),
                             gpus: vec![],
+                            rank_bytes: None,
                         },
                     ],
                     rendezvous: "127.0.0.1:29800".into(),
@@ -7359,6 +8484,7 @@ exit 0
                     roce_ring,
                     roce_chain,
                     roce_hairpin: true,
+                    spec_digest: None,
                     transfer_fabric: None,
                     single_host: false,
                     issued: now(),
@@ -7443,7 +8569,10 @@ exit 0
         let temp = tempfile::tempdir().unwrap();
         let key_path = temp.path().join("agent/node.key");
         let _ = Key::load_or_create(&key_path).unwrap();
-        assert_eq!(fs::metadata(&key_path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         assert_eq!(
             fs::metadata(key_path.parent().unwrap())
                 .unwrap()
@@ -7463,7 +8592,9 @@ exit 0
             0o600
         );
         let orbit_path = temp.path().join("orbit.toml");
-        crate::orbit::store::Orbit::default().save(&orbit_path).unwrap();
+        crate::orbit::store::Orbit::default()
+            .save(&orbit_path)
+            .unwrap();
         assert_eq!(
             fs::metadata(&orbit_path).unwrap().permissions().mode() & 0o777,
             0o600
@@ -7527,16 +8658,21 @@ exit 0
 
     #[test]
     fn systemd_unit_quotes_core_cache_with_spaces_and_percent() {
-        let plain = systemd_unit("0.0.0.0:29900", None);
+        let plain = systemd_unit("0.0.0.0:29900", None, false);
         assert!(plain.contains(
             "Description=Flare agent: runs this host's rank of an orbit's serving group\n"
         ));
-        assert!(plain.contains("ExecStart=%h/.local/lib/flare-agent/flare agent --listen 0.0.0.0:29900\n"));
+        assert!(
+            plain.contains(
+                "ExecStart=%h/.local/lib/flare-agent/flare agent --listen 0.0.0.0:29900\n"
+            )
+        );
         assert!(!plain.contains("--core-cache"));
 
         let quoted = systemd_unit(
             "0.0.0.0:29900",
             Some(Path::new(r#"/data/my cores/%h/"quoted"\dir"#)),
+            false,
         );
         assert!(
             quoted.contains(
@@ -7544,6 +8680,40 @@ exit 0
             ),
             "{quoted}"
         );
+    }
+
+    #[test]
+    fn status_includes_fabric_only_when_explicitly_requested() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent = Agent::with_fakes(
+            crate::orbit::store::AgentDir::new(temp.path().join("agent")),
+            temp.path().join("cache"),
+            Box::new(|_, _, _, _, _, _| Ok(None)),
+            Box::new(|| Ok(Vec::new())),
+        )
+        .unwrap()
+        .with_fabric_endpoints(b"roce0 10.20.0.1/24 -\n".to_vec());
+        let ordinary: Value = serde_json::from_slice(&status(&agent, &json!({})).unwrap()).unwrap();
+        assert!(ordinary.get("fabric").is_none());
+        let ignored: Value = serde_json::from_slice(
+            &status(&agent, &json!({"fabric": true})).unwrap(),
+        )
+        .unwrap();
+        assert!(ignored.get("fabric").is_none());
+    }
+
+    #[test]
+    fn phase2_forward_bounded_lines_caps_newline_free_and_cr_output() {
+        let (tx, rx) = mpsc::sync_channel::<String>(16);
+        let mut input = vec![b'a'; MAX_PREPARE_LOG_LINE_BYTES + 17];
+        input.extend_from_slice(b"\rprogress 50%\rprogress 100%\n");
+        forward_bounded_lines(std::io::Cursor::new(input), tx);
+        let lines: Vec<String> = rx.into_iter().collect();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0].len(), MAX_PREPARE_LOG_LINE_BYTES);
+        assert_eq!(lines[1].len(), 17);
+        assert_eq!(lines[2], "progress 50%");
+        assert_eq!(lines[3], "progress 100%");
     }
 
     #[test]
@@ -7790,7 +8960,10 @@ exit 0
             build_signed_payload_core(node.temp.path(), "core-a", &[1], 0x11, 1, None);
         let (primary_b, _, envelope_b, files_b) =
             build_signed_payload_core(node.temp.path(), "core-b", &[1], 0x22, 2, None);
-        assert_eq!(files_a, files_b, "same-arch checkpoints share filenames and lengths");
+        assert_eq!(
+            files_a, files_b,
+            "same-arch checkpoints share filenames and lengths"
+        );
         assert_ne!(envelope_a, envelope_b);
 
         // Simulate a colliding directory name (`model-<len>`) on disk.
@@ -7821,6 +8994,7 @@ exit 0
                         public_key: node.agent.key.public().to_hex(),
                         address: node.address.clone(),
                         gpus: vec![],
+                        rank_bytes: None,
                     }],
                     rendezvous: String::new(),
                     serving: vec![],
@@ -7830,6 +9004,7 @@ exit 0
                     single_host: true,
                     roce_chain: false,
                     roce_hairpin: false,
+                    spec_digest: None,
                     issued: now(),
                     expires: now() + 60,
                 },
@@ -7906,7 +9081,10 @@ exit 0
             )
             .unwrap_err()
             .to_string();
-        assert!(err.contains("signed envelope differs from the grant"), "{err}");
+        assert!(
+            err.contains("signed envelope differs from the grant"),
+            "{err}"
+        );
 
         // RUN with core_b's grant pointing at core_a on disk must reject before spawning.
         let mismatched_run = make_grant(
@@ -7924,7 +9102,10 @@ exit 0
             )
             .unwrap_err()
             .to_string();
-        assert!(err.contains("signed envelope differs from the grant"), "{err}");
+        assert!(
+            err.contains("signed envelope differs from the grant"),
+            "{err}"
+        );
         let _ = primary_b;
     }
 
@@ -7976,6 +9157,7 @@ exit 0
                         public_key: zero.agent.key.public().to_hex(),
                         address: zero.address.clone(),
                         gpus: vec![],
+                        rank_bytes: None,
                     },
                     Member {
                         rank: 1,
@@ -7983,6 +9165,7 @@ exit 0
                         public_key: peer.agent.key.public().to_hex(),
                         address: peer.address.clone(),
                         gpus: vec![],
+                        rank_bytes: None,
                     },
                 ],
                 rendezvous: "127.0.0.1:29800".into(),
@@ -7993,6 +9176,7 @@ exit 0
                 single_host: false,
                 roce_chain: false,
                 roce_hairpin: false,
+                spec_digest: None,
                 issued: now(),
                 expires: now() + 60,
             },
@@ -8042,7 +9226,10 @@ exit 0
         assert_eq!(code, 0, "{lines:?}");
         let args = lines.join(" ");
         let tp_count = args.matches("--tensor-parallel").count();
-        assert_eq!(tp_count, 1, "expected exactly one --tensor-parallel: {args}");
+        assert_eq!(
+            tp_count, 1,
+            "expected exactly one --tensor-parallel: {args}"
+        );
         assert!(args.contains("--tensor-parallel 2"), "{args}");
         assert!(
             !args.contains("--deployment"),
@@ -8075,6 +9262,7 @@ exit 0
                         public_key: zero.agent.key.public().to_hex(),
                         address: zero.address.clone(),
                         gpus: vec![],
+                        rank_bytes: None,
                     },
                     Member {
                         rank: 1,
@@ -8082,6 +9270,7 @@ exit 0
                         public_key: peer.agent.key.public().to_hex(),
                         address: peer.address.clone(),
                         gpus: vec![],
+                        rank_bytes: None,
                     },
                 ],
                 rendezvous: "127.0.0.1:29801".into(),
@@ -8101,6 +9290,7 @@ exit 0
                 roce_hairpin: false,
                 issued: now(),
                 expires: now() + 60,
+                spec_digest: None,
             },
         )
         .unwrap();
@@ -8148,6 +9338,24 @@ exit 0
         assert!(!legacy.sleep);
         let err = legacy.require_sleep().unwrap_err().to_string();
         assert!(err.contains("sleep/wake"), "{err}");
+    }
+
+    #[test]
+    fn unnegotiated_admin_frames_cannot_target_a_serving_group() {
+        let harness = harness(97);
+        drop(pair_accept_first(&harness));
+        let key = &harness.controller;
+        let mut hello = controller_hello(key);
+        hello.sleep = false;
+        for (tag, body) in [
+            (24, json!({"action": "listen"})),
+            (25, json!({"action": "identity"})),
+        ] {
+            let mut session = Session::connect(&harness.address, key).unwrap();
+            exchange_hello(&mut session, &hello).unwrap();
+            let err = session.request(tag, &body).unwrap_err().to_string();
+            assert!(err.contains("did not negotiate sleep/wake"), "{err}");
+        }
     }
 
     #[test]
@@ -8220,6 +9428,10 @@ exit 0
             rank: 0,
             single_host: true,
             core: "model.safetensors".into(),
+            spec_digest: None,
+            owner: None,
+            world_size: Some(1),
+            rank_bytes: None,
             gpus: Vec::new(),
             pid: 0,
             reap: Mutex::new(()),
@@ -8303,6 +9515,10 @@ exit 0
                 rank: 0,
                 single_host: true,
                 core: "model.safetensors".into(),
+                spec_digest: None,
+                owner: None,
+                world_size: None,
+                rank_bytes: None,
                 gpus: vec![gpu.into()],
                 pid: 0,
                 reap: Mutex::new(()),
@@ -8439,6 +9655,10 @@ exit 0
             rank: 0,
             single_host: true,
             core: "model.safetensors".into(),
+                spec_digest: None,
+                owner: None,
+                world_size: None,
+                rank_bytes: None,
             gpus: vec!["GPU-0".into()],
             pid: 0,
             reap: Mutex::new(()),
@@ -8520,6 +9740,10 @@ exit 0
                 rank: 0,
                 single_host: true,
                 core: "model.safetensors".into(),
+                spec_digest: None,
+                owner: None,
+                world_size: None,
+                rank_bytes: None,
                 gpus: vec!["GPU-0".into()],
                 pid: 0,
                 reap: Mutex::new(()),
@@ -8758,6 +9982,10 @@ exit 0
                 rank: 0,
                 single_host: true,
                 core: "model.safetensors".into(),
+                spec_digest: None,
+                owner: None,
+                world_size: None,
+                rank_bytes: None,
                 gpus: vec!["GPU-0".into()],
                 pid: 0,
                 reap: Mutex::new(()),
@@ -8920,6 +10148,10 @@ exit 0
             rank: 0,
             single_host: true,
             core: "model.safetensors".into(),
+                spec_digest: None,
+                owner: None,
+                world_size: None,
+                rank_bytes: None,
             gpus: vec!["GPU-0".into()],
             pid: 0,
             reap: Mutex::new(()),
@@ -8969,6 +10201,10 @@ exit 0
                 rank: 0,
                 single_host,
                 core: "model.safetensors".into(),
+                spec_digest: None,
+                owner: None,
+                world_size: None,
+                rank_bytes: None,
                 gpus: vec![gpu_uuid.into()],
                 pid: 0,
                 reap: Mutex::new(()),
@@ -9125,6 +10361,7 @@ exit 0
                     public_key: node.agent.key.public().to_hex(),
                     address: node.address.clone(),
                     gpus: vec![],
+                    rank_bytes: None,
                 }],
                 rendezvous: String::new(),
                 serving: vec![],
@@ -9134,6 +10371,7 @@ exit 0
                 single_host: false,
                 roce_chain: false,
                 roce_hairpin: false,
+                spec_digest: None,
                 issued: now(),
                 expires: now() + 60,
             },
@@ -9203,6 +10441,7 @@ exit 0
                     public_key: node.agent.key.public().to_hex(),
                     address: node.address.clone(),
                     gpus: vec![],
+                    rank_bytes: None,
                 }],
                 rendezvous: String::new(),
                 serving: vec![],
@@ -9212,6 +10451,7 @@ exit 0
                 single_host: false,
                 roce_chain: false,
                 roce_hairpin: false,
+                spec_digest: None,
                 issued: now(),
                 expires: now() + 60,
             },
@@ -9414,6 +10654,7 @@ exit 0
                     public_key: node.agent.key.public().to_hex(),
                     address: node.address.clone(),
                     gpus: vec![],
+                    rank_bytes: None,
                 }],
                 rendezvous: String::new(),
                 serving: vec![],
@@ -9423,6 +10664,7 @@ exit 0
                 single_host: false,
                 roce_chain: false,
                 roce_hairpin: false,
+                spec_digest: None,
                 issued: now(),
                 expires: now() + 60,
             },
@@ -9490,6 +10732,7 @@ exit 0
                     public_key: node.agent.key.public().to_hex(),
                     address: node.address.clone(),
                     gpus: vec![],
+                    rank_bytes: None,
                 }],
                 rendezvous: String::new(),
                 serving: vec![],
@@ -9499,6 +10742,7 @@ exit 0
                 single_host: false,
                 roce_chain: false,
                 roce_hairpin: false,
+                spec_digest: None,
                 issued: now(),
                 expires: now() + 60,
             },
@@ -9766,6 +11010,7 @@ exit 0
                         public_key: node.agent.key.public().to_hex(),
                         address: node.address.clone(),
                         gpus: vec![],
+                        rank_bytes: None,
                     }],
                     rendezvous: String::new(),
                     serving: vec![],
@@ -9775,6 +11020,7 @@ exit 0
                     single_host: false,
                     roce_chain: false,
                     roce_hairpin: false,
+                    spec_digest: None,
                     issued: now(),
                     expires: now() + 60,
                 },
@@ -10011,6 +11257,7 @@ exit 0
                 public_key: node.agent.key.public().to_hex(),
                 address: node.address.clone(),
                 gpus: vec![],
+                rank_bytes: None,
             }],
             rendezvous: String::new(),
             serving: vec![],
@@ -10020,6 +11267,7 @@ exit 0
             single_host: false,
             roce_chain: false,
             roce_hairpin: false,
+            spec_digest: None,
             issued: now(),
             expires: now() + 60,
         };
@@ -10119,6 +11367,7 @@ exit 0
                     public_key: node.agent.key.public().to_hex(),
                     address: node.address.clone(),
                     gpus: vec![],
+                    rank_bytes: None,
                 }],
                 rendezvous: String::new(),
                 serving: vec![],
@@ -10128,6 +11377,7 @@ exit 0
                 single_host: false,
                 roce_chain: false,
                 roce_hairpin: false,
+                spec_digest: None,
                 issued: now(),
                 expires: now() + 60,
             },
@@ -10375,6 +11625,7 @@ exit 0
                         public_key: node.agent.key.public().to_hex(),
                         address: node.address.clone(),
                         gpus: vec![],
+                        rank_bytes: None,
                     }],
                     rendezvous: String::new(),
                     serving: vec![],
@@ -10384,6 +11635,7 @@ exit 0
                     single_host: false,
                     roce_chain: false,
                     roce_hairpin: false,
+                    spec_digest: None,
                     issued: now(),
                     expires: now() + 60,
                 },
@@ -10594,6 +11846,7 @@ exit 0
                         public_key: node.agent.key.public().to_hex(),
                         address: node.address.clone(),
                         gpus: vec![],
+                        rank_bytes: None,
                     }],
                     rendezvous: String::new(),
                     serving: vec![],
@@ -10603,6 +11856,7 @@ exit 0
                     single_host: true,
                     roce_chain: false,
                     roce_hairpin: false,
+                    spec_digest: None,
                     issued: now(),
                     expires: now() + 60,
                 },
@@ -10953,6 +12207,7 @@ exit 0
                             public_key: Key::from_seed(&[99u8; 32]).unwrap().public().to_hex(),
                             address: "127.0.0.1:1".into(),
                             gpus: vec![],
+                            rank_bytes: None,
                         },
                         Member {
                             rank: 1,
@@ -10960,6 +12215,7 @@ exit 0
                             public_key: node.agent.key.public().to_hex(),
                             address: node.address.clone(),
                             gpus: vec![],
+                            rank_bytes: None,
                         },
                     ],
                     rendezvous: String::new(),
@@ -10970,6 +12226,7 @@ exit 0
                     single_host: false,
                     roce_chain: false,
                     roce_hairpin: false,
+                    spec_digest: None,
                     issued: now(),
                     expires: now() + 60,
                 },
@@ -11275,6 +12532,7 @@ exit 0
                         public_key: node.agent.key.public().to_hex(),
                         address: node.address.clone(),
                         gpus: vec![],
+                        rank_bytes: None,
                     }],
                     rendezvous: String::new(),
                     serving: vec![],
@@ -11284,6 +12542,7 @@ exit 0
                     single_host: true,
                     roce_chain: false,
                     roce_hairpin: false,
+                    spec_digest: None,
                     issued: now(),
                     expires: now() + 60,
                 },

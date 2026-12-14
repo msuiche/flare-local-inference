@@ -23,7 +23,7 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::{DirBuilderExt, FileExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -59,16 +59,14 @@ const ATTACH_TIMEOUT: Duration = Duration::from_secs(90);
 const HEADER_LIMIT: u64 = 64 << 10;
 const GIB: f64 = (1u64 << 30) as f64;
 
-static INTERRUPTED: AtomicBool = AtomicBool::new(false);
-
 extern "C" fn interrupt(_: libc::c_int) {
-    INTERRUPTED.store(true, Ordering::Relaxed);
+    super::INTERRUPTED.store(true, Ordering::Relaxed);
 }
 
-/// Record SIGINT and SIGTERM in [`INTERRUPTED`] instead of terminating, so that waiting loops
-/// can stop a group in order.
+/// Record SIGINT and SIGTERM in [`super::INTERRUPTED`] instead of terminating, so that waiting
+/// loops can stop a group in order and blocking orbit locks abort cleanly.
 fn catch_interrupts() {
-    INTERRUPTED.store(false, Ordering::Relaxed);
+    super::clear_interrupted();
     // SAFETY: the handler only stores to an atomic, which is async-signal-safe.
     unsafe {
         libc::signal(libc::SIGINT, interrupt as *const () as libc::sighandler_t);
@@ -77,7 +75,7 @@ fn catch_interrupts() {
 }
 
 fn interrupted() -> bool {
-    INTERRUPTED.swap(false, Ordering::Relaxed)
+    super::take_interrupted()
 }
 
 /// What STATUS reports about a node.
@@ -107,6 +105,9 @@ pub struct NodeStatus {
     /// Available host RAM in bytes (cgroup v2 clamped on Linux); absent on older agents.
     #[serde(default)]
     pub host_memory_free: Option<u64>,
+    /// True when the agent reports `spec_digest` / `world_size` on running groups.
+    #[serde(default)]
+    pub supports_spec_digest: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -124,6 +125,18 @@ pub struct GroupStatus {
     pub sleep_level: Option<u8>,
     pub exit: Option<i32>,
     pub uptime_seconds: u64,
+    /// Canonical digest of the saved `[[group]]` definition that originated this launch.
+    #[serde(default)]
+    pub spec_digest: Option<String>,
+    /// Controller public key hex that signed the RUN grant, when reported by the agent.
+    #[serde(default)]
+    pub owner: Option<String>,
+    /// Expected total rank count of the launch, when reported by the agent.
+    #[serde(default)]
+    pub world_size: Option<usize>,
+    /// Total attributable bytes of this rank across its assigned GPU(s), when reported by the agent.
+    #[serde(default)]
+    pub rank_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -218,6 +231,9 @@ pub struct RunOptions {
     pub verify_weights: bool,
     /// Core verification and publisher acceptance settings, as `flare run` takes them.
     pub run_args: crate::cli::Run,
+    /// Explicit saved-group digest forwarded by `flare orbit apply` so launched grants carry
+    /// the exact reconciled `GroupSpec::digest()` without re-deriving after normalization.
+    pub spec_digest_override: Option<String>,
 }
 
 /// The launch settings a grant carries.
@@ -238,6 +254,8 @@ pub struct LaunchOptions {
     pub roce_chain: bool,
     /// Use host CPU proxy relaying for `roce_ring` or `roce_chain` instead of hardware hairpin.
     pub roce_proxy: bool,
+    /// Canonical digest of the saved `[[group]]` definition, when launched from or saved to one.
+    pub spec_digest: Option<String>,
 }
 
 fn validate_roce_proxy(roce_ring: bool, roce_chain: bool, roce_proxy: bool) -> Result<(), Failure> {
@@ -605,7 +623,20 @@ impl Controller {
     }
 
     fn query_status(&self, node: &Node, toward: Option<&str>) -> Result<NodeStatus, Failure> {
-        let (mut session, _) = self.node_session(node)?;
+        self.query_status_with_sync(node, toward, true)
+    }
+
+    fn query_status_with_sync(
+        &self,
+        node: &Node,
+        toward: Option<&str>,
+        sync_controllers: bool,
+    ) -> Result<NodeStatus, Failure> {
+        let (mut session, _) = if sync_controllers {
+            self.node_session(node)?
+        } else {
+            self.node_session_readonly(node)?
+        };
         status_on(&mut session, toward)
     }
 
@@ -820,37 +851,7 @@ impl Controller {
                 default_group_name(&core)
             }
         });
-        let mut serving = spec.as_ref().map_or_else(Vec::new, |s| s.serving.clone());
-        serving.extend(options.serving.iter().cloned());
-        // RoCE shape lives in Grant's dedicated booleans; strip any legacy flags saved in
-        // `spec.serving` so overriding `--roce-ring`, `--roce-chain`, `--roce-hairpin`, and
-        // `--roce-proxy` never conflicts.
-        serving.retain(|arg| {
-            arg != "--roce-ring"
-                && arg != "--roce-chain"
-                && arg != "--roce-proxy"
-                && arg != "--roce-hairpin"
-        });
-        // Keep only the last `--tensor-parallel`, `--deployment`, and mutually exclusive
-        // verification-budget flag so CLI overrides replace saved group values cleanly before
-        // parsing merged serving options into `run_args` for selection and placement planning.
-        if let Some(last_tp) = deduplicate_tensor_parallel(&mut serving)
-            && options.run_args.serving.hub.tensor_parallel.is_empty()
-        {
-            options.run_args.serving.hub.tensor_parallel = last_tp
-                .split(',')
-                .map(|part| {
-                    part.parse::<u32>()
-                        .map_err(|_| Failure::from(format!("invalid --tensor-parallel value {last_tp:?}")))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-        }
-        deduplicate_option(&mut serving, "--deployment");
-        deduplicate_option_pair(
-            &mut serving,
-            "--mtp-verification-token-budget",
-            "--mtp-max-verification-token-budget",
-        );
+        let mut serving = group_serving(spec.as_ref(), &options.serving);
         let verify_weights = options.verify_weights
             || options.run_args.serving.verify_weights
             || serving.iter().any(|arg| arg == "--verify-weights");
@@ -864,29 +865,10 @@ impl Controller {
         merge_launch_serving_into_run_args(&mut options.run_args, &launch_serving)?;
         let mut rank_zero = spec.as_ref().map_or_else(Vec::new, |s| s.rank_zero.clone());
         rank_zero.extend(options.rank_zero.iter().cloned());
-        // Validate any saved GroupSpec combination before applying CLI overrides.
-        let saved_shape = match spec.as_ref() {
-            Some(s) => Some(crate::cluster::Shape::from_persisted(
-                s.roce_ring,
-                s.roce_chain,
-                s.roce_hairpin,
-            )?),
-            None => None,
-        };
-        // An explicit shape on the command line replaces the saved one; otherwise the saved shape holds.
-        let (roce_ring, roce_chain, roce_proxy) = if options.roce_ring || options.roce_chain {
-            (options.roce_ring, options.roce_chain, options.roce_proxy)
-        } else if options.roce_proxy {
-            let (ring, chain) = spec
-                .as_ref()
-                .map_or((false, false), |s| (s.roce_ring, s.roce_chain));
-            (ring, chain, true)
-        } else if let (Some(s), Some(shape)) = (spec.as_ref(), saved_shape) {
-            (s.roce_ring, s.roce_chain, shape.relays())
-        } else {
-            (false, false, false)
-        };
-        validate_roce_proxy(roce_ring, roce_chain, roce_proxy)?;
+        let (roce_ring, roce_chain, roce_proxy) = group_shape(
+            spec.as_ref(), options.roce_ring, options.roce_chain, options.roce_proxy,
+            options.run_args.roce_hairpin,
+        )?;
         let transfer_streams = options
             .transfer_streams
             .or_else(|| spec.as_ref().and_then(|s| s.transfer_streams));
@@ -1061,7 +1043,7 @@ impl Controller {
                 serving: serving.clone(),
                 rank_zero: rank_zero.clone(),
                 nodes: candidates.clone(),
-                gpus,
+                gpus: gpus.clone(),
                 roce_ring,
                 transfer_streams,
                 roce_chain,
@@ -1088,14 +1070,45 @@ impl Controller {
                     .transpose()?,
             };
             // Persist validated intent before RUN so a failed launch remains restartable.
+            let persisted_digest = saved.digest();
+            let lock = super::store::OrbitFileLock::acquire(&self.orbit_path)?;
             let mut orbit = Orbit::load(&self.orbit_path)?;
             orbit.save_group(saved);
-            orbit.save(&self.orbit_path)?;
-            self.orbit = orbit;
+            self.save_locked(orbit, &lock)?;
             eprintln!(
                 "saved persistent group {name}; start it again with `flare orbit run --name {name}`"
             );
+            options.spec_digest_override = Some(persisted_digest);
         }
+        let spec_digest = if let Some(explicit) = options.spec_digest_override {
+            Some(explicit)
+        } else {
+            spec.as_ref()
+                .filter(|saved| {
+                    let effective = GroupSpec {
+                        name: saved.name.clone(),
+                        core: core.clone(),
+                        serving: serving.clone(),
+                        rank_zero: rank_zero.clone(),
+                        nodes: candidates.clone(),
+                        gpus: gpus.clone(),
+                        roce_ring,
+                        transfer_streams,
+                        roce_chain,
+                        roce_hairpin: crate::cluster::Shape::from_flags(
+                            roce_ring,
+                            roce_chain,
+                            roce_proxy,
+                        )
+                        .is_hairpin(),
+                        executable: options.executable.clone(),
+                        publisher_keys: options.run_args.serving.publisher_keys.clone(),
+                        trust_store: options.run_args.serving.trust_store.clone(),
+                    };
+                    specs_match_for_digest(saved, &effective)
+                })
+                .map(GroupSpec::digest)
+        };
         let members: Vec<Node> = placements.iter().map(|p| nodes[p.node].clone()).collect();
         let launch = self.launch(
             &label,
@@ -1112,6 +1125,7 @@ impl Controller {
                 stage_only: false,
                 roce_chain,
                 roce_proxy,
+                spec_digest,
             },
         )?;
         eprintln!(
@@ -1304,6 +1318,7 @@ impl Controller {
                 public_key: node.public_key.clone(),
                 address: node.address.clone(),
                 gpus: Vec::new(),
+                rank_bytes: None,
             }],
             rendezvous: String::new(),
             serving: Vec::new(),
@@ -1313,6 +1328,7 @@ impl Controller {
             single_host: false,
             roce_chain: false,
             roce_hairpin: false,
+            spec_digest: None,
             issued: 0,
             expires: 0,
         };
@@ -1480,18 +1496,10 @@ impl Controller {
         run_args: &mut crate::cli::Run,
         verify_weights: bool,
     ) -> Result<ResolvedCore, Failure> {
+        let (cand_nodes, cand_statuses) = filter_candidate_pool(nodes, statuses, candidates)?;
         let options = &run_args.hub;
-        let revision = repository_revision(source, options, statuses, gpus)?;
-        let node = nodes
-            .iter()
-            .zip(statuses)
-            .find(|(_, status)| {
-                status.gpus.iter().any(|gpu| {
-                    gpu.group.is_none() && (gpus.is_empty() || gpus.contains(&gpu.index))
-                })
-            })
-            .map(|(node, _)| node)
-            .ok_or("no candidate node has an available GPU for the repository core")?;
+        let revision = repository_revision(source, options, &cand_statuses, gpus)?;
+        let node = select_repository_node(&cand_nodes, &cand_statuses, gpus)?;
         let access_token = if options.offline {
             None
         } else {
@@ -1549,12 +1557,18 @@ impl Controller {
         let reference = format!("{}:{path}", node.name);
         let (id, _) = crate::hub::repository(source).map_err(|e| e.to_string())?;
         let pool_ctx = PoolPlacementContext {
-            nodes,
-            statuses,
+            nodes: &cand_nodes,
+            statuses: &cand_statuses,
             candidates,
             gpus,
         };
-        self.resolve_core_with_pool(&reference, run_args, verify_weights, Some(id), Some(&pool_ctx))
+        self.resolve_core_with_pool(
+            &reference,
+            run_args,
+            verify_weights,
+            Some(id),
+            Some(&pool_ctx),
+        )
     }
 
     fn resolve_core_with_pool(
@@ -1564,6 +1578,18 @@ impl Controller {
         verify_weights: bool,
         origin: Option<&str>,
         pool: Option<&PoolPlacementContext<'_>>,
+    ) -> Result<ResolvedCore, Failure> {
+        self.resolve_core_with_pool_mode(reference, run_args, verify_weights, origin, pool, false)
+    }
+
+    fn resolve_core_with_pool_mode(
+        &self,
+        reference: &str,
+        run_args: &mut crate::cli::Run,
+        verify_weights: bool,
+        origin: Option<&str>,
+        pool: Option<&PoolPlacementContext<'_>>,
+        readonly: bool,
     ) -> Result<ResolvedCore, Failure> {
         // The controller computes every rank's ranges, so it verifies every rank's index.
         run_args.rank = None;
@@ -1578,7 +1604,7 @@ impl Controller {
                     None => select_pool_deployment(&primary, run_args, pool)?,
                 };
                 let (authorized, publisher) =
-                    verify(&primary, run_args, origin, false, dep_id.as_deref())?;
+                    verify_mode(&primary, run_args, origin, false, dep_id.as_deref(), readonly)?;
                 describe(
                     &authorized,
                     &primary,
@@ -1596,7 +1622,7 @@ impl Controller {
                     .clone();
                 let mirror = Mirror::create()?;
                 let primary = self
-                    .mirror_core(&node, &path, &mirror.0)
+                    .mirror_core_with_sync(&node, &path, &mirror.0, !readonly)
                     .map_err(|e| at(&node.name, e))?;
                 run_args.serving.verify_weights = false;
                 let dep_id = match run_args.deployment.clone() {
@@ -1604,7 +1630,7 @@ impl Controller {
                     None => select_pool_deployment(&primary, run_args, pool)?,
                 };
                 let (authorized, publisher) =
-                    verify(&primary, run_args, origin, true, dep_id.as_deref())?;
+                    verify_mode(&primary, run_args, origin, true, dep_id.as_deref(), readonly)?;
                 describe(
                     &authorized,
                     &primary,
@@ -1618,7 +1644,18 @@ impl Controller {
     /// Mirror a node-held core into `directory`: every file at its full length, holding only
     /// the primary's safetensors header and signed index and each companion's header. Returns the
     /// mirrored primary's path.
+    #[cfg(test)]
     fn mirror_core(&self, node: &Node, path: &str, directory: &Path) -> Result<PathBuf, Failure> {
+        self.mirror_core_with_sync(node, path, directory, true)
+    }
+
+    fn mirror_core_with_sync(
+        &self,
+        node: &Node,
+        path: &str,
+        directory: &Path,
+        sync_controllers: bool,
+    ) -> Result<PathBuf, Failure> {
         let remote = Path::new(path);
         if !remote.is_absolute() {
             return Err(format!("{path}: a node-held core needs an absolute path").into());
@@ -1627,7 +1664,11 @@ impl Controller {
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| format!("{path} names no file"))?;
-        let (mut session, _) = self.node_session(node)?;
+        let (mut session, _) = if sync_controllers {
+            self.node_session(node)?
+        } else {
+            self.node_session_readonly(node)?
+        };
         let stat: Value =
             serde_json::from_slice(&session.request(frame::STAT, &json!({"path": path}))?)?;
         let size = stat["size"].as_u64().ok_or("STAT reply lacks size")?;
@@ -1836,6 +1877,7 @@ impl Controller {
                     public_key: node.public_key.clone(),
                     address: node.address.clone(),
                     gpus: placements[rank].clone(),
+                    rank_bytes: core.needs.rank_bytes.get(rank).copied(),
                 })
                 .collect(),
             rendezvous,
@@ -1846,6 +1888,7 @@ impl Controller {
             single_host: !core.needs.multi_host,
             roce_chain: options.roce_chain,
             roce_hairpin,
+            spec_digest: options.spec_digest.clone(),
             issued,
             expires,
         };
@@ -2360,6 +2403,7 @@ impl Controller {
             let (mut session, _) = self.node_session(node)?;
             session.request(frame::REMOVE, &json!({"group": id}))?;
         }
+        let _lock = super::store::OrbitFileLock::acquire(&self.orbit_path)?;
         let mut orbit = Orbit::load(&self.orbit_path)?;
         let before = orbit.group.len();
         orbit.group.retain(|group| group.name != name);
@@ -2697,6 +2741,1111 @@ impl Controller {
         })()
         .map_err(|e| at(&node.name, e))
     }
+
+    /// Browse `_flare-agent._tcp.local.` for `timeout_secs` and print discovered agents.
+    pub fn discover(timeout_secs: u64) -> Result<(), Failure> {
+        let timeout = Duration::from_secs(timeout_secs.max(1));
+        let agents = flare::mdns::discover_agents(timeout)
+            .map_err(|error| Failure::from(format!("mDNS discovery failed: {error}")))?;
+        println!("{}", super::phase2::format_discovered_agents(&agents));
+        Ok(())
+    }
+
+    /// Check RoCE fabric routes and exercise planned rails across a cluster's idle agents.
+    /// With `roce_ring`, proposes a physical ring order and (with `write`) stores it in the
+    /// cluster definition of the orbit file.
+    pub fn check(
+        &mut self,
+        cluster: Option<&str>,
+        shape: crate::cluster::Shape,
+        switch_only: bool,
+        write: bool,
+    ) -> Result<super::phase2::FabricPlan, Failure> {
+        if write && !matches!(shape, crate::cluster::Shape::Ring | crate::cluster::Shape::HairpinRing) {
+            return Err("--write requires --roce-ring".into());
+        }
+        let (cluster_name, nodes) = self.cluster(cluster)?;
+        shape.validate_serving_world(nodes.len())?;
+        let records = all(parallel(&nodes, |_, node| {
+            let (mut session, _) = self.node_session(node)?;
+            session.request(frame::FABRIC, &json!({}))
+        }))?;
+        let names: Vec<String> = nodes.iter().map(|n| n.name.clone()).collect();
+        let plan = super::phase2::analyze_fabric(&names, &records, shape, switch_only)?;
+
+        println!("cluster {cluster_name} ({})", shape.name());
+        if let Some(proposed) = &plan.proposed_order {
+            println!("proposed ring order: {}", proposed.join(" -> "));
+        } else {
+            println!("node order: {}", plan.order.join(" -> "));
+        }
+        if !plan.unlinked.is_empty() {
+            println!("endpoints sharing no subnet:");
+            for ep in &plan.unlinked {
+                println!("  {} {} {}", ep.node, ep.device, ep.address);
+            }
+        }
+        if !plan.planned.is_empty() {
+            println!("planned rails ({}):", plan.planned.len());
+            for rail in &plan.planned {
+                println!(
+                    "  r{} {} ({} {}) -> r{} {} ({} {})",
+                    rail.from_rank,
+                    rail.from_node,
+                    rail.local_device,
+                    rail.local_ip,
+                    rail.to_rank,
+                    rail.to_node,
+                    rail.remote_device,
+                    rail.remote_ip
+                );
+            }
+        }
+        if !plan.missing.is_empty() {
+            println!("missing links ({}):", plan.missing.len());
+            for miss in &plan.missing {
+                println!(
+                    "  r{} {} -> r{} {}: {}",
+                    miss.from_rank, miss.from_node, miss.to_rank, miss.to_node, miss.reason
+                );
+            }
+        }
+
+        let write_note = if write {
+            "; cluster order was not written"
+        } else {
+            ""
+        };
+        if let Some(error) = &plan.route_error {
+            return Err(format!(
+                "fabric check failed: {} routes on {cluster_name}: {error} ({} missing link(s)){write_note}",
+                shape.name(),
+                plan.missing.len()
+            )
+            .into());
+        }
+        if !plan.missing.is_empty() {
+            return Err(format!(
+                "fabric check found {} missing or unprobeable link(s) on cluster {cluster_name}{write_note}",
+                plan.missing.len()
+            )
+            .into());
+        }
+        if plan.planned.is_empty() {
+            return Err(format!(
+                "fabric check planned zero probeable rails on cluster {cluster_name}{write_note}"
+            )
+            .into());
+        }
+        // Exercise planned rails via authenticated FABRIC_CHECK on idle nodes.
+        let mut probe_failures = Vec::new();
+        let ordered_nodes: Vec<Node> =
+            plan.permutation.iter().map(|&i| nodes[i].clone()).collect();
+        let token = hex(&random(32)?);
+
+        let mut listen_ips_per_rank: Vec<std::collections::BTreeSet<String>> =
+            vec![std::collections::BTreeSet::new(); ordered_nodes.len()];
+        let mut expected_per_rank: Vec<BTreeMap<String, usize>> =
+            vec![BTreeMap::new(); ordered_nodes.len()];
+        let mut outgoing_per_rank = vec![0usize; ordered_nodes.len()];
+        for rail in &plan.planned {
+            let rip = rail.remote_ip.to_string();
+            listen_ips_per_rank[rail.to_rank].insert(rip.clone());
+            *expected_per_rank[rail.to_rank].entry(rip).or_insert(0) += 1;
+            outgoing_per_rank[rail.from_rank] += 1;
+        }
+        let max_targets_per_rank = outgoing_per_rank.into_iter().max().unwrap_or(1);
+        let listener_timeout_secs =
+            super::phase2::probe_listener_timeout(max_targets_per_rank).as_secs();
+
+        let release_listeners = || {
+            let _ = parallel(&ordered_nodes, |rank, node| -> Result<(), Failure> {
+                if listen_ips_per_rank[rank].is_empty() {
+                    return Ok(());
+                }
+                if let Ok((mut session, _)) = self.node_session(node) {
+                    let _ = session.request(
+                        frame::FABRIC_CHECK,
+                        &json!({
+                            "action": "release",
+                            "token": token,
+                        }),
+                    );
+                }
+                Ok(())
+            });
+        };
+        let listener_maps: Vec<BTreeMap<String, u16>> =
+            match all(parallel(&ordered_nodes, |rank, node| {
+                let ips: Vec<String> = listen_ips_per_rank[rank].iter().cloned().collect();
+                if ips.is_empty() {
+                    return Ok(BTreeMap::new());
+                }
+                let (mut session, _) = self.node_session(node)?;
+                let reply: Value = serde_json::from_slice(&session.request(
+                    frame::FABRIC_CHECK,
+                    &json!({
+                        "action": "listen",
+                        "token": token,
+                        "ips": ips,
+                        "expected": expected_per_rank[rank],
+                        "timeout_secs": listener_timeout_secs,
+                    }),
+                )?)?;
+                let map: BTreeMap<String, u16> =
+                    serde_json::from_value(reply["listeners"].clone())?;
+                Ok(map)
+            })) {
+                Ok(maps) => maps,
+                Err(error) => {
+                    release_listeners();
+                    return Err(error);
+                }
+            };
+
+        let mut targets_per_rank: Vec<Vec<super::phase2::RailProbeTarget>> =
+            vec![Vec::new(); ordered_nodes.len()];
+        for rail in &plan.planned {
+            let rip = rail.remote_ip.to_string();
+            let Some(&port) = listener_maps[rail.to_rank].get(&rip) else {
+                probe_failures.push(format!(
+                    "r{} {} -> r{} {} ({rip}): peer opened no probe listener",
+                    rail.from_rank, rail.from_node, rail.to_rank, rail.to_node
+                ));
+                continue;
+            };
+            targets_per_rank[rail.from_rank].push(super::phase2::RailProbeTarget {
+                from_rank: rail.from_rank,
+                to_rank: rail.to_rank,
+                from_node: rail.from_node.clone(),
+                to_node: rail.to_node.clone(),
+                local_device: rail.local_device.clone(),
+                local_ip: rail.local_ip.to_string(),
+                remote_device: rail.remote_device.clone(),
+                remote_ip: rip,
+                remote_port: port,
+            });
+        }
+
+        let probe_result: Result<Vec<Vec<super::phase2::RailProbeOutcome>>, Failure> =
+            all(parallel(&ordered_nodes, |rank, node| {
+                if targets_per_rank[rank].is_empty() {
+                    return Ok(Vec::new());
+                }
+                let (mut session, _) = self.node_session(node)?;
+                let reply: Value = serde_json::from_slice(&session.request(
+                    frame::FABRIC_CHECK,
+                    &json!({
+                        "action": "probe",
+                        "token": token,
+                        "targets": targets_per_rank[rank],
+                    }),
+                )?)?;
+                let outcomes: Vec<super::phase2::RailProbeOutcome> =
+                    serde_json::from_value(reply["results"].clone())?;
+                Ok(outcomes)
+            }));
+        release_listeners();
+        let probe_batches = probe_result?;
+
+        let mut all_outcomes = Vec::new();
+        println!("rail checks:");
+        for batch in probe_batches {
+            for outcome in batch {
+                if outcome.ok {
+                    println!(
+                        "  ok   r{} {} ({} {}) -> r{} {} ({} {})  {:.2} ms",
+                        outcome.from_rank,
+                        outcome.from_node,
+                        outcome.local_device,
+                        outcome.local_ip,
+                        outcome.to_rank,
+                        outcome.to_node,
+                        outcome.remote_device,
+                        outcome.remote_ip,
+                        outcome.latency_us.unwrap_or(0) as f64 / 1000.0
+                    );
+                } else {
+                    let reason = outcome.error.as_deref().unwrap_or("probe failed");
+                    println!(
+                        "  fail r{} {} ({} {}) -> r{} {} ({} {}): {reason}",
+                        outcome.from_rank,
+                        outcome.from_node,
+                        outcome.local_device,
+                        outcome.local_ip,
+                        outcome.to_rank,
+                        outcome.to_node,
+                        outcome.remote_device,
+                        outcome.remote_ip,
+                    );
+                }
+                all_outcomes.push(outcome);
+            }
+        }
+        probe_failures.extend(super::phase2::verify_probe_completeness(
+            &plan.planned,
+            &all_outcomes,
+        ));
+
+        if !probe_failures.is_empty() {
+            return Err(format!(
+                "fabric rail probe failed: {}{write_note}",
+                probe_failures.join("; ")
+            )
+            .into());
+        }
+        if write {
+            let lock = super::store::OrbitFileLock::acquire(&self.orbit_path)?;
+            let mut orbit = Orbit::load(&self.orbit_path)?;
+            let current = orbit.cluster.get_mut(&cluster_name).ok_or_else(|| {
+                Failure::from(format!(
+                    "cluster {cluster_name:?} was removed while fabric check was running; refusing to recreate it"
+                ))
+            })?;
+            if current.nodes != names {
+                return Err(format!(
+                    "cluster {cluster_name:?} membership changed during fabric check (expected {:?}, found {:?}); refusing to overwrite",
+                    names, current.nodes
+                )
+                .into());
+            }
+            current.nodes = plan.order.clone();
+            self.save_locked(orbit, &lock)?;
+            println!(
+                "wrote cluster {cluster_name} ring order: {}",
+                plan.order.join(", ")
+            );
+        }
+        Ok(plan)
+    }
+
+    /// Run `ignition export` on rank zero and `ignition join` on peer ranks through `PREPARE`.
+    pub fn prepare(
+        &self,
+        recipe: &str,
+        cluster: Option<&str>,
+        gpu: Option<u32>,
+        rendezvous_port: u16,
+        export_options: &[String],
+    ) -> Result<(), Failure> {
+        super::phase2::validate_prepare_export_options(export_options, gpu)?;
+        let (cluster_name, nodes) = self.cluster(cluster)?;
+        if nodes.is_empty() {
+            return Err(format!("cluster {cluster_name} has no nodes").into());
+        }
+        if nodes.len() > 1 && rendezvous_port == 0 {
+            return Err("multi-node preparation requires a non-zero --rendezvous-port".into());
+        }
+
+        // 1. Check source identities across every node before launching anything.
+        let identities: Vec<(String, String)> = all(parallel(&nodes, |_, node| {
+            let (mut session, _) = self.node_session(node)?;
+            let reply: Value = serde_json::from_slice(
+                &session.request(frame::PREPARE, &json!({"action": "identity"}))?,
+            )?;
+            let id = reply["source_identity"]
+                .as_str()
+                .ok_or("PREPARE identity reply lacks source_identity")?
+                .to_owned();
+            Ok((node.name.clone(), id))
+        }))?;
+        let agreed = super::phase2::check_source_identities(&identities)?;
+        eprintln!(
+            "cluster {cluster_name}: preparation source identity verified ({})",
+            agreed.get(..12).unwrap_or(&agreed)
+        );
+
+        // 2. Resolve rank zero's routable rendezvous address when multi-node.
+        let rendezvous = if nodes.len() > 1 {
+            let peer_addr = nodes[1].address.clone();
+            let status = self.node_status(&nodes[0], Some(&peer_addr))?;
+            let host = status.address_toward.unwrap_or_else(|| {
+                nodes[0]
+                    .address
+                    .rsplit_once(':')
+                    .map_or(nodes[0].address.as_str(), |(h, _)| h)
+                    .to_owned()
+            });
+            Some(super::phase2::format_rendezvous(&host, rendezvous_port))
+        } else {
+            None
+        };
+
+        // 3. Generate one ephemeral 32-byte token for this preparation only.
+        let token = hex(&random(32)?);
+        let world = nodes.len();
+
+        // 4. Start rank 0 first, then peer ranks (`ignition join` retries TCP connect to rank 0's
+        //    rendezvous via `host_ranks.knock` until it listens). Each start frame binds the
+        //    verified source identity so a checkout update between checks is rejected.
+        let start_rank = |rank: usize, node: &Node| -> Result<(usize, String, Session), Failure> {
+            let (mut session, _) = self.node_session(node)?;
+            let request = json!({
+                "action": "start",
+                "rank": rank,
+                "world": world,
+                "recipe": if rank == 0 { recipe } else { "" },
+                "rendezvous": rendezvous,
+                "gpu": gpu,
+                "token": token,
+                "expected_source_identity": agreed,
+                "export_options": if rank == 0 { export_options } else { &[] },
+            });
+            let _reply = session.request(frame::PREPARE, &request)?;
+            Ok((rank, node.name.clone(), session))
+        };
+
+        let mut streams = Vec::with_capacity(world);
+        streams.push(start_rank(0, &nodes[0]).map_err(|e| at(&nodes[0].name, e))?);
+        if world > 1 {
+            match all(parallel(&nodes[1..], |offset, node| {
+                start_rank(offset + 1, node)
+            })) {
+                Ok(peers) => streams.extend(peers),
+                Err(error) => {
+                    // Close rank 0's session explicitly so its disconnect watchdog kills rank 0's
+                    // preparation process group instead of leaving it orphaned.
+                    drop(streams);
+                    return Err(error);
+                }
+            }
+        }
+
+        let cancel_handles: Vec<std::net::TcpStream> = match streams
+            .iter()
+            .map(|(_, _, s)| s.shutdown_handle())
+            .collect::<Result<Vec<_>, _>>()
+        {
+            Ok(handles) => handles,
+            Err(error) => {
+                drop(streams);
+                return Err(format!("cannot create prepare cancellation handle: {error}").into());
+            }
+        };
+        let ended = follow(streams);
+        let mut failed = Vec::new();
+        let mut cancelled = false;
+        for end in ended {
+            match end.result {
+                Ok(0) => {}
+                Ok(code) => {
+                    failed.push(format!(
+                        "rank {} ({}) exited with {code}",
+                        end.rank, end.node
+                    ));
+                    if !cancelled {
+                        cancelled = true;
+                        for handle in &cancel_handles {
+                            let _ = handle.shutdown(std::net::Shutdown::Both);
+                        }
+                    }
+                }
+                Err(error) => {
+                    if !cancelled {
+                        failed.push(format!(
+                            "rank {} ({}) stream error: {error}",
+                            end.rank, end.node
+                        ));
+                        cancelled = true;
+                        for handle in &cancel_handles {
+                            let _ = handle.shutdown(std::net::Shutdown::Both);
+                        }
+                    }
+                }
+            }
+        }
+        if !failed.is_empty() {
+            return Err(format!("preparation failed: {}", failed.join("; ")).into());
+        }
+        eprintln!(
+            "preparation complete on cluster {cluster_name}; exported core stays on {}",
+            nodes[0].name
+        );
+        Ok(())
+    }
+
+    /// Reconcile saved `[[group]]` definitions in the orbit file against live agent groups.
+    /// Stops removed or changed groups before starting replacements so released GPUs are
+    /// available to placement. With `dry_run`, prints the plan without stopping or starting.
+    pub fn apply(
+        &mut self,
+        dry_run: bool,
+        run_args: &crate::cli::Run,
+    ) -> Result<super::phase2::ReconcilePlan, Failure> {
+        self.apply_with_previews(dry_run, run_args)
+            .map(|(plan, _)| plan)
+    }
+
+    fn apply_with_previews(
+        &mut self,
+        dry_run: bool,
+        run_args: &crate::cli::Run,
+    ) -> Result<
+        (
+            super::phase2::ReconcilePlan,
+            Vec<(String, super::phase2::PlacementPreview)>,
+        ),
+        Failure,
+    > {
+        let _apply_lock = if !dry_run {
+            let lock =
+                super::store::OrbitFileLock::acquire_suffix(&self.orbit_path, ".apply.lock")?;
+            self.orbit = Orbit::load(&self.orbit_path)?;
+            Some(lock)
+        } else {
+            None
+        };
+        if self.orbit.node.is_empty() {
+            return Err("the orbit file lists no paired nodes".into());
+        }
+        let nodes = self.orbit.node.clone();
+        let statuses = all(parallel(&nodes, |_, node| {
+            self.query_status_with_sync(node, None, !dry_run)
+        }))?;
+        let legacy_nodes: Vec<&str> = nodes
+            .iter()
+            .zip(&statuses)
+            .filter(|(_, s)| !s.supports_spec_digest)
+            .map(|(n, _)| n.name.as_str())
+            .collect();
+        if !dry_run && !legacy_nodes.is_empty() {
+            return Err(format!(
+                "live reconciliation requires agents reporting spec_digest; upgrade agents on: {}",
+                legacy_nodes.join(", ")
+            )
+            .into());
+        }
+        let desired = self.orbit.group.clone();
+        let plan = super::phase2::build_reconcile_plan(
+            &desired,
+            &nodes,
+            &statuses,
+            &self.key.public().to_hex(),
+        );
+
+        let stop_ids: std::collections::BTreeSet<String> =
+            plan.stop.iter().map(|(g, _)| g.id.clone()).collect();
+        let post_stop_display = super::phase2::simulate_post_stop_statuses(&statuses, &stop_ids);
+        let node_names: Vec<String> = nodes.iter().map(|n| n.name.clone()).collect();
+
+        // Abort live reconciliation on conflicts BEFORE resolving any cores or issuing DOWNLOADs.
+        if !dry_run && !plan.conflicts.is_empty() {
+            println!(
+                "{}",
+                super::phase2::format_reconcile_plan(&plan, &[], &node_names, &post_stop_display)
+            );
+            let conflicts: Vec<String> = plan
+                .conflicts
+                .iter()
+                .map(|(g, reason)| format!("{} [{}]: {reason}", g.name, g.id))
+                .collect();
+            return Err(format!(
+                "reconciliation aborted before stopping running groups: {}",
+                conflicts.join("; ")
+            )
+            .into());
+        }
+
+        let mut simulated = post_stop_display.clone();
+
+        // Compute placement preview on post-stop simulated statuses for every planned start.
+        // During `--dry-run`, repository-backed specs validate candidate nodes and revision
+        // inference from status alone without dispatching `frame::DOWNLOAD` RPCs, and local/node
+        // cores verify without persisting publisher trust or pushing `CONTROLLERS` updates.
+        let mut placements_preview: Vec<(String, super::phase2::PlacementPreview)> = Vec::new();
+        for spec in &plan.start {
+            if let Err(error) = read_executable(spec.executable.as_deref()) {
+                placements_preview.push((
+                    spec.name.clone(),
+                    super::phase2::PlacementPreview::Failed(error.to_string()),
+                ));
+                continue;
+            }
+            let mut preview_args = run_args.clone();
+            apply_spec_trust_options(&mut preview_args, spec);
+            let overrides = preview_args.serving.rank_options(crate::cluster::Shape::Mesh);
+            let serving = group_serving(Some(spec), &overrides);
+            if let Err(error) = merge_launch_serving_into_run_args(&mut preview_args, &serving) {
+                placements_preview.push((
+                    spec.name.clone(),
+                    super::phase2::PlacementPreview::Failed(error.to_string()),
+                ));
+                continue;
+            }
+            let (cand_nodes, cand_statuses) =
+                match filter_candidate_pool(&nodes, &simulated, &spec.nodes) {
+                    Ok(filtered) => filtered,
+                    Err(error) => {
+                        placements_preview.push((
+                            spec.name.clone(),
+                            super::phase2::PlacementPreview::Failed(error.to_string()),
+                        ));
+                        continue;
+                    }
+                };
+            let verify_weights = preview_args.serving.verify_weights
+                || serving.iter().any(|a| a == "--verify-weights");
+            if crate::hub::is_repository(Path::new(&spec.core)) && dry_run {
+                let preview = match repository_revision(
+                    &spec.core,
+                    &preview_args.hub,
+                    &cand_statuses,
+                    &spec.gpus,
+                )
+                .and_then(|revision| {
+                    let target =
+                        select_repository_node(&cand_nodes, &cand_statuses, &spec.gpus)?;
+                    Ok((revision, target.name.clone()))
+                }) {
+                    Ok((revision, target_name)) => super::phase2::PlacementPreview::Deferred(
+                        format!(
+                            "deferred during --dry-run (would resolve {} at revision {} via {}; no download performed)",
+                            spec.core, revision, target_name
+                        ),
+                    ),
+                    Err(error) => super::phase2::PlacementPreview::Failed(error.to_string()),
+                };
+                placements_preview.push((spec.name.clone(), preview));
+                continue;
+            }
+            let pool_ctx = PoolPlacementContext {
+                nodes: &cand_nodes,
+                statuses: &cand_statuses,
+                gpus: &spec.gpus,
+                candidates: &spec.nodes,
+            };
+            let resolved = if crate::hub::is_repository(Path::new(&spec.core)) {
+                self.resolve_repository(
+                    &spec.core,
+                    &nodes,
+                    &simulated,
+                    &spec.gpus,
+                    &spec.nodes,
+                    &mut preview_args,
+                    verify_weights,
+                )
+            } else {
+                self.resolve_core_with_pool_mode(
+                    &spec.core,
+                    &mut preview_args,
+                    verify_weights,
+                    None,
+                    Some(&pool_ctx),
+                    dry_run,
+                )
+            };
+            match resolved {
+                Ok(core) => {
+                    if let Err(error) = group_shape(Some(spec), false, false, false, false)
+                        .and_then(|(ring, chain, proxy)| validate_roce_group(
+                            core.needs.multi_host, core.ranks.len(), ring, chain, proxy,
+                            false, core.needs.requires_closed_ring_proxy,
+                        ))
+                    {
+                        placements_preview.push((spec.name.clone(), super::phase2::PlacementPreview::Failed(error.to_string())));
+                        continue;
+                    }
+                    let length = core.files[0].size;
+                    let complete_directory = format!("{}-{length}", core.export);
+                    let rank_directories = (0..core.needs.rank_bytes.len())
+                        .map(|rank| format!("{}-{length}-rank{rank}", core.export))
+                        .collect();
+                    let source_node = match &core.holder {
+                        Holder::Node { node, .. } => Some(node.name.clone()),
+                        Holder::Controller { .. } => None,
+                    };
+                    let constraints = plan::Constraints {
+                        nodes: spec.nodes.clone(),
+                        gpus: spec.gpus.clone(),
+                    };
+                    let preview_load_options = preview_args.load_options();
+                    match plan_resolved_core(
+                        &core,
+                        &node_names,
+                        &simulated,
+                        &constraints,
+                        &preview_load_options,
+                        complete_directory,
+                        rank_directories,
+                        source_node,
+                    ) {
+                        Ok(placed) => {
+                            let sim_id = format!("planned-{}", spec.name);
+                            let host_debits = reserved_host_bytes_for_placement(
+                                &core,
+                                &placed,
+                                &simulated,
+                                &preview_load_options,
+                            );
+                            crate::orbit::phase2::simulate_reserve_placement(
+                                &mut simulated,
+                                &sim_id,
+                                &spec.name,
+                                &placed,
+                                &host_debits,
+                            );
+                            placements_preview.push((
+                                spec.name.clone(),
+                                super::phase2::PlacementPreview::Planned(placed),
+                            ));
+                        }
+                        Err(error) => {
+                            placements_preview.push((
+                                spec.name.clone(),
+                                super::phase2::PlacementPreview::Failed(error.to_string()),
+                            ));
+                        }
+                    }
+                }
+                Err(error) => {
+                    placements_preview.push((
+                        spec.name.clone(),
+                        super::phase2::PlacementPreview::Failed(error.to_string()),
+                    ));
+                }
+            }
+        }
+
+        println!(
+            "{}",
+            super::phase2::format_reconcile_plan(
+                &plan,
+                &placements_preview,
+                &node_names,
+                &post_stop_display
+            )
+        );
+        if dry_run {
+            return Ok((plan, placements_preview));
+        }
+
+        let placement_errors: Vec<String> = placements_preview
+            .iter()
+            .filter_map(|(name, res)| match res {
+                super::phase2::PlacementPreview::Failed(e) => Some(format!("{name}: {e}")),
+                _ => None,
+            })
+            .collect();
+        if !placement_errors.is_empty() {
+            return Err(format!(
+                "reconciliation aborted before stopping running groups: {}",
+                placement_errors.join("; ")
+            )
+            .into());
+        }
+
+        // Acquire OrbitFileLock and re-verify orbit.toml immediately before destructive actions,
+        // holding the exclusive file lock across every STOP so no cooperating writer can mutate
+        // orbit.toml between validation and STOP. Release before START (`self.run`).
+        let stop_lock = if !plan.stop.is_empty() || !plan.start.is_empty() {
+            let lock = super::store::OrbitFileLock::acquire(&self.orbit_path)?;
+            let current = Orbit::load(&self.orbit_path)?;
+            if current.group != desired || current.node != self.orbit.node {
+                return Err(
+                    "orbit.toml changed during apply; refusing to stop running groups (re-run `flare orbit apply`)"
+                        .into(),
+                );
+            }
+            Some(lock)
+        } else {
+            None
+        };
+
+        // 1. Stops always precede starts so released GPUs are free for replacement placement.
+        for (group, _) in &plan.stop {
+            let members: Vec<(usize, Node)> = group
+                .members
+                .iter()
+                .map(|(rank, node, _)| (*rank, node.clone()))
+                .collect();
+            self.stop_group(&group.id, &members)?;
+            eprintln!("group {} [{}] stopped", group.name, group.id);
+        }
+        drop(stop_lock);
+
+        // 2. Start every missing or replaced saved group (detached so all groups reconcile).
+        // Re-verify each spec against on-disk orbit.toml under OrbitFileLock immediately before
+        // launch so a concurrent removal or edit cannot launch a stale definition.
+        // Collect errors across specs so one transient failure does not leave later groups unstarted.
+        let mut start_failures = Vec::new();
+        for spec in &plan.start {
+            let checked = (|| -> Result<Orbit, Failure> {
+                let _check_lock = super::store::OrbitFileLock::acquire(&self.orbit_path)?;
+                let current = Orbit::load(&self.orbit_path)?;
+                if current.group.iter().find(|g| g.name == spec.name) != Some(spec) {
+                    return Err(
+                        "saved group definition changed or was removed during apply; skipping stale launch"
+                            .into(),
+                    );
+                }
+                Ok(current)
+            })();
+            match checked {
+                Ok(current) => self.orbit = current,
+                Err(error) => {
+                    start_failures.push(format!("{}: {error}", spec.name));
+                    continue;
+                }
+            }
+            let mut launch_args = run_args.clone();
+            apply_spec_trust_options(&mut launch_args, spec);
+            let verify_weights = launch_args.serving.verify_weights
+                || spec.serving.iter().any(|a| a == "--verify-weights");
+            if let Err(error) = self.run(
+                None,
+                None,
+                RunOptions {
+                    name: Some(spec.name.clone()),
+                    persistent: false,
+                    nodes: Vec::new(),
+                    dry_run: false,
+                    gpus: Vec::new(),
+                    serving: Vec::new(),
+                    config_memory_limit: None,
+                    rank_zero: Vec::new(),
+                    roce_ring: false,
+                    transfer_streams: None,
+                    roce_chain: false,
+                    roce_proxy: false,
+                    executable: None,
+                    detach: true,
+                    verify_weights,
+                    run_args: launch_args,
+                    spec_digest_override: Some(spec.digest()),
+                },
+            ) {
+                start_failures.push(format!("{}: {error}", spec.name));
+            }
+        }
+        if !start_failures.is_empty() {
+            return Err(format!(
+                "reconciliation failed to start {} group(s): {}",
+                start_failures.len(),
+                start_failures.join("; ")
+            )
+            .into());
+        }
+        Ok((plan, placements_preview))
+    }
+}
+
+/// Apply a saved `[[group]]` definition's trust configuration to `RunArgs` so `apply` dry-run
+/// preview and live launch always evaluate identical publisher keys and trust store paths.
+fn apply_spec_trust_options(args: &mut crate::cli::Run, spec: &GroupSpec) {
+    if !spec.publisher_keys.is_empty() {
+        args.serving.publisher_keys = spec.publisher_keys.clone();
+    }
+    if let Some(trust_store) = &spec.trust_store {
+        args.serving.trust_store = Some(trust_store.clone());
+    }
+}
+
+/// Merge the saved rank arguments and CLI overrides before parsing them for placement or launch.
+fn group_serving(spec: Option<&GroupSpec>, overrides: &[String]) -> Vec<String> {
+    let mut serving = spec.map_or_else(Vec::new, |s| s.serving.clone());
+    serving.extend_from_slice(overrides);
+    strip_shape_flags(&mut serving);
+    deduplicate_tensor_parallel(&mut serving);
+    deduplicate_option(&mut serving, "--deployment");
+    deduplicate_option_pair(&mut serving, "--mtp-verification-token-budget", "--mtp-max-verification-token-budget");
+    serving
+}
+
+fn strip_shape_flags(serving: &mut Vec<String>) {
+    serving.retain(|arg| !matches!(arg.as_str(), "--roce-ring" | "--roce-chain" | "--roce-proxy" | "--roce-hairpin"));
+}
+
+/// A saved group's structured topology fields override any topology flags in its serving words.
+fn group_shape(spec: Option<&GroupSpec>, ring: bool, chain: bool, proxy: bool, hairpin: bool)
+    -> Result<(bool, bool, bool), Failure>
+{
+    let saved = spec.map(|s| crate::cluster::Shape::from_persisted(s.roce_ring, s.roce_chain, s.roce_hairpin)).transpose()?;
+    let (ring, chain, proxy) = if ring || chain {
+        (ring, chain, proxy)
+    } else {
+        (spec.is_some_and(|s| s.roce_ring), spec.is_some_and(|s| s.roce_chain),
+         proxy || (!hairpin && saved.is_some_and(|s| s.relays())))
+    };
+    validate_roce_proxy(ring, chain, proxy)?;
+    if hairpin && !ring && !chain {
+        return Err("--roce-hairpin requires --roce-ring or --roce-chain".into());
+    }
+    Ok((ring, chain, proxy))
+}
+
+/// Compute per-rank async-transfer host reservation matching `helios::runtime_core::memory::async_transfer_device_reserve_from_specs`.
+fn async_transfer_host_reserve_for_channels(
+    channels: &[(u32, u64)],
+    host_ram_available: u64,
+    host_ram_total: u64,
+    local_ranks: usize,
+    pool_ram_limit: Option<runtime_core::PoolMemoryLimit>,
+    integrated: bool,
+) -> u64 {
+    const MAX_BOUNCE_SLOT_BYTES: u64 = 32 << 20;
+    const MAX_BOUNCE_POOL_BYTES: u64 = 16 * MAX_BOUNCE_SLOT_BYTES;
+    const HOST_POOL_ALIGNMENT: u64 = 2 << 20;
+    const ASYNC_TRANSFER_DEVICE_MARGIN_BYTES: u64 = 256 << 20;
+
+    if channels.is_empty() {
+        return 0;
+    }
+    let total_bounce = channels.iter().fold(0u64, |acc, &(alignment, _)| {
+        let align = u64::from(alignment);
+        let bounce = if align == 0 || !align.is_power_of_two() || align > MAX_BOUNCE_SLOT_BYTES {
+            0
+        } else {
+            MAX_BOUNCE_POOL_BYTES
+        };
+        acc.saturating_add(bounce)
+    });
+    let cap_bytes = |limit: runtime_core::PoolMemoryLimit, avail: u64, total: u64| match limit.0 {
+        MemoryLimit::Bytes(bytes) => bytes,
+        MemoryLimit::Reserve(reserve) => avail.saturating_sub(reserve),
+        MemoryLimit::Fraction(fraction) => ((total as f64) * fraction).floor().max(0.0) as u64,
+    };
+    let ranks = local_ranks.max(1) as u64;
+    let cap = if integrated {
+        match pool_ram_limit {
+            None => 0,
+            Some(limit) => {
+                let fixed_cost = total_bounce
+                    .saturating_add(total_bounce.div_ceil(512))
+                    .saturating_add(ASYNC_TRANSFER_DEVICE_MARGIN_BYTES);
+                let max_host_dram = host_ram_available.saturating_sub(fixed_cost);
+                let max_host_pool = ((u128::from(max_host_dram) * 512) / 513) as u64;
+                cap_bytes(limit, host_ram_available, host_ram_total).min(max_host_pool)
+            }
+        }
+    } else {
+        let host_bounce = total_bounce.saturating_mul(ranks);
+        let max_host_pool = (host_ram_available / ranks).saturating_sub(total_bounce);
+        match pool_ram_limit {
+            Some(limit) => {
+                let host_cap = match limit.0 {
+                    MemoryLimit::Reserve(reserve) => host_ram_available
+                        .saturating_sub(host_bounce)
+                        .saturating_sub(reserve),
+                    _ => cap_bytes(limit, host_ram_available, host_ram_total),
+                };
+                (host_cap / ranks).min(max_host_pool)
+            }
+            None => max_host_pool,
+        }
+    };
+    let mut remaining = cap;
+    let mut host_pools = 0u64;
+    for &(_, max_host_pool_bytes) in channels {
+        let aligned = (remaining.min(max_host_pool_bytes) / HOST_POOL_ALIGNMENT)
+            .saturating_mul(HOST_POOL_ALIGNMENT);
+        remaining = remaining.saturating_sub(aligned);
+        host_pools = host_pools.saturating_add(aligned);
+    }
+    let pinned = host_pools.saturating_add(total_bounce);
+    if integrated {
+        pinned
+            .saturating_add(pinned.div_ceil(512))
+            .saturating_add(ASYNC_TRANSFER_DEVICE_MARGIN_BYTES)
+    } else {
+        pinned
+    }
+}
+
+/// Estimate the shared host RAM debited by each planned placement for sequential `apply()` preview
+/// starts, mirroring runtime per-host `--pool-ram` division, bounce buffers, mapped host weights,
+/// and integrated unified DRAM so multiple starts on one host cannot double-count shared RAM.
+fn reserved_host_bytes_for_placement(
+    core: &ResolvedCore,
+    placements: &[plan::Placement],
+    statuses: &[NodeStatus],
+    options: &runtime_core::LoadOptions,
+) -> Vec<u64> {
+    placements
+        .iter()
+        .map(|member| {
+            let status = statuses.get(member.node);
+            let member_gpus: Vec<&GpuStatus> = status.map_or_else(Vec::new, |st| {
+                member
+                    .gpus
+                    .iter()
+                    .filter_map(|uuid| st.gpus.iter().find(|g| &g.uuid == uuid))
+                    .collect()
+            });
+            let integrated = member_gpus.iter().any(|g| g.is_integrated());
+            let host_ram = status
+                .map(|st| node_host_ram(st, &member_gpus))
+                .unwrap_or_default();
+            let rank_indices: Vec<usize> =
+                if placements.len() == 1 && core.needs.rank_bytes.len() > 1 {
+                    (0..core.needs.rank_bytes.len()).collect()
+                } else {
+                    vec![member.rank]
+                };
+            let local_ranks = rank_indices.len().max(1);
+            let fixed_mapped_total = rank_indices.iter().fold(0u64, |acc, &rank_idx| {
+                let mapped = core
+                    .capabilities
+                    .as_ref()
+                    .and_then(|cand| cand.ranks.get(rank_idx))
+                    .map_or(0, |profile| profile.fixed_mapped_host_bytes);
+                acc.saturating_add(mapped)
+            });
+            if integrated {
+                // On integrated GPUs, `min_rank_device_bytes` already accounts for fixed device
+                // weights, fixed mapped-host weights, pre-context overhead, minimum pools/cache,
+                // and bounce/margin reserves (`host_ram_available = 0`). Add only the incremental
+                // async host pool (and its page tables) over the remaining per-rank unified DRAM.
+                let per_rank_dram = host_ram.free / (local_ranks as u64);
+                let mut host_bytes = 0u64;
+                for &rank_idx in &rank_indices {
+                    if let Some(cand) = &core.capabilities
+                        && let Some(profile) = cand.ranks.get(rank_idx)
+                    {
+                        let base_rank = cand
+                            .min_rank_device_bytes(
+                                profile,
+                                options,
+                                true,
+                                local_ranks,
+                                fixed_mapped_total,
+                                runtime_core::MemorySnapshot::default(),
+                            )
+                            .unwrap_or_else(|_| {
+                                core.needs.rank_bytes.get(rank_idx).copied().unwrap_or(0)
+                            });
+                        let extra_async_pool = if !profile.async_channels.is_empty() {
+                            let base_async = async_transfer_host_reserve_for_channels(
+                                &profile.async_channels,
+                                0,
+                                0,
+                                1,
+                                options.pool_ram_limit,
+                                true,
+                            );
+                            let remaining_for_async = per_rank_dram
+                                .saturating_sub(base_rank.saturating_sub(base_async));
+                            let full_async = async_transfer_host_reserve_for_channels(
+                                &profile.async_channels,
+                                remaining_for_async,
+                                host_ram.total,
+                                1,
+                                options.pool_ram_limit,
+                                true,
+                            );
+                            full_async.saturating_sub(base_async)
+                        } else {
+                            0
+                        };
+                        host_bytes = host_bytes
+                            .saturating_add(base_rank)
+                            .saturating_add(extra_async_pool);
+                    } else {
+                        let dev_bytes = core.needs.rank_bytes.get(rank_idx).copied().unwrap_or(0);
+                        host_bytes = host_bytes.saturating_add(dev_bytes);
+                    }
+                }
+                host_bytes
+            } else {
+                let avail_for_async = host_ram.free.saturating_sub(fixed_mapped_total);
+                let mut host_bytes = fixed_mapped_total;
+                for &rank_idx in &rank_indices {
+                    if let Some(cand) = &core.capabilities
+                        && let Some(profile) = cand.ranks.get(rank_idx)
+                        && !profile.async_channels.is_empty()
+                    {
+                        let reserve = async_transfer_host_reserve_for_channels(
+                            &profile.async_channels,
+                            avail_for_async,
+                            host_ram.total,
+                            local_ranks,
+                            options.pool_ram_limit,
+                            false,
+                        );
+                        host_bytes = host_bytes.saturating_add(reserve);
+                    }
+                }
+                host_bytes
+            }
+        })
+        .collect()
+}
+
+/// Restrict `(nodes, statuses)` to `candidates` in candidate order, rejecting unknown node names.
+fn filter_candidate_pool(
+    nodes: &[Node],
+    statuses: &[NodeStatus],
+    candidates: &[String],
+) -> Result<(Vec<Node>, Vec<NodeStatus>), Failure> {
+    if candidates.is_empty() {
+        return Ok((nodes.to_vec(), statuses.to_vec()));
+    }
+    let mut filtered_nodes = Vec::with_capacity(candidates.len());
+    let mut filtered_statuses = Vec::with_capacity(candidates.len());
+    for name in candidates {
+        let Some(index) = nodes.iter().position(|n| n.name == *name) else {
+            return Err(format!("the orbit file has no node named {name}").into());
+        };
+        filtered_nodes.push(nodes[index].clone());
+        filtered_statuses.push(statuses[index].clone());
+    }
+    Ok((filtered_nodes, filtered_statuses))
+}
+
+/// Select the first candidate node holding an available selected GPU for repository acquisition.
+fn select_repository_node<'a>(
+    nodes: &'a [Node],
+    statuses: &[NodeStatus],
+    gpus: &[u32],
+) -> Result<&'a Node, Failure> {
+    nodes
+        .iter()
+        .zip(statuses)
+        .find(|(_, status)| {
+            status
+                .gpus
+                .iter()
+                .any(|gpu| gpu.group.is_none() && (gpus.is_empty() || gpus.contains(&gpu.index)))
+        })
+        .map(|(node, _)| node)
+        .ok_or_else(|| "no candidate node has an available GPU for the repository core".into())
+}
+
+/// Normalize a `GroupSpec` so launch-time flag canonicalization and path canonicalization are
+/// applied identically to both the saved specification and an effective launch before comparing
+/// digests.
+fn normalize_spec_for_matching(spec: &GroupSpec) -> GroupSpec {
+    let serving = group_serving(Some(spec), &[]);
+    GroupSpec {
+        name: spec.name.clone(),
+        core: spec.core.clone(),
+        serving,
+        rank_zero: spec.rank_zero.clone(),
+        nodes: spec.nodes.clone(),
+        gpus: spec.gpus.clone(),
+        roce_ring: spec.roce_ring,
+        transfer_streams: spec.transfer_streams,
+        roce_chain: spec.roce_chain,
+        roce_hairpin: spec.roce_hairpin,
+        executable: spec
+            .executable
+            .as_ref()
+            .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone())),
+        publisher_keys: spec
+            .publisher_keys
+            .iter()
+            .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
+            .collect(),
+        trust_store: spec
+            .trust_store
+            .as_ref()
+            .map(|p| absolute_path(p).unwrap_or_else(|_| p.clone())),
+    }
+}
+
+/// Whether an effective launch specification matches a saved `[[group]]` closely enough to tag
+/// the running grant with `saved.digest()`, reusing `GroupSpec::digest()` on normalized specs.
+fn specs_match_for_digest(saved: &GroupSpec, effective: &GroupSpec) -> bool {
+    normalize_spec_for_matching(saved).digest() == normalize_spec_for_matching(effective).digest()
 }
 
 // ---- requests ----------------------------------------------------------------------------------
@@ -3902,19 +5051,42 @@ fn select_pool_deployment(
     choose_pool_deployment(candidates, requested_tp, &options, pool)
 }
 
-/// Verify a core and obtain publisher acceptance as `flare run` does.
-fn verify(
+/// Verify a core and obtain publisher acceptance as `flare run` does; when `readonly` is true,
+/// skips interactive trust prompts and never writes to the persistent trust store.
+fn verify_mode(
     primary: &Path,
     args: &crate::cli::Run,
     origin: Option<&str>,
     metadata_only: bool,
     deployment_id: Option<&str>,
+    readonly: bool,
 ) -> Result<(AuthorizedCore, Publisher), Failure> {
     let mut progress = StartupProgress::silent();
-    let loaded = if metadata_only {
-        crate::trust::load_metadata_deployment(primary, args, &mut progress, origin, deployment_id)
-    } else {
-        crate::trust::load_deployment(primary, args, &mut progress, origin, deployment_id)
+    let loaded = match (metadata_only, readonly) {
+        (true, false) => crate::trust::load_metadata_deployment(
+            primary,
+            args,
+            &mut progress,
+            origin,
+            deployment_id,
+        ),
+        (true, true) => crate::trust::load_metadata_deployment_readonly(
+            primary,
+            args,
+            &mut progress,
+            origin,
+            deployment_id,
+        ),
+        (false, false) => {
+            crate::trust::load_deployment(primary, args, &mut progress, origin, deployment_id)
+        }
+        (false, true) => crate::trust::load_deployment_readonly(
+            primary,
+            args,
+            &mut progress,
+            origin,
+            deployment_id,
+        ),
     };
     loaded.map_err(|e| Failure::from(e.to_string()))
 }
@@ -4354,6 +5526,7 @@ mod tests {
             address_toward: None,
             host_memory_total: None,
             host_memory_free: None,
+            supports_spec_digest: true,
         };
         assert!(check_space(&status, 2 << 30).is_ok());
         let error = check_space(&status, 3 << 30).unwrap_err().to_string();
@@ -4639,6 +5812,7 @@ mod tests {
                     stage_only: false,
                     roce_chain: false,
                     roce_proxy: false,
+                    spec_digest: None,
                 },
             )
             .unwrap();
@@ -5845,6 +7019,7 @@ mod tests {
                     public_key: source_node.public_key.clone(),
                     address: source_node.address.clone(),
                     gpus: vec![],
+                    rank_bytes: None,
                 },
                 Member {
                     rank: 1,
@@ -5852,6 +7027,7 @@ mod tests {
                     public_key: peer_node.public_key.clone(),
                     address: peer_node.address.clone(),
                     gpus: vec![],
+                    rank_bytes: None,
                 },
             ],
             rendezvous: "127.0.0.1:29800".into(),
@@ -5862,6 +7038,7 @@ mod tests {
             single_host: false,
             roce_chain: false,
             roce_hairpin: false,
+            spec_digest: None,
             issued: base_now,
             expires: first_expires,
         };
@@ -6004,6 +7181,7 @@ mod tests {
                     public_key: source_node.public_key.clone(),
                     address: source_node.address.clone(),
                     gpus: vec![],
+                    rank_bytes: None,
                 },
                 Member {
                     rank: 1,
@@ -6011,6 +7189,7 @@ mod tests {
                     public_key: peer_node.public_key.clone(),
                     address: peer_node.address.clone(),
                     gpus: vec![],
+                    rank_bytes: None,
                 },
             ],
             rendezvous: "127.0.0.1:29800".into(),
@@ -6021,6 +7200,7 @@ mod tests {
             single_host: false,
             roce_chain: false,
             roce_hairpin: false,
+            spec_digest: None,
             issued: 0,
             expires: 0,
         };
@@ -6183,6 +7363,7 @@ mod tests {
                     public_key: source_node.public_key.clone(),
                     address: source_node.address.clone(),
                     gpus: vec![],
+                    rank_bytes: None,
                 },
                 Member {
                     rank: 1,
@@ -6190,6 +7371,7 @@ mod tests {
                     public_key: peer_node.public_key.clone(),
                     address: peer_node.address.clone(),
                     gpus: vec![],
+                    rank_bytes: None,
                 },
             ],
             rendezvous: "127.0.0.1:29800".into(),
@@ -6200,6 +7382,7 @@ mod tests {
             single_host: false,
             roce_chain: false,
             roce_hairpin: false,
+            spec_digest: None,
             issued: 0,
             expires: 0,
         };
@@ -6378,6 +7561,7 @@ mod tests {
                 address_toward: None,
                 host_memory_total: Some(256 * GIB_U64),
                 host_memory_free: Some(200 * GIB_U64),
+                supports_spec_digest: true,
             }];
             (nodes, statuses)
         };
@@ -6422,14 +7606,10 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(multi_err.contains("--include-no-mtp"), "{multi_err}");
-        let single_err = choose_pool_deployment(
-            vec![resident.clone()],
-            Some(1),
-            &opts_draft0,
-            Some(&ctx_96),
-        )
-        .unwrap_err()
-        .to_string();
+        let single_err =
+            choose_pool_deployment(vec![resident.clone()], Some(1), &opts_draft0, Some(&ctx_96))
+                .unwrap_err()
+                .to_string();
         assert!(single_err.contains("--include-no-mtp"), "{single_err}");
 
         // 72 GiB free covers `fixed_device_bytes (69 GiB) + reserve (2 GiB) = 71 GiB`,
@@ -6548,6 +7728,7 @@ mod tests {
                     address_toward: None,
                     host_memory_total: Some(128 * GIB_U64),
                     host_memory_free: Some(free_gib * GIB_U64),
+                    supports_spec_digest: true,
                 })
                 .collect();
             (nodes, statuses)
@@ -6696,6 +7877,7 @@ mod tests {
                 address_toward: None,
                 host_memory_total: Some(128 * GIB_U64),
                 host_memory_free: Some(110 * GIB_U64),
+                supports_spec_digest: true,
             },
             NodeStatus {
                 fingerprint: "fp1".into(),
@@ -6719,6 +7901,7 @@ mod tests {
                 address_toward: None,
                 host_memory_total: Some(512 * GIB_U64),
                 host_memory_free: Some(450 * GIB_U64),
+                supports_spec_digest: true,
             },
         ];
 
@@ -6969,6 +8152,332 @@ mod tests {
         );
     }
 
+    // ---- Orbit Phase 2 end-to-end encrypted-session integration tests --------------------------
+
+    fn spawn_phase2_agent(
+        root: &Path,
+        name: &str,
+        configure: impl FnOnce(crate::orbit::agent::Agent) -> crate::orbit::agent::Agent,
+    ) -> (Node, Arc<crate::orbit::agent::Agent>) {
+        let dir = crate::orbit::store::AgentDir::new(root.join(format!("{name}-agent")));
+        let cache = root.join(format!("{name}-cache"));
+        let mut agent = crate::orbit::agent::Agent::with_fakes(
+            dir,
+            cache,
+            Box::new(|_, _, _, _, _, _| Ok(None)),
+            {
+                let gpu_uuid = format!("GPU-{name}-0");
+                Box::new(move || {
+                    Ok(vec![crate::orbit::gpu::Gpu {
+                        index: 0,
+                        uuid: gpu_uuid.clone(),
+                        name: "NVIDIA GB10".into(),
+                        revision: "gb10".into(),
+                        memory_total: 120 << 30,
+                        memory_free: 120 << 30,
+                        integrated: true,
+                        utilization: None,
+                        memory_utilization: None,
+                        temperature: None,
+                        clock_mhz: None,
+                    }])
+                })
+            },
+        )
+        .unwrap();
+        agent.name = name.to_owned();
+        agent.dir.set_accept_first().unwrap();
+        let agent = Arc::new(configure(agent));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let node = Node {
+            name: name.to_owned(),
+            fingerprint: agent.key.public().fingerprint(),
+            public_key: agent.key.public().to_hex(),
+            address: addr,
+        };
+        let served = agent.clone();
+        std::thread::spawn(move || {
+            let _ = crate::orbit::agent::serve_on(listener, served);
+        });
+        (node, agent)
+    }
+
+    #[test]
+    fn phase2_discovery_pair_matches_identity_and_rejects_spoofed_fingerprint() {
+        let temp = tempfile::tempdir().unwrap();
+        let (node, _agent) = spawn_phase2_agent(temp.path(), "spark-alpha", |a| a);
+
+        let orbit_path = temp.path().join("orbit.toml");
+        let key = Key::generate().unwrap();
+        let mut controller = Controller::new(key, Orbit::default(), orbit_path.clone());
+
+        // Spoofed mDNS advertisement (valid 64-hex wrong fingerprint) must fail on handshake.
+        let wrong_fp = "f".repeat(64);
+        assert_ne!(wrong_fp, node.fingerprint);
+        let spoofed = flare::mdns::DiscoveredAgent {
+            name: "spark-alpha".into(),
+            address: node.address.parse().unwrap(),
+            version: Some(crate::orbit::PROTOCOL_VERSION),
+            fingerprint: wrong_fp,
+            paired: false,
+            gpu: "NVIDIA GB10".into(),
+            rails: String::new(),
+        };
+        let err = controller
+            .pair_with_discovered(&["spark-alpha".to_owned()], None, &[spoofed])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("differing from mDNS advertisement"),
+            "expected spoofed handshake rejection error, got: {err}"
+        );
+        assert!(controller.orbit.node.is_empty());
+
+        // Matching mDNS advertisement pairs cleanly and records the authenticated node identity.
+        let legitimate = flare::mdns::DiscoveredAgent {
+            name: "spark-alpha".into(),
+            address: node.address.parse().unwrap(),
+            version: Some(crate::orbit::PROTOCOL_VERSION),
+            fingerprint: node.fingerprint.clone(),
+            paired: false,
+            gpu: "NVIDIA GB10".into(),
+            rails: String::new(),
+        };
+        controller
+            .pair_with_discovered(&["spark-alpha".to_owned()], None, &[legitimate])
+            .unwrap();
+        let saved = Orbit::load(&orbit_path).unwrap();
+        assert_eq!(saved.node.len(), 1);
+        assert_eq!(saved.node[0].name, "spark-alpha");
+        assert_eq!(saved.node[0].fingerprint, node.fingerprint);
+        assert_eq!(saved.node[0].address, node.address);
+    }
+
+    #[test]
+    fn check_matches_serving_world_and_required_rails_before_write() {
+        use flare_helios::execution::roce_fabric::{self, Fabric, Links, Shape};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("orbit.toml");
+        let mut controller = Controller::new(Key::generate().unwrap(), Orbit::default(), path.clone());
+        for (world, narrow) in [(5, false), (4, true)] {
+            let mut names = Vec::new();
+            let mut inventory = Vec::new();
+            for i in 1..=world {
+                let name = format!("n{world}-{i}");
+                let mut record = format!("a 127.20.0.{i}/24 -\n");
+                if narrow { record.push_str(&format!("b 127.21.{i}.1/24 -\n")); }
+                inventory.push(roce_fabric::decode(record.as_bytes()).unwrap());
+                let (node, _) = spawn_phase2_agent(dir.path(), &name, |a| a.with_fabric_endpoints(record.into_bytes()));
+                controller.pair(&[node.address], None).unwrap();
+                names.push(name);
+            }
+            controller.orbit.cluster.insert("cluster".into(), super::super::store::Cluster { nodes: names });
+            controller.save().unwrap();
+            for (shape, ring, chain, proxy) in [(Shape::HairpinRing,true,false,false), (Shape::HairpinChain,false,true,false),
+                (Shape::Ring,true,false,true), (Shape::Chain,false,true,true)] {
+                let before = fs::read(&path).unwrap();
+                let serving = validate_roce_group(true, world, ring, chain, proxy, false, false).is_ok() && inventory.iter().enumerate().all(|(rank, eps)| {
+                    let fabric = Fabric { gid_indices: vec![0; eps.len()], traffic_class: 0, endpoints: eps.clone() };
+                    fabric.topology(&inventory, rank, shape, Links::All).is_ok()
+                });
+                assert_eq!(serving, world == 5 && proxy);
+                let check = controller.check(Some("cluster"), shape, false, ring);
+                assert_eq!(check.is_ok(), serving, "{shape:?}: {check:?}");
+                if !serving { assert_eq!(fs::read(&path).unwrap(), before); }
+            }
+        }
+    }
+    #[test]
+    fn phase2_fabric_check_proposes_ring_writes_cluster_and_detects_missing_links() {
+        let temp = tempfile::tempdir().unwrap();
+        // Physical ring: a <-> b <-> c <-> d <-> a, listed scrambled as [a, c, b, d].
+        let (names, records) = super::super::phase2::dual_rail_ring();
+        let orbit_path = temp.path().join("orbit.toml");
+        let mut controller = Controller::new(
+            Key::generate().unwrap(),
+            Orbit::default(),
+            orbit_path.clone(),
+        );
+        for (name, record) in names.iter().zip(records) {
+            let (node, _) = spawn_phase2_agent(temp.path(), name, |a| a.with_fabric_endpoints(record));
+            controller.pair(&[node.address], None).unwrap();
+        }
+        controller.orbit.cluster.insert(
+            "sparks".into(),
+            crate::orbit::store::Cluster {
+                nodes: names.to_vec(),
+            },
+        );
+        controller.save().unwrap();
+
+        // The hardware transit pairs are planned but only the 16 direct rails carry TCP.
+        // reports the orphan interface, and persists the reordered cluster into orbit.toml.
+        let plan = controller
+            .check(Some("sparks"), crate::cluster::Shape::HairpinRing, false, true)
+            .unwrap();
+        assert!(plan.missing.is_empty());
+        assert_eq!(plan.unlinked.len(), 1);
+        assert_eq!(plan.unlinked[0].device, "orphan");
+        let proposed = plan
+            .proposed_order
+            .expect("ring reordering should be proposed");
+        assert!(proposed == ["a", "b", "c", "d"] || proposed == ["a", "d", "c", "b"]);
+        assert_eq!(plan.planned.len(), 16);
+
+        let reloaded = Orbit::load(&orbit_path).unwrap();
+        assert_eq!(reloaded.cluster["sparks"].nodes, proposed);
+
+        // Deliberately missing link on a 2-node cluster must fail before preparation.
+        let (x, _) = spawn_phase2_agent(temp.path(), "x", |a| {
+            a.with_fabric_endpoints(b"r0 10.20.0.1/24 -\n".to_vec())
+        });
+        let (y, _) = spawn_phase2_agent(temp.path(), "y", |a| {
+            a.with_fabric_endpoints(b"r0 10.99.0.1/24 -\n".to_vec())
+        });
+        controller.pair(&[x.address, y.address], None).unwrap();
+        controller.orbit.cluster.insert(
+            "broken".into(),
+            crate::orbit::store::Cluster {
+                nodes: vec!["x".into(), "y".into()],
+            },
+        );
+        controller.save().unwrap();
+        let err = controller
+            .check(Some("broken"), crate::cluster::Shape::Ring, false, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("missing link"), "{err}");
+    }
+
+    #[test]
+    fn phase2_prepare_checks_identities_shares_ephemeral_token_and_cleans_up() {
+        let temp = tempfile::tempdir().unwrap();
+        let observed = Arc::new(std::sync::Mutex::new(Vec::<(usize, String, PathBuf)>::new()));
+
+        let make_runner = |obs: Arc<std::sync::Mutex<Vec<(usize, String, PathBuf)>>>| {
+            move |rank: usize,
+                  world: usize,
+                  recipe: &str,
+                  rendezvous: Option<&str>,
+                  gpu: Option<u32>,
+                  token_file: &Path,
+                  export_options: &[String]| {
+                assert_eq!(world, 2);
+                assert!(rendezvous.is_some());
+                assert_eq!(gpu, Some(0));
+                if rank == 0 {
+                    assert_eq!(recipe, "qwen3.8-27b");
+                    assert_eq!(export_options, ["--autotune-effort", "off"]);
+                } else {
+                    assert_eq!(recipe, "");
+                    assert!(export_options.is_empty());
+                }
+                let token_contents = fs::read_to_string(token_file).unwrap();
+                assert_eq!(token_contents.trim().len(), 64);
+                obs.lock().unwrap().push((
+                    rank,
+                    token_contents.trim().to_owned(),
+                    token_file.to_path_buf(),
+                ));
+                Ok((vec![format!("prepared rank {rank}")], 0))
+            }
+        };
+
+        let (n0, _) = spawn_phase2_agent(temp.path(), "prep0", |a| {
+            a.with_prepare_hooks("src-id-abc123".into(), make_runner(observed.clone()))
+        });
+        let (n1, _) = spawn_phase2_agent(temp.path(), "prep1", |a| {
+            a.with_prepare_hooks("src-id-abc123".into(), make_runner(observed.clone()))
+        });
+        let (n_bad, _) = spawn_phase2_agent(temp.path(), "prep-bad", |a| {
+            a.with_prepare_hooks("src-id-MISMATCH".into(), make_runner(observed.clone()))
+        });
+
+        let orbit_path = temp.path().join("orbit.toml");
+        let mut controller =
+            Controller::new(Key::generate().unwrap(), Orbit::default(), orbit_path);
+        controller
+            .pair(&[n0.address, n1.address, n_bad.address], None)
+            .unwrap();
+        controller.orbit.cluster.insert(
+            "mismatch".into(),
+            crate::orbit::store::Cluster {
+                nodes: vec!["prep0".into(), "prep-bad".into()],
+            },
+        );
+        controller.orbit.cluster.insert(
+            "matched".into(),
+            crate::orbit::store::Cluster {
+                nodes: vec!["prep0".into(), "prep1".into()],
+            },
+        );
+        controller.save().unwrap();
+
+        // Source identity mismatch aborts before running any rank.
+        let err = controller
+            .prepare("qwen3.8-27b", Some("mismatch"), Some(0), 29600, &[])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("source identity mismatch"), "{err}");
+        assert!(observed.lock().unwrap().is_empty());
+
+        // Matching identities run both ranks with the same 32-byte token and delete both token files.
+        controller
+            .prepare(
+                "qwen3.8-27b",
+                Some("matched"),
+                Some(0),
+                29600,
+                &["--autotune-effort".into(), "off".into()],
+            )
+            .unwrap();
+        let records = observed.lock().unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(
+            records[0].1, records[1].1,
+            "both ranks must receive the same ephemeral token"
+        );
+        for (_, _, path) in records.iter() {
+            assert!(
+                !path.exists(),
+                "ephemeral token file {path:?} must be cleaned up"
+            );
+        }
+    }
+
+    #[test]
+    fn phase2_apply_dry_run_preserves_running_and_aborts_before_stops_on_unplaceable_spec() {
+        let temp = tempfile::tempdir().unwrap();
+        let (n0, _) = spawn_phase2_agent(temp.path(), "app0", |a| a);
+        let orbit_path = temp.path().join("orbit.toml");
+        let mut controller =
+            Controller::new(Key::generate().unwrap(), Orbit::default(), orbit_path);
+        controller.pair(&[n0.address], None).unwrap();
+
+        // Save a group pointing to a nonexistent core; dry-run prints the plan without error,
+        // while live apply aborts BEFORE stopping any running groups.
+        controller.orbit.save_group(GroupSpec {
+            name: "broken-svc".into(),
+            core: "/nonexistent/path/model.safetensors".into(),
+            nodes: vec!["app0".into()],
+            ..Default::default()
+        });
+        controller.save().unwrap();
+
+        let defaults = crate::cli::Run::orbit_defaults();
+        let dry = controller.apply(true, &defaults).unwrap();
+        assert_eq!(dry.start.len(), 1);
+        assert_eq!(dry.start[0].name, "broken-svc");
+        assert!(dry.stop.is_empty());
+
+        let live_err = controller.apply(false, &defaults).unwrap_err().to_string();
+        assert!(
+            live_err.contains("reconciliation aborted before stopping running groups"),
+            "{live_err}"
+        );
+    }
+
     #[test]
     fn select_pool_deployment_verifies_remembered_third_party_publishers_from_trust_store() {
         use clap::Parser as _;
@@ -7194,6 +8703,7 @@ mod tests {
             address_toward: None,
             host_memory_total: Some(128 << 30),
             host_memory_free: Some(100 << 30),
+            supports_spec_digest: true,
         }];
         let ctx = PoolPlacementContext {
             nodes: &nodes,
@@ -7817,6 +9327,7 @@ mod tests {
             address_toward: None,
             host_memory_total: Some(128 * GIB_U64),
             host_memory_free: Some(105 * GIB_U64),
+            supports_spec_digest: false,
         }];
         let constraints = plan::Constraints {
             nodes: vec![],
@@ -8131,6 +9642,7 @@ mod tests {
             address_toward: None,
             host_memory_total: Some(256 * GIB_U64),
             host_memory_free: Some(200 * GIB_U64),
+            supports_spec_digest: false,
         }];
         let pool_ctx = PoolPlacementContext {
             nodes: &nodes,
@@ -9109,6 +10621,543 @@ mod tests {
     }
 
     #[test]
+    fn phase2_fabric_check_and_prepare_reject_busy_node_and_unauthorized_controller() {
+        let temp = tempfile::tempdir().unwrap();
+        let (n0, agent0) = spawn_phase2_agent(temp.path(), "busy0", |a| {
+            a.with_fabric_endpoints(b"r0 10.30.0.1/24 -\n".to_vec())
+                .with_prepare_hooks("id-1".into(), |_, _, _, _, _, _, _| Ok((Vec::new(), 0)))
+        });
+        let (n1, _agent1) = spawn_phase2_agent(temp.path(), "busy1", |a| {
+            a.with_fabric_endpoints(b"r0 10.30.0.2/24 -\n".to_vec())
+                .with_prepare_hooks("id-1".into(), |_, _, _, _, _, _, _| Ok((Vec::new(), 0)))
+        });
+
+        let orbit_path = temp.path().join("orbit.toml");
+        let mut controller =
+            Controller::new(Key::generate().unwrap(), Orbit::default(), orbit_path);
+        controller
+            .pair(&[n0.address.clone(), n1.address.clone()], None)
+            .unwrap();
+        controller.orbit.cluster.insert(
+            "pair".into(),
+            crate::orbit::store::Cluster {
+                nodes: vec!["busy0".into(), "busy1".into()],
+            },
+        );
+        controller.save().unwrap();
+
+        // Unauthorized controller must be rejected on both FABRIC_CHECK and PREPARE.
+        let rogue_key = Key::generate().unwrap();
+        let mut rogue_session =
+            crate::orbit::session::Session::connect(&n0.address, &rogue_key).unwrap();
+        let rogue_hello = crate::orbit::agent::tests::controller_hello(&rogue_key);
+        let _ = crate::orbit::agent::exchange_hello(&mut rogue_session, &rogue_hello).unwrap();
+        assert!(
+            rogue_session
+                .request(
+                    frame::FABRIC_CHECK,
+                    &json!({"action": "listen", "token": "00".repeat(32), "ips": ["127.0.0.1"]})
+                )
+                .is_err()
+        );
+        let mut rogue_session2 =
+            crate::orbit::session::Session::connect(&n0.address, &rogue_key).unwrap();
+        let _ = crate::orbit::agent::exchange_hello(&mut rogue_session2, &rogue_hello).unwrap();
+        assert!(
+            rogue_session2
+                .request(frame::PREPARE, &json!({"action": "identity"}))
+                .is_err()
+        );
+
+        // With a running group on busy0, both FABRIC_CHECK and PREPARE start are rejected.
+        let running = agent0.spawn_test_group(
+            "g-busy",
+            "active",
+            0,
+            vec!["GPU-busy0-0".into()],
+            None,
+            None,
+        );
+        let check_err = controller
+            .check(Some("pair"), crate::cluster::Shape::Mesh, false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            check_err.contains("no running group"),
+            "expected busy-node error from check, got: {check_err}"
+        );
+        let prep_err = controller
+            .prepare("qwen3.8-27b", Some("pair"), Some(0), 29600, &[])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            prep_err.contains("no running group"),
+            "expected busy-node error from prepare, got: {prep_err}"
+        );
+        // Clean up the spawned sleep group.
+        controller.stop_group("g-busy", &[(0, n0)]).unwrap();
+        assert!(!running.running());
+    }
+
+    #[test]
+    fn phase2_apply_live_keeps_unchanged_and_stops_removed_releasing_gpus() {
+        let temp = tempfile::tempdir().unwrap();
+        let (n0, agent0) = spawn_phase2_agent(temp.path(), "rec0", |a| a);
+        let (n1, agent1) = spawn_phase2_agent(temp.path(), "rec1", |a| a);
+
+        let orbit_path = temp.path().join("orbit.toml");
+        let mut controller =
+            Controller::new(Key::generate().unwrap(), Orbit::default(), orbit_path);
+        controller
+            .pair(&[n0.address.clone(), n1.address.clone()], None)
+            .unwrap();
+
+        let keep_spec = GroupSpec {
+            name: "keep-svc".into(),
+            core: "/models/keep.safetensors".into(),
+            nodes: vec!["rec0".into()],
+            ..Default::default()
+        };
+        controller.orbit.save_group(keep_spec.clone());
+        controller.save().unwrap();
+
+        let ctrl_owner = Some(controller.key.public().to_hex());
+        let kept = agent0.spawn_test_group(
+            "g-keep-1",
+            "keep-svc",
+            0,
+            vec!["GPU-rec0-0".into()],
+            Some(keep_spec.digest()),
+            ctrl_owner.clone(),
+        );
+        let orphan = agent1.spawn_test_group(
+            "g-orphan-1",
+            "removed-svc",
+            0,
+            vec!["GPU-rec1-0".into()],
+            Some("managed-removed-digest".into()),
+            ctrl_owner,
+        );
+        let (n2, agent2) = spawn_phase2_agent(temp.path(), "rec2", |a| a);
+        controller.pair(&[n2.address.clone()], None).unwrap();
+        let adhoc = agent2.spawn_test_group(
+            "g-adhoc-1",
+            "manual-run",
+            0,
+            vec!["GPU-rec2-0".into()],
+            None,
+            None,
+        );
+
+        let defaults = crate::cli::Run::orbit_defaults();
+        // Dry-run must leave all three running untouched, scheduling only the removed managed group.
+        let dry = controller.apply(true, &defaults).unwrap();
+        assert_eq!(dry.keep, ["keep-svc"]);
+        assert_eq!(dry.unmanaged, ["manual-run"]);
+        assert_eq!(dry.stop.len(), 1);
+        assert_eq!(dry.stop[0].0.id, "g-orphan-1");
+        assert!(dry.start.is_empty());
+        assert!(kept.running());
+        assert!(orphan.running());
+        assert!(adhoc.running());
+
+        // Live apply preserves keep-svc untouched and stops removed-svc, releasing GPU-rec1-0.
+        let live = controller.apply(false, &defaults).unwrap();
+        assert_eq!(live.keep, ["keep-svc"]);
+        assert_eq!(live.stop.len(), 1);
+        assert!(kept.running(), "unchanged group must remain running");
+        assert!(!orphan.running(), "removed group must be stopped");
+
+        let status1 = controller.node_status(&n1, None).unwrap();
+        assert!(
+            status1.gpus[0].group.is_none(),
+            "GPU-rec1-0 must be released"
+        );
+
+        // Second live apply is an idempotent no-op.
+        let second = controller.apply(false, &defaults).unwrap();
+        assert_eq!(second.keep, ["keep-svc"]);
+        assert!(second.stop.is_empty());
+        assert!(second.start.is_empty());
+
+        assert!(
+            adhoc.running(),
+            "unmanaged ad-hoc group must never be stopped by apply"
+        );
+        // Clean up remaining test sleep groups.
+        controller.stop_group("g-keep-1", &[(0, n0)]).unwrap();
+        controller.stop_group("g-adhoc-1", &[(0, n2)]).unwrap();
+    }
+
+    #[test]
+    fn phase2_prepare_disconnect_kills_silent_subprocess_tree_and_blocks_concurrent_prepare() {
+        let temp = tempfile::tempdir().unwrap();
+        // Fake checkout whose `.venv/bin/python` reports a stable identity and whose
+        // `.venv/bin/ignition` spawns a silent child process that outlives the parent unless the
+        // whole process group is signaled.
+        let checkout = temp.path().join("checkout");
+        let bin_dir = checkout.join(".venv/bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let marker_pid = temp.path().join("child.pid");
+        let py_bin = bin_dir.join("python");
+        fs::write(&py_bin, "#!/bin/sh\necho fake-source-id-999\n").unwrap();
+        fs::set_permissions(&py_bin, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let ign_bin = bin_dir.join("ignition");
+        fs::write(
+            &ign_bin,
+            format!(
+                "#!/bin/sh\nsleep 60 &\necho $! > \"{}\"\nwait\n",
+                marker_pid.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(
+            &ign_bin,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+
+        let (node, _agent) = spawn_phase2_agent(temp.path(), "subproc", move |a| {
+            a.with_preparation_checkout(Some(checkout))
+        });
+        let orbit_path = temp.path().join("orbit.toml");
+        let mut controller =
+            Controller::new(Key::generate().unwrap(), Orbit::default(), orbit_path);
+        controller.pair(&[node.address.clone()], None).unwrap();
+
+        let (mut session1, _) = controller.node_session(&node).unwrap();
+        let _ok = session1
+            .request(
+                frame::PREPARE,
+                &json!({
+                    "action": "start",
+                    "rank": 0,
+                    "world": 1,
+                    "recipe": "demo-model",
+                    "rendezvous": null,
+                    "gpu": null,
+                    "token": "11".repeat(32),
+                    "expected_source_identity": "fake-source-id-999",
+                    "export_options": [],
+                }),
+            )
+            .unwrap();
+
+        // Wait until the descendant writes its PID.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !marker_pid.is_file() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let child_pid: i32 = fs::read_to_string(&marker_pid)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+
+        // Concurrent PREPARE on the same node must be rejected while session1 is active!
+        let (mut session2, _) = controller.node_session(&node).unwrap();
+        let overlap_err = session2
+            .request(
+                frame::PREPARE,
+                &json!({
+                    "action": "start",
+                    "rank": 0,
+                    "world": 1,
+                    "recipe": "demo-model",
+                    "rendezvous": null,
+                    "gpu": null,
+                    "token": "22".repeat(32),
+                    "expected_source_identity": "fake-source-id-999",
+                    "export_options": [],
+                }),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(overlap_err.contains("already active"), "{overlap_err}");
+
+        // Source-identity mismatch on start must also be rejected once free; first close session1
+        // and verify the silent descendant is terminated by the disconnect watchdog!
+        drop(session1);
+        let kill_deadline = Instant::now() + Duration::from_secs(3);
+        let mut alive = true;
+        while Instant::now() < kill_deadline {
+            // SAFETY: kill(pid, 0) checks process existence without sending a signal.
+            if unsafe { libc::kill(child_pid, 0) } != 0 {
+                alive = false;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            !alive,
+            "silent descendant pid {child_pid} must be killed on controller disconnect"
+        );
+
+        // Verify exclusive guard releases after disconnect teardown and source-identity TOCTOU
+        // mismatch is rejected at start.
+        let id_deadline = Instant::now() + Duration::from_secs(2);
+        let mut id_err = String::new();
+        while Instant::now() < id_deadline {
+            let (mut session3, _) = controller.node_session(&node).unwrap();
+            id_err = session3
+                .request(
+                    frame::PREPARE,
+                    &json!({
+                        "action": "start",
+                        "rank": 0,
+                        "world": 1,
+                        "recipe": "demo-model",
+                        "rendezvous": null,
+                        "gpu": null,
+                        "token": "33".repeat(32),
+                        "expected_source_identity": "stale-identity",
+                        "export_options": [],
+                    }),
+                )
+                .unwrap_err()
+                .to_string();
+            if id_err.contains("source identity changed") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(id_err.contains("source identity changed"), "{id_err}");
+    }
+
+    #[test]
+    fn phase2_fabric_check_write_refuses_to_overwrite_concurrently_edited_cluster() {
+        let temp = tempfile::tempdir().unwrap();
+        let orbit_path = temp.path().join("orbit.toml");
+        let mut controller = Controller::new(
+            Key::generate().unwrap(),
+            Orbit::default(),
+            orbit_path.clone(),
+        );
+        let orbit_path_for_hook = orbit_path.clone();
+
+        let (a, _) = spawn_phase2_agent(temp.path(), "cw-a", move |agent| {
+            let p = orbit_path_for_hook.clone();
+            agent
+                .with_fabric_endpoints(b"r0 10.40.0.1/24 -\n".to_vec())
+                .with_fabric_prober(move |targets, _| {
+                    // Simulate concurrent cluster deletion mid-probe!
+                    let mut on_disk = Orbit::load(&p).unwrap();
+                    on_disk.cluster.remove("race");
+                    on_disk.save(&p).unwrap();
+                    targets
+                        .iter()
+                        .map(|t| super::super::phase2::RailProbeOutcome {
+                            from_rank: t.from_rank,
+                            to_rank: t.to_rank,
+                            from_node: t.from_node.clone(),
+                            to_node: t.to_node.clone(),
+                            local_device: t.local_device.clone(),
+                            local_ip: t.local_ip.clone(),
+                            remote_device: t.remote_device.clone(),
+                            remote_ip: t.remote_ip.clone(),
+                            ok: true,
+                            latency_us: Some(100),
+                            error: None,
+                        })
+                        .collect()
+                })
+        });
+        let (b, _) = spawn_phase2_agent(temp.path(), "cw-b", |agent| {
+            agent
+                .with_fabric_endpoints(b"r0 10.40.0.2/24 -\n".to_vec())
+                .with_fabric_prober(|targets, _| {
+                    targets
+                        .iter()
+                        .map(|t| super::super::phase2::RailProbeOutcome {
+                            from_rank: t.from_rank,
+                            to_rank: t.to_rank,
+                            from_node: t.from_node.clone(),
+                            to_node: t.to_node.clone(),
+                            local_device: t.local_device.clone(),
+                            local_ip: t.local_ip.clone(),
+                            remote_device: t.remote_device.clone(),
+                            remote_ip: t.remote_ip.clone(),
+                            ok: true,
+                            latency_us: Some(100),
+                            error: None,
+                        })
+                        .collect()
+                })
+        });
+        controller.pair(&[a.address, b.address], None).unwrap();
+        controller.orbit.cluster.insert(
+            "race".into(),
+            crate::orbit::store::Cluster {
+                nodes: vec!["cw-a".into(), "cw-b".into()],
+            },
+        );
+        controller.save().unwrap();
+
+        let err = controller
+            .check(Some("race"), crate::cluster::Shape::Ring, false, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("refusing to recreate"), "{err}");
+        let on_disk = Orbit::load(&orbit_path).unwrap();
+        assert!(!on_disk.cluster.contains_key("race"));
+    }
+
+    #[test]
+    fn phase2_spec_digest_and_apply_honor_publisher_keys_and_trust_store() {
+        let temp = tempfile::tempdir().unwrap();
+        let key_a = temp.path().join("key-a.toml");
+        let key_b = temp.path().join("key-b.toml");
+        let trust_a = temp.path().join("trust-a.toml");
+        let trust_b = temp.path().join("trust-b.toml");
+        std::fs::write(&key_a, "k").unwrap();
+        std::fs::write(&key_b, "k").unwrap();
+        std::fs::write(&trust_a, "t").unwrap();
+        std::fs::write(&trust_b, "t").unwrap();
+
+        let saved = GroupSpec {
+            name: "svc".into(),
+            core: "/models/a".into(),
+            serving: vec!["--verify-weights".into()],
+            rank_zero: vec![],
+            nodes: vec!["n0".into()],
+            gpus: vec![],
+            roce_ring: false,
+            transfer_streams: None,
+            roce_chain: false,
+            roce_hairpin: false,
+            executable: None,
+            publisher_keys: vec![key_a.canonicalize().unwrap()],
+            trust_store: Some(absolute_path(&trust_a).unwrap()),
+        };
+
+        let matching = GroupSpec {
+            publisher_keys: vec![key_a.clone()],
+            trust_store: Some(trust_a.clone()),
+            ..saved.clone()
+        };
+        assert!(specs_match_for_digest(&saved, &matching));
+        let wrong_key = GroupSpec {
+            publisher_keys: vec![key_b.clone()],
+            trust_store: Some(trust_a.clone()),
+            ..saved.clone()
+        };
+        assert!(!specs_match_for_digest(&saved, &wrong_key));
+        let wrong_trust = GroupSpec {
+            publisher_keys: vec![key_a.clone()],
+            trust_store: Some(trust_b.clone()),
+            ..saved.clone()
+        };
+        assert!(!specs_match_for_digest(&saved, &wrong_trust));
+
+        let mut args = crate::cli::Run::orbit_defaults();
+        args.serving.publisher_keys = vec![key_b];
+        args.serving.trust_store = Some(trust_b);
+        apply_spec_trust_options(&mut args, &saved);
+        assert_eq!(args.serving.publisher_keys, saved.publisher_keys);
+        assert_eq!(args.serving.trust_store, saved.trust_store);
+    }
+
+    #[test]
+    fn phase2_fabric_check_listener_blocks_prepare_until_complete() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut controller = Controller::new(
+            Key::generate().unwrap(),
+            Orbit::default(),
+            temp.path().join("orbit.toml"),
+        );
+        let (node, _) = spawn_phase2_agent(temp.path(), "fc-hold", |agent| {
+            agent.with_prepare_hooks("id-hold".into(), |_, _, _, _, _, _, _| {
+                Ok((vec!["ok".into()], 0))
+            })
+        });
+        controller.pair(&[node.address.clone()], None).unwrap();
+        let paired = controller.orbit.node[0].clone();
+
+        let token = hex(&random(32).unwrap());
+        let (mut listen_session, _) = controller.node_session(&paired).unwrap();
+        let resp: serde_json::Value = serde_json::from_slice(
+            &listen_session
+                .request(
+                    frame::FABRIC_CHECK,
+                    &json!({
+                        "action": "listen",
+                        "token": token,
+                        "ips": ["127.0.0.1"],
+                        "expected": {"127.0.0.1": 1},
+                    }),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        let port = resp["listeners"]["127.0.0.1"].as_u64().unwrap() as u16;
+
+        let prep_payload = json!({
+            "action": "start",
+            "rank": 0,
+            "world": 1,
+            "recipe": "owner/model",
+            "rendezvous": null,
+            "gpu": null,
+            "export_options": [],
+            "expected_source_identity": "id-hold",
+            "token": token,
+        });
+        // While the background listener thread is waiting for its expected probe, PREPARE must be rejected.
+        let (mut prep_session, _) = controller.node_session(&paired).unwrap();
+        let busy = prep_session
+            .request(frame::PREPARE, &prep_payload)
+            .unwrap_err()
+            .to_string();
+        assert!(busy.contains("fabric check"), "{busy}");
+
+        // Complete the 1 expected authenticated probe so the listener exits and releases its guard.
+        let (mut probe_session, _) = controller.node_session(&paired).unwrap();
+        let probe_resp: serde_json::Value = serde_json::from_slice(
+            &probe_session
+                .request(
+                    frame::FABRIC_CHECK,
+                    &json!({
+                        "action": "probe",
+                        "token": token,
+                        "targets": [{
+                            "from_rank": 0,
+                            "to_rank": 0,
+                            "from_node": "fc-hold",
+                            "to_node": "fc-hold",
+                            "local_device": "lo",
+                            "local_ip": "127.0.0.1",
+                            "remote_device": "lo",
+                            "remote_ip": "127.0.0.1",
+                            "remote_port": port,
+                        }],
+                    }),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            probe_resp["results"][0]["ok"],
+            serde_json::Value::Bool(true)
+        );
+
+        // Poll briefly for listener thread teardown and verify PREPARE is admitted again.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut admitted = false;
+        while std::time::Instant::now() < deadline {
+            let (mut s, _) = controller.node_session(&paired).unwrap();
+            if s.request(frame::PREPARE, &prep_payload).is_ok() {
+                admitted = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            admitted,
+            "PREPARE was never admitted after FABRIC_CHECK listener completed"
+        );
+    }
+
+    #[test]
     fn controller_push_recovery_bypasses_second_corrupt_same_envelope_entry() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -9385,6 +11434,113 @@ mod tests {
         assert!(
             err.contains("content-addressed payloads must be transferred whole"),
             "non-primary digest-named companion must still require whole transfer, got: {err}"
+        );
+    }
+
+    #[test]
+    fn phase2_prepare_disconnect_kills_sigterm_trapping_descendant_and_releases_guard() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let checkout = temp.path().join("checkout");
+        let venv_bin = checkout.join(".venv/bin");
+        std::fs::create_dir_all(&venv_bin).unwrap();
+        let descendant_pid_file = temp.path().join("descendant.pid");
+        let python_stub = venv_bin.join("python");
+        std::fs::write(&python_stub, "#!/bin/sh\necho id-kill\n").unwrap();
+        std::fs::set_permissions(&python_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ignition_script = venv_bin.join("ignition");
+        std::fs::write(
+            &ignition_script,
+            format!(
+                "#!/bin/sh\n(trap '' TERM; sleep 60) &\necho $! > {}\necho READY\nwait\n",
+                descendant_pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ignition_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut controller = Controller::new(
+            Key::generate().unwrap(),
+            Orbit::default(),
+            temp.path().join("orbit.toml"),
+        );
+        let (node, _) = spawn_phase2_agent(temp.path(), "prep-kill", |agent| {
+            agent.with_preparation_checkout(Some(checkout.clone()))
+        });
+        controller.pair(&[node.address.clone()], None).unwrap();
+        let paired = controller.orbit.node[0].clone();
+
+        let prep_token = hex(&random(32).unwrap());
+        let (mut session, _) = controller.node_session(&paired).unwrap();
+        session
+            .request(
+                frame::PREPARE,
+                &json!({
+                    "action": "start",
+                    "rank": 0,
+                    "world": 1,
+                    "recipe": "owner/model",
+                    "rendezvous": null,
+                    "gpu": null,
+                    "export_options": [],
+                    "expected_source_identity": "id-kill",
+                    "token": prep_token,
+                }),
+            )
+            .unwrap();
+        loop {
+            let (tag, body) = session.read_frame().unwrap();
+            if tag == frame::LOG && body == b"READY" {
+                break;
+            }
+        }
+        let desc_pid: i32 = std::fs::read_to_string(&descendant_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(desc_pid > 0);
+        drop(session);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        let mut descendant_dead = false;
+        while std::time::Instant::now() < deadline {
+            let alive = unsafe { libc::kill(desc_pid, 0) == 0 };
+            if !alive {
+                descendant_dead = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(
+            descendant_dead,
+            "SIGTERM-trapping descendant pid {desc_pid} survived controller disconnect"
+        );
+
+        let token = hex(&random(32).unwrap());
+        let mut guard_released = false;
+        let guard_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < guard_deadline {
+            let (mut s, _) = controller.node_session(&paired).unwrap();
+            if s.request(
+                frame::FABRIC_CHECK,
+                &json!({
+                    "action": "probe",
+                    "token": token,
+                    "targets": [],
+                }),
+            )
+            .is_ok()
+            {
+                guard_released = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            guard_released,
+            "exclusive prepare guard was not released after process group kill"
         );
     }
 
@@ -9933,6 +12089,10 @@ mod tests {
                 sleep_level: level,
                 exit: (!running).then_some(0),
                 uptime_seconds: 10,
+                spec_digest: None,
+                owner: None,
+                world_size: None,
+                rank_bytes: None,
             }
         };
         let make_node = |groups: Vec<GroupStatus>| NodeStatus {
@@ -9947,6 +12107,7 @@ mod tests {
             address_toward: None,
             host_memory_total: None,
             host_memory_free: None,
+            supports_spec_digest: true,
         };
         let r0_sleeping = make_group("grp-mh", 0, true, true, Some(2));
         let r1_running = make_group("grp-mh", 1, true, false, None);
@@ -9978,5 +12139,1116 @@ mod tests {
         assert_eq!(effective_sleep_state(&r1_exited, &map), (false, None));
         assert_eq!(effective_sleep_state(&r1_for_exited, &map), (false, None));
         assert_eq!(effective_sleep_state(&awake_solo, &map), (false, None));
+    }
+
+    #[test]
+    fn phase2_apply_aborts_before_stop_on_invalid_spec_or_unmanaged_name_collision() {
+        let temp = tempfile::tempdir().unwrap();
+        let (node, agent) = spawn_phase2_agent(temp.path(), "guard-node", |a| a);
+        let mut controller = Controller::new(
+            Key::generate().unwrap(),
+            Orbit::default(),
+            temp.path().join("orbit.toml"),
+        );
+        controller.pair(&[node.address.clone()], None).unwrap();
+
+        let original = agent.spawn_test_group(
+            "g-orig-1",
+            "svc",
+            0,
+            vec!["GPU-0".to_owned()],
+            Some("old-digest".to_owned()),
+            Some(controller.key.public().to_hex()),
+        );
+
+        // Replacement spec has invalid --tensor-parallel: apply MUST abort BEFORE stopping `svc`.
+        controller.orbit.save_group(GroupSpec {
+            name: "svc".into(),
+            core: "/nonexistent/core".into(),
+            serving: vec!["--tensor-parallel=notanint".into()],
+            rank_zero: vec![],
+            nodes: vec!["guard-node".into()],
+            gpus: vec![],
+            roce_ring: false,
+            transfer_streams: None,
+            roce_chain: false,
+            roce_hairpin: false,
+            executable: None,
+            publisher_keys: vec![],
+            trust_store: None,
+        });
+        controller.save().unwrap();
+        let err = controller
+            .apply(false, &crate::cli::Run::orbit_defaults())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--tensor-parallel") && err.contains("notanint"), "{err}");
+        assert!(
+            original.running(),
+            "original running group must remain alive when replacement preview fails"
+        );
+
+        // Missing spec.executable also aborts BEFORE stopping `svc`.
+        controller.orbit.save_group(GroupSpec {
+            name: "svc".into(),
+            core: "/nonexistent/core".into(),
+            serving: vec![],
+            rank_zero: vec![],
+            nodes: vec!["guard-node".into()],
+            gpus: vec![],
+            roce_ring: false,
+            transfer_streams: None,
+            roce_chain: false,
+            roce_hairpin: false,
+            executable: Some(temp.path().join("missing-flare-binary")),
+            publisher_keys: vec![],
+            trust_store: None,
+        });
+        controller.save().unwrap();
+        let err2 = controller
+            .apply(false, &crate::cli::Run::orbit_defaults())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err2.contains("missing-flare-binary"),
+            "expected missing-executable error before core resolution, got: {err2}"
+        );
+        assert!(
+            original.running(),
+            "original running group must remain alive when spec.executable is missing"
+        );
+
+        // An unmanaged ad-hoc group sharing a saved spec name must abort as a conflict, NOT stop!
+        let adhoc = agent.spawn_test_group("g-adhoc-col", "adhoc-collide", 0, vec![], None, None);
+        controller.orbit.group.clear();
+        controller.orbit.save_group(GroupSpec {
+            name: "adhoc-collide".into(),
+            core: "/nonexistent/core".into(),
+            serving: vec![],
+            rank_zero: vec![],
+            nodes: vec!["guard-node".into()],
+            gpus: vec![],
+            roce_ring: false,
+            transfer_streams: None,
+            roce_chain: false,
+            roce_hairpin: false,
+            executable: None,
+            publisher_keys: vec![],
+            trust_store: None,
+        });
+        controller.save().unwrap();
+        let err3 = controller
+            .apply(false, &crate::cli::Run::orbit_defaults())
+            .unwrap_err()
+            .to_string();
+        assert!(err3.contains("unmanaged ad-hoc group"), "{err3}");
+        assert!(
+            adhoc.running(),
+            "unmanaged colliding group must NOT be stopped by apply"
+        );
+        // Clean up test groups before tempdir teardown.
+        let paired = controller.orbit.node[0].clone();
+        let _ = controller.stop_group("g-orig-1", &[(0, paired.clone())]);
+        let _ = controller.stop_group("g-adhoc-col", &[(0, paired)]);
+    }
+
+    #[test]
+    fn phase2_prepare_exits_cleanly_when_descendant_spams_logs_after_leader_exit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let checkout = temp.path().join("checkout");
+        let venv_bin = checkout.join(".venv/bin");
+        std::fs::create_dir_all(&venv_bin).unwrap();
+        let python_stub = venv_bin.join("python");
+        std::fs::write(&python_stub, "#!/bin/sh\necho id-spam\n").unwrap();
+        std::fs::set_permissions(&python_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Leader spawns a continuously logging descendant then exits immediately with status 0.
+        let ignition_script = venv_bin.join("ignition");
+        std::fs::write(
+            &ignition_script,
+            "#!/bin/sh\n(trap '' TERM; while true; do echo spam; sleep 0.01; done) &\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&ignition_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut controller = Controller::new(
+            Key::generate().unwrap(),
+            Orbit::default(),
+            temp.path().join("orbit.toml"),
+        );
+        let (node, _) = spawn_phase2_agent(temp.path(), "prep-spam", |agent| {
+            agent.with_preparation_checkout(Some(checkout.clone()))
+        });
+        controller.pair(&[node.address.clone()], None).unwrap();
+        let paired = controller.orbit.node[0].clone();
+
+        let prep_token = hex(&random(32).unwrap());
+        let (mut session, _) = controller.node_session(&paired).unwrap();
+        session
+            .request(
+                frame::PREPARE,
+                &json!({
+                    "action": "start",
+                    "rank": 0,
+                    "world": 1,
+                    "recipe": "owner/model",
+                    "rendezvous": null,
+                    "gpu": null,
+                    "export_options": [],
+                    "expected_source_identity": "id-spam",
+                    "token": prep_token,
+                }),
+            )
+            .unwrap();
+        session
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut exit_code = None;
+        for _ in 0..500 {
+            match session.read_frame().unwrap() {
+                (frame::LOG, _) => {}
+                (frame::EXIT, code) => {
+                    exit_code = Some(i32::from_le_bytes(code.try_into().unwrap()));
+                    break;
+                }
+                (tag, body) => panic!("unexpected frame {tag}: {}", String::from_utf8_lossy(&body)),
+            }
+        }
+        assert_eq!(
+            exit_code,
+            Some(0),
+            "PREPARE did not terminate logging descendant and send EXIT"
+        );
+    }
+
+    #[test]
+    fn phase2_prepare_bounds_drain_and_releases_guard_when_setsid_descendant_holds_stdout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let checkout = temp.path().join("checkout");
+        let venv_bin = checkout.join(".venv/bin");
+        std::fs::create_dir_all(&venv_bin).unwrap();
+        let python_stub = venv_bin.join("python");
+        std::fs::write(&python_stub, "#!/bin/sh\necho id-setsid\n").unwrap();
+        std::fs::set_permissions(&python_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let setsid_pid_file = temp.path().join("setsid.pid");
+        let ignition_script = venv_bin.join("ignition");
+        std::fs::write(
+            &ignition_script,
+            format!(
+                "#!/bin/sh\nsetsid sh -c 'echo $$ > {}; exec sleep 30' &\necho LEADER_DONE\nexit 0\n",
+                setsid_pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ignition_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut controller = Controller::new(
+            Key::generate().unwrap(),
+            Orbit::default(),
+            temp.path().join("orbit.toml"),
+        );
+        let (node, agent) = spawn_phase2_agent(temp.path(), "prep-setsid", |agent| {
+            agent.with_preparation_checkout(Some(checkout.clone()))
+        });
+        controller.pair(&[node.address.clone()], None).unwrap();
+        let paired = controller.orbit.node[0].clone();
+
+        let prep_token = hex(&random(32).unwrap());
+        let (mut session, _) = controller.node_session(&paired).unwrap();
+        let started = std::time::Instant::now();
+        session
+            .request(
+                frame::PREPARE,
+                &json!({
+                    "action": "start",
+                    "rank": 0,
+                    "world": 1,
+                    "recipe": "owner/model",
+                    "rendezvous": null,
+                    "gpu": null,
+                    "export_options": [],
+                    "expected_source_identity": "id-setsid",
+                    "token": prep_token,
+                }),
+            )
+            .unwrap();
+        session
+            .set_read_timeout(Some(std::time::Duration::from_secs(4)))
+            .unwrap();
+        let mut saw_exit = None;
+        for _ in 0..100 {
+            match session.read_frame().unwrap() {
+                (frame::LOG, _) => {}
+                (frame::EXIT, code) => {
+                    saw_exit = Some(i32::from_le_bytes(code.try_into().unwrap()));
+                    break;
+                }
+                (tag, body) => panic!("unexpected frame {tag}: {}", String::from_utf8_lossy(&body)),
+            }
+        }
+        let exit_elapsed = started.elapsed();
+        assert_eq!(saw_exit, Some(0));
+        assert!(
+            exit_elapsed < std::time::Duration::from_secs(3),
+            "PREPARE EXIT waited too long ({exit_elapsed:?}) for 30s setsid descendant"
+        );
+        let setsid_pid: i32 = std::fs::read_to_string(&setsid_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // Verify the 30s setsid descendant is STILL alive when EXIT arrived and guard released.
+        assert_eq!(
+            unsafe { libc::kill(setsid_pid, 0) },
+            0,
+            "setsid descendant should still be running to prove bounded drain"
+        );
+        // Ephemeral token file must already be unlinked BEFORE EXIT arrived.
+        let prep_dir = agent.dir.root.join("prepare");
+        let leftovers: Vec<_> = std::fs::read_dir(&prep_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert!(leftovers.is_empty(), "token file leaked: {leftovers:?}");
+        // Exclusive guard must release promptly while the 30s setsid child is still alive.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut admitted = false;
+        while std::time::Instant::now() < deadline {
+            let (mut s, _) = controller.node_session(&paired).unwrap();
+            if s.request(
+                frame::FABRIC_CHECK,
+                &json!({
+                    "action": "probe",
+                    "token": hex(&random(32).unwrap()),
+                    "targets": [],
+                }),
+            )
+            .is_ok()
+            {
+                admitted = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        unsafe {
+            libc::kill(setsid_pid, libc::SIGKILL);
+        }
+        assert!(
+            admitted,
+            "exclusive guard stayed wedged by setsid descendant"
+        );
+    }
+
+    #[test]
+    fn phase2_prepare_identity_kills_background_child_holding_stdout_without_wedging() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let checkout = temp.path().join("checkout");
+        let venv_bin = checkout.join(".venv/bin");
+        std::fs::create_dir_all(&venv_bin).unwrap();
+        let python_stub = venv_bin.join("python");
+        std::fs::write(
+            &python_stub,
+            "#!/bin/sh\n(trap '' TERM; sleep 30) &\necho id-bg-clean\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&python_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut controller = Controller::new(
+            Key::generate().unwrap(),
+            Orbit::default(),
+            temp.path().join("orbit.toml"),
+        );
+        let (node, _) = spawn_phase2_agent(temp.path(), "prep-id-bg", |agent| {
+            agent.with_preparation_checkout(Some(checkout.clone()))
+        });
+        controller.pair(&[node.address.clone()], None).unwrap();
+        let paired = controller.orbit.node[0].clone();
+
+        let started = std::time::Instant::now();
+        let (mut session, _) = controller.node_session(&paired).unwrap();
+        let resp: serde_json::Value = serde_json::from_slice(
+            &session
+                .request(frame::PREPARE, &json!({"action": "identity"}))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(resp["source_identity"], "id-bg-clean");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "identity query stalled on background child holding stdout ({:?})",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn phase2_prepare_cancels_waiting_sibling_when_peer_exits_nonzero_after_ack() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let ck0 = temp.path().join("ck0");
+        let ck1 = temp.path().join("ck1");
+        std::fs::create_dir_all(ck0.join(".venv/bin")).unwrap();
+        std::fs::create_dir_all(ck1.join(".venv/bin")).unwrap();
+        for ck in [&ck0, &ck1] {
+            let py = ck.join(".venv/bin/python");
+            std::fs::write(&py, "#!/bin/sh\necho id-cancel-2n\n").unwrap();
+            std::fs::set_permissions(&py, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let ign0 = ck0.join(".venv/bin/ignition");
+        std::fs::write(&ign0, "#!/bin/sh\necho RANK0_FAIL\nexit 2\n").unwrap();
+        std::fs::set_permissions(&ign0, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let r1_pid_file = temp.path().join("rank1.pid");
+        let ign1 = ck1.join(".venv/bin/ignition");
+        std::fs::write(
+            &ign1,
+            format!("#!/bin/sh\necho $$ > {}\nsleep 60\n", r1_pid_file.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ign1, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (n0, _) = spawn_phase2_agent(temp.path(), "prep-c0", |a| {
+            a.with_preparation_checkout(Some(ck0.clone()))
+        });
+        let (n1, _) = spawn_phase2_agent(temp.path(), "prep-c1", |a| {
+            a.with_preparation_checkout(Some(ck1.clone()))
+        });
+        let mut controller = Controller::new(
+            Key::generate().unwrap(),
+            Orbit::default(),
+            temp.path().join("orbit.toml"),
+        );
+        controller
+            .pair(&[n0.address.clone(), n1.address.clone()], None)
+            .unwrap();
+        controller.orbit.cluster.insert(
+            "two".into(),
+            crate::orbit::store::Cluster {
+                nodes: vec!["prep-c0".into(), "prep-c1".into()],
+            },
+        );
+        controller.save().unwrap();
+
+        let started = std::time::Instant::now();
+        let err = controller
+            .prepare("owner/model", Some("two"), None, 29510, &[])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("exited with 2"), "{err}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(4),
+            "prepare did not cancel waiting rank 1 promptly ({:?})",
+            started.elapsed()
+        );
+        let paired1 = controller.orbit.node[1].clone();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut admitted = false;
+        while std::time::Instant::now() < deadline {
+            let (mut s, _) = controller.node_session(&paired1).unwrap();
+            if s.request(
+                frame::FABRIC_CHECK,
+                &json!({
+                    "action": "probe",
+                    "token": hex(&random(32).unwrap()),
+                    "targets": [],
+                }),
+            )
+            .is_ok()
+            {
+                admitted = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            admitted,
+            "rank 1 exclusive guard was not released after sibling cancellation"
+        );
+    }
+
+    #[test]
+    fn saved_rank_argv_round_trips_kv_and_roce_overrides() {
+        use clap::{CommandFactory, FromArgMatches, Parser};
+        use crate::cli::{Cli, Command, OrbitCommand};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("orbit.toml");
+        let parse = |extra: &[&str]| {
+            let matches = Cli::command().try_get_matches_from(
+                ["flare", "orbit", "run", "--name", "svc"].into_iter().chain(extra.iter().copied())
+            ).unwrap();
+            let Command::Orbit(cmd) = Cli::from_arg_matches(&matches).unwrap().command else { panic!() };
+            let OrbitCommand::Run(run) = cmd.command else { panic!() };
+            let words = run.rank_options(matches.subcommand_matches("orbit").unwrap().subcommand_matches("run").unwrap());
+            (run.run_args(), words)
+        };
+        for (topology, relay, saved_kv) in [("--roce-ring", "--roce-proxy", "ram"),
+            ("--roce-chain", "--roce-hairpin", "512k")] {
+            let (run, mut words) = parse(&["--persistent", topology, relay, "--kv-cache-extend", saved_kv]);
+            // Hand-edited legacy words must not override the structured grant fields.
+            words.extend(["--roce-ring", "--roce-chain", "--roce-proxy", "--roce-hairpin"].map(str::to_owned));
+            let mut orbit = Orbit::default();
+            orbit.save_group(GroupSpec { name: "svc".into(), core: "core".into(), serving: words,
+                roce_ring: run.roce_ring, roce_chain: run.roce_chain, roce_hairpin: !run.roce_proxy,
+                ..Default::default() });
+            orbit.save(&path).unwrap();
+            let orbit = Orbit::load(&path).unwrap();
+            let spec = orbit.group("svc").unwrap();
+            for (flags, ring, proxy, kv) in [
+                (&[][..], run.roce_ring, run.roce_proxy, saved_kv),
+                (&["--roce-ring", "--kv-cache-extend=off"][..], true, false, "off"),
+                (&["--roce-chain", "--roce-proxy", "--kv-cache-extend=2M"][..], false, true, "2M"),
+                (&["--roce-hairpin"][..], run.roce_ring, false, saved_kv),
+                (&["--roce-proxy"][..], run.roce_ring, true, saved_kv),
+            ] {
+                let (mut args, words) = parse(flags);
+                let serving = group_serving(Some(spec), &words);
+                merge_launch_serving_into_run_args(&mut args, &serving).unwrap();
+                assert_eq!(args.load_options().kv_cache_extend, kv.parse().unwrap());
+                let (r, c, p) = group_shape(Some(spec), args.roce_ring, args.roce_chain, args.roce_proxy, args.roce_hairpin).unwrap();
+                let mut command = std::process::Command::new("flare");
+                command.args(["run", "core"]).args(&serving);
+                super::super::agent::append_rank_shape(&mut command, r, c, !p);
+                let Command::Run(rank) = Cli::try_parse_from(std::iter::once(command.get_program()).chain(command.get_args())).unwrap().command else { panic!() };
+                assert_eq!((rank.roce_ring, rank.roce_chain, rank.roce_proxy, rank.roce_hairpin), (ring, !ring, proxy, !proxy));
+                assert_eq!(rank.load_options().kv_cache_extend, args.load_options().kv_cache_extend);
+            }
+        }
+    }
+    #[test]
+    fn merged_group_serving_applies_limits_and_preserves_cli_overrides() {
+        let spec = GroupSpec { serving: vec![
+            "--memory-limit=40G".to_owned(),
+            "--pool-vram=512M".to_owned(),
+            "--pool-ram=64G".to_owned(),
+            "--max-concurrency".to_owned(),
+            "8".to_owned(),
+            "--verify-weights".to_owned(),
+        ], ..Default::default() };
+        let mut defaults = crate::cli::Run::orbit_defaults();
+        merge_launch_serving_into_run_args(&mut defaults, &group_serving(Some(&spec), &[])).unwrap();
+        let opts = defaults.load_options();
+        assert_eq!(opts.memory_limit, Some(MemoryLimit::Bytes(40 << 30)));
+        assert_eq!(
+            opts.pool_vram_limit,
+            Some(runtime_core::PoolMemoryLimit(MemoryLimit::Bytes(512 << 20)))
+        );
+        assert_eq!(
+            opts.pool_ram_limit,
+            Some(runtime_core::PoolMemoryLimit(MemoryLimit::Bytes(64 << 30)))
+        );
+        assert_eq!(opts.max_concurrency, Some(8));
+        assert!(defaults.serving.verify_weights);
+
+        // Caller-supplied CLI override wins over saved group option.
+        let mut overridden = crate::cli::Run::orbit_defaults();
+        let words = group_serving(Some(&spec), &["--memory-limit=80G".into()]);
+        merge_launch_serving_into_run_args(&mut overridden, &words).unwrap();
+        assert_eq!(
+            overridden.load_options().memory_limit,
+            Some(MemoryLimit::Bytes(80 << 30))
+        );
+        assert_eq!(
+            overridden.load_options().pool_ram_limit,
+            Some(runtime_core::PoolMemoryLimit(MemoryLimit::Bytes(64 << 30)))
+        );
+    }
+
+    #[test]
+    fn reserved_host_bytes_matches_runtime_pool_budget_across_sequential_placements() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        let bounce = 512 * MIB;
+
+        let make_rank = |rank: u32| runtime_core::RankMemoryProfile {
+            rank,
+            fixed_device_bytes: 8 * GIB,
+            fixed_mapped_host_bytes: 2 * GIB,
+            uses_tma: false,
+            device_pools: vec![runtime_core::DevicePoolBounds {
+                min_bytes: 256 * MIB,
+                max_bytes: 16 * GIB,
+                alignment: 2 * MIB,
+            }],
+            kv_planes: vec![runtime_core::KvPlaneBounds {
+                name: "kv_cache".into(),
+                unit_bytes: 64 * 1024,
+                alignment: 2 * MIB,
+                maximum: 65536,
+            }],
+            state_row_name: "state".into(),
+            state_row_unit_bytes: 4 * MIB,
+            state_row_alignment: 2 * MIB,
+            state_row_maximum: 256,
+            codec_fields: vec![],
+            async_channels: vec![(4096, 64 * GIB)],
+            has_external_extents: true,
+            engram: Default::default(),
+        };
+        let cap_tp2 = runtime_core::DeploymentCapabilities {
+            index: 0,
+            deployment_id: "gb202-tp2-pooled".into(),
+            hardware_identity: "gb202".into(),
+            architecture: [12, 0],
+            tensor_parallel: 2,
+            cluster_world: None,
+            has_device_pool: true,
+            has_async_transfers: true,
+            has_external_extents: true,
+            has_mapped_host_weights: true,
+            max_active: 16,
+            speculative_widths: vec![1],
+            max_draft_tokens: 0,
+            has_decode_graph: true,
+            spec_state_rows_per_request: 1,
+            plain_state_rows_per_request: 1,
+            spec_draft_page_offset: 0,
+            plain_draft_page_offset: 0,
+            max_sequence_tokens: 4096,
+            page_tokens: 64,
+            logical_page_tokens: 64,
+            reserve_bytes: 2 * GIB,
+            engram: Default::default(),
+            input_window_bytes: 0,
+            source_window_bytes: 0,
+            has_codec_layout: false,
+            has_gpu_codec_module: false,
+            ranks: vec![make_rank(0), make_rank(1)],
+        };
+        let core_tp2 = ResolvedCore {
+            export: "exp".into(),
+            envelope_digest: [0u8; 32],
+            tensor_parallel: Some(2),
+            deployment_id: Some("gb202-tp2-pooled".into()),
+            files: vec![CoreEntry {
+                name: "model.safetensors".into(),
+                size: 128,
+            }],
+            ranks: vec![vec![], vec![]],
+            publisher: Publisher {
+                name: "Test".into(),
+                namespace: "test".into(),
+                public_key: [1; 32],
+                development: false,
+            },
+            holder: Holder::Controller {
+                primary: PathBuf::from("/tmp/model.safetensors"),
+            },
+            needs: CoreNeeds {
+                revision: "gb202".into(),
+                multi_host: false,
+                requires_closed_ring_proxy: false,
+                rank_bytes: vec![8 * GIB, 8 * GIB],
+                reserve_bytes: 2 * GIB,
+            },
+            capabilities: Some(cap_tp2),
+        };
+        let mut statuses = vec![NodeStatus {
+            fingerprint: "fp0".into(),
+            free_bytes: 500 * GIB,
+            controllers_revision: 1,
+            group: None,
+            groups: vec![],
+            gpus: (0..4)
+                .map(|i| GpuStatus {
+                    index: i,
+                    uuid: format!("GPU-{i}"),
+                    name: "RTX 5090".into(),
+                    revision: "gb202".into(),
+                    memory_total: 32 * GIB,
+                    memory_free: 30 * GIB,
+                    integrated: Some(false),
+                    group: None,
+                    sleeping_groups: Vec::new(),
+                })
+                .collect(),
+            gpus_error: None,
+            cores: vec![],
+            address_toward: None,
+            host_memory_total: Some(64 * GIB),
+            host_memory_free: Some(50 * GIB),
+            supports_spec_digest: true,
+        }];
+        let first_placement = vec![plan::Placement {
+            rank: 0,
+            node: 0,
+            gpus: vec!["GPU-0".into(), "GPU-1".into()],
+            cached: false,
+        }];
+
+        // --pool-ram=0: 2 ranks * (2 GiB mapped + 512 MiB bounce) = 5 GiB (0 pool bytes).
+        let opts_zero = runtime_core::LoadOptions {
+            pool_ram_limit: Some(runtime_core::PoolMemoryLimit(MemoryLimit::Bytes(0))),
+            ..Default::default()
+        };
+        assert_eq!(
+            reserved_host_bytes_for_placement(&core_tp2, &first_placement, &statuses, &opts_zero),
+            vec![4 * GIB + 2 * bounce]
+        );
+
+        // --pool-ram=16G is per-host (8 GiB per rank), NOT 16 GiB per rank:
+        // 4 GiB mapped + 16 GiB host pool + 2 * 512 MiB bounce = 21 GiB.
+        let opts_16g = runtime_core::LoadOptions {
+            pool_ram_limit: Some(runtime_core::PoolMemoryLimit(MemoryLimit::Bytes(16 * GIB))),
+            ..Default::default()
+        };
+        let debits =
+            reserved_host_bytes_for_placement(&core_tp2, &first_placement, &statuses, &opts_16g);
+        assert_eq!(debits, vec![4 * GIB + 16 * GIB + 2 * bounce]);
+
+        // Sequential reservation debits 50 GiB -> 29 GiB so a second identical TP2 start
+        // (needing 21 GiB) still fits cleanly on GPU-2/GPU-3!
+        crate::orbit::phase2::simulate_reserve_placement(
+            &mut statuses,
+            "planned-first",
+            "first",
+            &first_placement,
+            &debits,
+        );
+        assert_eq!(statuses[0].host_memory_free, Some(50 * GIB - debits[0]));
+        let second = plan_resolved_core(
+            &core_tp2,
+            &["n0".to_owned()],
+            &statuses,
+            &plan::Constraints::default(),
+            &opts_16g,
+            "exp-128".into(),
+            vec!["exp-128-rank0".into(), "exp-128-rank1".into()],
+            None,
+        )
+        .unwrap();
+        assert_eq!(second[0].gpus, vec!["GPU-2".to_owned(), "GPU-3".to_owned()]);
+
+        // Integrated TP2: min_rank_device_bytes already includes fixed_mapped_host_bytes and
+        // bounce reserves (no double-counting), and --pool-ram=16G is NOT divided by local_ranks
+        // (matching helios::runtime_core::memory::async_transfer_device_reserve_from_specs).
+        let integrated_statuses = vec![NodeStatus {
+            fingerprint: "fp-soc".into(),
+            free_bytes: 500 * GIB,
+            controllers_revision: 1,
+            group: None,
+            groups: vec![],
+            gpus: (0..2)
+                .map(|i| GpuStatus {
+                    index: i,
+                    uuid: format!("GPU-INT-{i}"),
+                    name: "NVIDIA GB10".into(),
+                    revision: "gb10".into(),
+                    memory_total: 128 * GIB,
+                    memory_free: 120 * GIB,
+                    integrated: Some(true),
+                    group: None,
+                    sleeping_groups: Vec::new(),
+                })
+                .collect(),
+            gpus_error: None,
+            cores: vec![],
+            address_toward: None,
+            host_memory_total: Some(128 * GIB),
+            host_memory_free: Some(120 * GIB),
+            supports_spec_digest: true,
+        }];
+        let int_placement = vec![plan::Placement {
+            rank: 0,
+            node: 0,
+            gpus: vec!["GPU-INT-0".into(), "GPU-INT-1".into()],
+            cached: false,
+        }];
+        let cand_tp2 = core_tp2.capabilities.as_ref().unwrap();
+        let expected_int_none: u64 = (0..2)
+            .map(|r| {
+                cand_tp2
+                    .min_rank_device_bytes(
+                        &cand_tp2.ranks[r],
+                        &runtime_core::LoadOptions::default(),
+                        true,
+                        2,
+                        4 * GIB,
+                        runtime_core::MemorySnapshot::default(),
+                    )
+                    .unwrap()
+            })
+            .sum();
+        let int_none = reserved_host_bytes_for_placement(
+            &core_tp2,
+            &int_placement,
+            &integrated_statuses,
+            &runtime_core::LoadOptions::default(),
+        );
+        assert_eq!(int_none, vec![expected_int_none]);
+
+        // With --pool-ram=16G on integrated TP2 (60 GiB per-rank DRAM), each rank gets the full
+        // 16 GiB pool cap (32 GiB pool total + page tables), NOT 8 GiB per rank.
+        let int_16g = reserved_host_bytes_for_placement(
+            &core_tp2,
+            &int_placement,
+            &integrated_statuses,
+            &opts_16g,
+        );
+        let delta_pool = int_16g[0] - int_none[0];
+        let expected_rank_pool_delta = (16 * GIB + bounce).div_ceil(512) - bounce.div_ceil(512) + 16 * GIB;
+        assert_eq!(delta_pool, 2 * expected_rank_pool_delta);
+    }
+
+    #[test]
+    fn apply_dry_run_and_conflict_abort_respect_pinned_nodes_without_downloading() {
+        let temp = tempfile::tempdir().unwrap();
+        // First node in orbit.toml is sm120; second node is gb10.
+        let (other_node, other_agent) = {
+            let dir = crate::orbit::store::AgentDir::new(temp.path().join("other-agent"));
+            let cache = temp.path().join("other-cache");
+            let mut agent = crate::orbit::agent::Agent::with_fakes(
+                dir,
+                cache,
+                Box::new(|_, _, _, _, _, _| Ok(None)),
+                Box::new(|| {
+                    Ok(vec![crate::orbit::gpu::Gpu {
+                        index: 0,
+                        uuid: "GPU-other-0".into(),
+                        name: "NVIDIA RTX 5090".into(),
+                        revision: "sm120".into(),
+                        memory_total: 32 << 30,
+                        memory_free: 32 << 30,
+                        integrated: false,
+                        utilization: None,
+                        memory_utilization: None,
+                        temperature: None,
+                        clock_mhz: None,
+                    }])
+                }),
+            )
+            .unwrap();
+            agent.name = "other".to_owned();
+            agent.dir.set_accept_first().unwrap();
+            let agent = Arc::new(agent);
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let served = Arc::clone(&agent);
+            std::thread::spawn(move || {
+                let _ = crate::orbit::agent::serve_on(listener, served);
+            });
+            let node = Node {
+                name: "other".to_owned(),
+                fingerprint: agent.key.public().fingerprint(),
+                public_key: agent.key.public().to_hex(),
+                address: addr,
+            };
+            (node, agent)
+        };
+        let (spark_node, spark_agent) = spawn_phase2_agent(temp.path(), "spark-1", |a| a);
+
+        let orbit_path = temp.path().join("orbit.toml");
+        let mut controller =
+            Controller::new(Key::generate().unwrap(), Orbit::default(), orbit_path);
+        controller
+            .pair(
+                &[other_node.address.clone(), spark_node.address.clone()],
+                None,
+            )
+            .unwrap();
+
+        // Pinned repository spec targeting only `spark-1` on a mixed-architecture orbit.
+        controller.orbit.save_group(GroupSpec {
+            name: "repo-svc".into(),
+            core: "nvidia/nonexistent-offline-model".into(),
+            nodes: vec!["spark-1".into()],
+            ..Default::default()
+        });
+        controller.save().unwrap();
+
+        // Dry-run must infer revision `gb10` strictly from pinned `spark-1`, return
+        // `PlacementPreview::Deferred`, dispatch ZERO `frame::DOWNLOAD` RPCs to any agent,
+        // and leave agent core caches completely untouched.
+        let defaults = crate::cli::Run::orbit_defaults();
+        let (dry, previews) = controller.apply_with_previews(true, &defaults).unwrap();
+        assert_eq!(dry.start.len(), 1);
+        assert_eq!(dry.start[0].name, "repo-svc");
+        assert_eq!(other_agent.download_request_count(), 0);
+        assert_eq!(spark_agent.download_request_count(), 0);
+        assert_eq!(previews.len(), 1);
+        match &previews[0] {
+            (name, crate::orbit::phase2::PlacementPreview::Deferred(msg)) => {
+                assert_eq!(name, "repo-svc");
+                assert!(
+                    msg.contains("revision gb10") && msg.contains("via spark-1"),
+                    "expected pinned gb10/spark-1 deferred preview, got: {msg}"
+                );
+            }
+            other => panic!("expected Deferred preview for dry-run repository spec, got: {other:?}"),
+        }
+        assert!(
+            controller
+                .node_status(&spark_node, None)
+                .unwrap()
+                .cores
+                .is_empty(),
+            "dry-run must not populate agent core cache"
+        );
+
+        // Verify candidate filtering directly: pinned `spark-1` ignores `other`'s sm120 GPU and
+        // selects `spark-1` as the download target, while rejecting unknown node names.
+        let all_nodes = controller.orbit.node.clone();
+        let all_statuses = vec![
+            controller.node_status(&other_node, None).unwrap(),
+            controller.node_status(&spark_node, None).unwrap(),
+        ];
+        let (cand_nodes, cand_statuses) =
+            filter_candidate_pool(&all_nodes, &all_statuses, &["spark-1".into()]).unwrap();
+        assert_eq!(cand_nodes.len(), 1);
+        assert_eq!(cand_nodes[0].name, "spark-1");
+        let rev = repository_revision(
+            "nvidia/nonexistent-offline-model",
+            &defaults.hub,
+            &cand_statuses,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(rev, "gb10");
+        let target = select_repository_node(&cand_nodes, &cand_statuses, &[]).unwrap();
+        assert_eq!(target.name, "spark-1");
+        assert!(filter_candidate_pool(&all_nodes, &all_statuses, &["ghost".into()]).is_err());
+
+        // Live apply with an unmanaged conflict must abort BEFORE resolving or downloading any
+        // repository spec, dispatching ZERO `frame::DOWNLOAD` RPCs.
+        let adhoc = other_agent.spawn_test_group(
+            "g-adhoc-conflict",
+            "collide-svc",
+            0,
+            vec!["GPU-other-0".into()],
+            None,
+            None,
+        );
+        controller.orbit.save_group(GroupSpec {
+            name: "collide-svc".into(),
+            core: "/nonexistent/core".into(),
+            nodes: vec!["other".into()],
+            ..Default::default()
+        });
+        controller.save().unwrap();
+
+        let err = controller.apply(false, &defaults).unwrap_err().to_string();
+        assert!(
+            err.contains("unmanaged ad-hoc group"),
+            "expected conflict abort before repository resolution, got: {err}"
+        );
+        assert_eq!(
+            other_agent.download_request_count(),
+            0,
+            "conflict abort must not dispatch DOWNLOAD to other_agent"
+        );
+        assert_eq!(
+            spark_agent.download_request_count(),
+            0,
+            "conflict abort must not dispatch DOWNLOAD to spark_agent"
+        );
+        assert!(adhoc.running());
+
+        let _ = controller.stop_group("g-adhoc-conflict", &[(0, other_node)]);
+    }
+
+    #[test]
+    fn check_roce_ring_write_fails_closed_on_ipv4_less_rails_and_rejects_off_subnet_probe() {
+        let temp = tempfile::tempdir().unwrap();
+        let (n0, _a0) = spawn_phase2_agent(temp.path(), "noip0", |a| {
+            a.with_fabric_endpoints(b"mlx5_0 - -\n".to_vec())
+        });
+        let (n1, _a1) = spawn_phase2_agent(temp.path(), "noip1", |a| {
+            a.with_fabric_endpoints(b"mlx5_0 - -\n".to_vec())
+        });
+
+        let orbit_path = temp.path().join("orbit.toml");
+        let mut controller =
+            Controller::new(Key::generate().unwrap(), Orbit::default(), orbit_path.clone());
+        controller
+            .pair(&[n0.address.clone(), n1.address.clone()], None)
+            .unwrap();
+        controller.orbit.cluster.insert(
+            "ring".into(),
+            crate::orbit::store::Cluster {
+                nodes: vec!["noip0".into(), "noip1".into()],
+            },
+        );
+        controller.save().unwrap();
+        let before_toml = fs::read_to_string(&orbit_path).unwrap();
+
+        let err = controller
+            .check(Some("ring"), crate::cluster::Shape::Ring, false, true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("unprobeable") && err.contains("cluster order was not written"),
+            "expected fail-closed unprobeable error, got: {err}"
+        );
+        assert_eq!(fs::read_to_string(&orbit_path).unwrap(), before_toml);
+
+        // Agent FABRIC_CHECK "probe" must reject off-subnet remote_ip and port 0.
+        let (s0, _sa0) = spawn_phase2_agent(temp.path(), "sub0", |a| {
+            a.with_fabric_endpoints(b"mlx5_0 10.40.0.1/24 -\n".to_vec())
+        });
+        controller.pair(&[s0.address.clone()], None).unwrap();
+        let (mut session, _) = controller.node_session(&s0).unwrap();
+        let bad_subnet = session.request(
+            frame::FABRIC_CHECK,
+            &json!({
+                "action": "probe",
+                "token": "11".repeat(32),
+                "targets": [{
+                    "from_rank": 0,
+                    "to_rank": 1,
+                    "local_device": "mlx5_0",
+                    "local_ip": "10.40.0.1",
+                    "remote_device": "mlx5_0",
+                    "remote_ip": "192.168.99.2",
+                    "remote_port": 40000
+                }]
+            }),
+        );
+        assert!(bad_subnet.is_err(), "off-subnet remote_ip must be rejected");
+        let (mut session2, _) = controller.node_session(&s0).unwrap();
+        let zero_port = session2.request(
+            frame::FABRIC_CHECK,
+            &json!({
+                "action": "probe",
+                "token": "22".repeat(32),
+                "targets": [{
+                    "from_rank": 0,
+                    "to_rank": 1,
+                    "local_device": "mlx5_0",
+                    "local_ip": "10.40.0.1",
+                    "remote_device": "mlx5_0",
+                    "remote_ip": "10.40.0.2",
+                    "remote_port": 0
+                }]
+            }),
+        );
+        assert!(zero_port.is_err(), "zero remote_port must be rejected");
+    }
+
+    #[test]
+    fn specs_match_for_digest_normalizes_tp_equals_reordered_flags_roce_and_symlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let real_bin = temp.path().join("real-flare");
+        let link_bin = temp.path().join("link-flare");
+        let real_key = temp.path().join("real-pub.json");
+        let link_key = temp.path().join("link-pub.json");
+        let trust_file = temp.path().join("trust.toml");
+        fs::write(&real_bin, "bin").unwrap();
+        fs::write(&real_key, "{}").unwrap();
+        fs::write(&trust_file, "").unwrap();
+        std::os::unix::fs::symlink(&real_bin, &link_bin).unwrap();
+        std::os::unix::fs::symlink(&real_key, &link_key).unwrap();
+
+        // Hand-edited saved spec using `--tensor-parallel=2`, another flag after it, legacy
+        // `--roce-ring`, and symlinked paths.
+        let saved = GroupSpec {
+            name: "svc".into(),
+            core: "/models/a.safetensors".into(),
+            serving: vec![
+                "--tensor-parallel=2".into(),
+                "--max-concurrency".into(),
+                "8".into(),
+                "--deployment=d1".into(),
+                "--mtp-verification-token-budget=64".into(),
+                "--roce-ring".into(),
+            ],
+            rank_zero: vec![],
+            nodes: vec!["n0".into()],
+            gpus: vec![],
+            roce_ring: true,
+            transfer_streams: None,
+            roce_chain: false,
+            roce_hairpin: false,
+            executable: Some(link_bin),
+            publisher_keys: vec![link_key],
+            trust_store: Some(trust_file.clone()),
+        };
+
+        // Effective spec produced by `Controller::run` after stripping `--roce-ring`,
+        // deduplicating `--tensor-parallel` to the end, and canonicalizing paths.
+        let effective = GroupSpec {
+            serving: vec![
+                "--max-concurrency".into(),
+                "8".into(),
+                "--tensor-parallel".into(),
+                "2".into(),
+                "--deployment".into(),
+                "d1".into(),
+                "--mtp-verification-token-budget".into(),
+                "64".into(),
+            ],
+            executable: Some(real_bin.canonicalize().unwrap()),
+            publisher_keys: vec![real_key.canonicalize().unwrap()],
+            trust_store: Some(absolute_path(&trust_file).unwrap()),
+            ..saved.clone()
+        };
+        assert!(specs_match_for_digest(&saved, &effective));
+
+        // Changing `--tensor-parallel` value must NOT match.
+        let different_tp = GroupSpec {
+            serving: vec![
+                "--max-concurrency".into(),
+                "8".into(),
+                "--tensor-parallel".into(),
+                "4".into(),
+                "--deployment".into(),
+                "d1".into(),
+                "--mtp-verification-token-budget".into(),
+                "64".into(),
+            ],
+            ..effective.clone()
+        };
+        assert!(!specs_match_for_digest(&saved, &different_tp));
+
+        // Switching `--roce-proxy` vs hardware hairpin (`roce_hairpin`) must NOT match.
+        let different_hairpin = GroupSpec {
+            roce_hairpin: !saved.roce_hairpin,
+            ..effective.clone()
+        };
+        assert!(!specs_match_for_digest(&saved, &different_hairpin));
+
+        // Simulate `flare orbit run --name svc` tagging grant with `saved.digest()` -> subsequent
+        // `build_reconcile_plan` keeps `svc` as managed without unmanaged collision.
+        let node = Node {
+            name: "n0".into(),
+            fingerprint: "a".repeat(64),
+            public_key: "b".repeat(64),
+            address: "127.0.0.1:29901".into(),
+        };
+        let status = NodeStatus {
+            fingerprint: "a".repeat(64),
+            free_bytes: 0,
+            controllers_revision: 1,
+            group: None,
+            groups: vec![GroupStatus {
+                id: "g-run-1".into(),
+                name: "svc".into(),
+                rank: 0,
+                gpus: vec!["GPU-0".into()],
+                running: true,
+                    sleeping: false,
+                    sleep_level: None,
+                exit: None,
+                uptime_seconds: 5,
+                spec_digest: specs_match_for_digest(&saved, &effective).then(|| saved.digest()),
+                owner: Some("ctrl-pub".into()),
+                world_size: Some(1),
+                rank_bytes: None,
+            }],
+            gpus: vec![],
+            gpus_error: None,
+            cores: vec![],
+            address_toward: None,
+            host_memory_total: None,
+            host_memory_free: None,
+            supports_spec_digest: true,
+        };
+        let plan = crate::orbit::phase2::build_reconcile_plan(&[saved], &[node], &[status], "ctrl-pub");
+        assert_eq!(plan.keep, ["svc"]);
+        assert!(plan.conflicts.is_empty());
+        assert!(plan.stop.is_empty());
+        assert!(plan.start.is_empty());
     }
 }

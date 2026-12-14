@@ -67,6 +67,9 @@ pub struct Member {
     /// UUIDs of the GPUs the rank uses on its node; empty leaves the choice to the rank.
     #[serde(default)]
     pub gpus: Vec<String>,
+    /// Total attributable device bytes for this rank across its assigned GPU(s), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rank_bytes: Option<u64>,
 }
 
 /// Where a node-held core lives: the node's public key and the primary file's absolute path.
@@ -137,6 +140,10 @@ pub struct Grant {
     /// relaying; a grant without the field preserves legacy CPU-proxy relaying.
     #[serde(default)]
     pub roce_hairpin: bool,
+    /// Canonical digest of the saved `[[group]]` definition that originated this launch, used
+    /// by `flare orbit apply` to detect configuration drift.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_digest: Option<String>,
     pub issued: u64,
     pub expires: u64,
 }
@@ -255,6 +262,7 @@ mod tests {
                 public_key: Key::from_seed(&[3; 32]).unwrap().public().to_hex(),
                 address: "n:29900".into(),
                 gpus: vec![],
+                rank_bytes: None,
             }],
             rendezvous: "10.0.0.1:29800".into(),
             serving: vec![],
@@ -264,6 +272,7 @@ mod tests {
             single_host: false,
             roce_chain: false,
             roce_hairpin: false,
+            spec_digest: None,
             issued: 100,
             expires: 700,
         }

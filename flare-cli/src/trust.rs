@@ -25,6 +25,7 @@ pub fn load(
         args.deployment.as_deref(),
         false,
         false,
+        true,
     )?;
     Ok((authorized, publisher))
 }
@@ -89,6 +90,7 @@ pub fn load_for_run(
         args.deployment.as_deref(),
         args.deployment.is_none(),
         io::stdin().is_terminal() && io::stderr().is_terminal(),
+        true,
     )
 }
 pub fn load_deployment(
@@ -108,7 +110,20 @@ pub fn load_deployment(
         effective,
         false,
         io::stdin().is_terminal() && io::stderr().is_terminal(),
+        true,
     )?;
+    Ok((authorized, publisher))
+}
+pub fn load_deployment_readonly(
+    root: &Path,
+    args: &crate::cli::Run,
+    progress: &mut flare_helios::startup::StartupProgress,
+    origin: Option<&str>,
+    deployment_id: Option<&str>,
+) -> Result<(AuthorizedCore, Publisher)> {
+    let effective = deployment_id.or(args.deployment.as_deref());
+    let (authorized, publisher, _) =
+        load_with(root, args, progress, origin, true, effective, false, false, false)?;
     Ok((authorized, publisher))
 }
 pub fn load_metadata_deployment(
@@ -128,7 +143,20 @@ pub fn load_metadata_deployment(
         effective,
         false,
         io::stdin().is_terminal() && io::stderr().is_terminal(),
+        true,
     )?;
+    Ok((authorized, publisher))
+}
+pub fn load_metadata_deployment_readonly(
+    root: &Path,
+    args: &crate::cli::Run,
+    progress: &mut flare_helios::startup::StartupProgress,
+    origin: Option<&str>,
+    deployment_id: Option<&str>,
+) -> Result<(AuthorizedCore, Publisher)> {
+    let effective = deployment_id.or(args.deployment.as_deref());
+    let (authorized, publisher, _) =
+        load_with(root, args, progress, origin, false, effective, false, false, false)?;
     Ok((authorized, publisher))
 }
 #[allow(clippy::too_many_arguments)]
@@ -141,6 +169,7 @@ fn load_with(
     deployment_id: Option<&str>,
     probe_capabilities: bool,
     interactive: bool,
+    persist_trust: bool,
 ) -> Result<(
     AuthorizedCore,
     Publisher,
@@ -225,6 +254,8 @@ fn load_with(
         disclosure.namespace.clone()
     } else if let Some(owner) = explicit {
         owner
+    } else if !persist_trust {
+        return Err("publisher is not trusted in trust store; dry-run will not prompt or persist trust".into());
     } else {
         if !interactive {
             return Err("unattended first use requires --dangerously-approve-key FINGERPRINT --dangerously-accept-publisher NAMESPACE".into());
@@ -248,13 +279,22 @@ fn load_with(
         fingerprint: disclosure.fingerprint.clone(),
         namespace: accepted,
     };
-    let (authorized, publisher) = review.accept(
-        &acceptance,
-        args.verify_weights,
-        verify_payloads,
-        Some(progress),
-    )?;
-    if first_use {
+    let (authorized, publisher) = if persist_trust {
+        review.accept(
+            &acceptance,
+            args.verify_weights,
+            verify_payloads,
+            Some(progress),
+        )?
+    } else {
+        review.authorize_without_persisting(
+            &acceptance,
+            args.verify_weights,
+            verify_payloads,
+            Some(progress),
+        )?
+    };
+    if persist_trust && first_use {
         eprintln!("Signing key accepted for {}.\n", acceptance.namespace);
     }
     Ok((authorized, publisher, rank0_capability))

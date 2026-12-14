@@ -275,6 +275,32 @@ pub struct Orbit {
     pub group: Vec<GroupSpec>,
 }
 
+impl GroupSpec {
+    /// Canonical SHA-256 hex digest of this saved group definition for drift detection.
+    pub fn digest(&self) -> String {
+        let canonical = serde_json::json!({
+            "name": &self.name,
+            "core": &self.core,
+            "serving": &self.serving,
+            "rank_zero": &self.rank_zero,
+            "nodes": &self.nodes,
+            "gpus": &self.gpus,
+            "roce_ring": self.roce_ring,
+            "transfer_streams": self.transfer_streams,
+            "roce_chain": self.roce_chain,
+            "roce_hairpin": self.roce_hairpin,
+            "executable": self.executable.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            "publisher_keys": self
+                .publisher_keys
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            "trust_store": self.trust_store.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        });
+        super::hex(&super::sha256(canonical.to_string().as_bytes()))
+    }
+}
+
 impl Node {
     pub fn key(&self) -> Result<PublicKey, Failure> {
         PublicKey::from_hex(&self.public_key)
@@ -374,6 +400,73 @@ impl Orbit {
             return Err(format!("cluster {name} lists no nodes").into());
         }
         Ok((name, nodes))
+    }
+}
+
+/// Advisory exclusive sidecar lock guarding read-modify-write transactions on `orbit.toml`.
+pub(crate) struct OrbitFileLock {
+    _file: std::fs::File,
+}
+
+impl OrbitFileLock {
+    pub(crate) fn acquire(orbit_path: &Path) -> Result<Self, Failure> {
+        Self::acquire_suffix(orbit_path, ".lock")
+    }
+
+    pub(crate) fn acquire_suffix(orbit_path: &Path, suffix: &str) -> Result<Self, Failure> {
+        Self::acquire_suffix_with(orbit_path, suffix, &super::INTERRUPTED)
+    }
+
+    fn acquire_suffix_with(
+        orbit_path: &Path,
+        suffix: &str,
+        interrupted: &std::sync::atomic::AtomicBool,
+    ) -> Result<Self, Failure> {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+
+        if let Some(parent) = orbit_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut lock_os = orbit_path.as_os_str().to_os_string();
+        lock_os.push(suffix);
+        let lock_path = PathBuf::from(lock_os);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(&lock_path)?;
+        let fd = file.as_raw_fd();
+        let mut first_attempt = true;
+        loop {
+            // SAFETY: `fd` is an open file descriptor owned by `file`.
+            // Non-blocking flock + short poll aborts cleanly even when signal handlers set SA_RESTART.
+            let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+            if rc == 0 {
+                return Ok(Self { _file: file });
+            }
+            let err = std::io::Error::last_os_error();
+            if first_attempt {
+                first_attempt = false;
+            } else if interrupted.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(format!(
+                    "interrupted while waiting for lock {}",
+                    lock_path.display()
+                )
+                .into());
+            }
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+            ) {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                continue;
+            }
+            return Err(format!("cannot lock {}: {err}", lock_path.display()).into());
+        }
     }
 }
 
@@ -492,5 +585,45 @@ mod tests {
             toml::from_str("name = 'legacy'\ncore = '/model.safetensors'\nroce_ring = true")
                 .unwrap();
         assert!(legacy_ring.roce_ring && !legacy_ring.roce_hairpin);
+    }
+
+    #[test]
+    fn orbit_file_lock_takes_uncontended_lock_before_honoring_interrupt() {
+        let temp = tempfile::tempdir().unwrap();
+        let orbit_path = temp.path().join("orbit.toml");
+        let interrupted = std::sync::atomic::AtomicBool::new(true);
+        let lock = OrbitFileLock::acquire_suffix_with(&orbit_path, ".lock", &interrupted)
+            .expect("an uncontended lock succeeds before the pending interrupt is observed");
+        drop(lock);
+    }
+
+    #[test]
+    fn orbit_file_lock_aborts_while_waiting_when_interrupted() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let orbit_path = temp.path().join("orbit.toml");
+        let flag = Arc::new(AtomicBool::new(false));
+        let held = OrbitFileLock::acquire_suffix_with(&orbit_path, ".lock", &flag).unwrap();
+        let wait_path = orbit_path.clone();
+        let wait_flag = Arc::clone(&flag);
+        let started = Arc::new(std::sync::Barrier::new(2));
+        let started_child = Arc::clone(&started);
+        let waiter = std::thread::spawn(move || {
+            started_child.wait();
+            OrbitFileLock::acquire_suffix_with(&wait_path, ".lock", &wait_flag)
+        });
+        started.wait();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        flag.store(true, Ordering::Relaxed);
+        let result = waiter.join().unwrap();
+        drop(held);
+        let err = match result {
+            Ok(_) => panic!("lock wait must abort when interrupted"),
+            Err(err) => err.to_string(),
+        };
+        assert!(err.contains("interrupted"), "unexpected error: {err}");
     }
 }

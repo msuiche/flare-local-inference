@@ -141,8 +141,10 @@ definition (core, `serving`, `rank_zero`, nodes, GPUs, ring/chain, `roce_hairpin
 `transfer_streams`, publisher profiles, trust store, and executable override, with local
 paths absolute) to `orbit.toml` after placement validation and before `RUN` so startup
 failures can be retried (`roce_hairpin` defaults to `false` when absent in pre-existing
-records so saved ring/chain groups retain CPU proxy relaying unless updated). Saved
-`serving` and `rank_zero` words precede CLI overrides; `--no-advertise` saved in
+records so saved ring/chain groups retain CPU proxy relaying unless updated). An explicit
+`--roce-ring` or `--roce-chain` replaces the saved topology; `--roce-proxy` or
+`--roce-hairpin` can change only the relay mode on a saved topology. Saved `serving` and
+`rank_zero` words precede CLI overrides, including `--kv-cache-extend off`; `--no-advertise` saved in
 `rank_zero` stays sticky until removed from `orbit.toml`. When neither CLI nor saved group
 specifies `--memory-limit`, `orbit run` inherits `[memory] reserve` from controller config at
 launch without writing it into `serving` (explicit saved or CLI `--memory-limit` wins). Merged
@@ -300,6 +302,31 @@ pair nodes, issue grants, or advance controller sets. `flare orbit forget NODE` 
 the local orbit file without revoking authorization or stopping ranks; `flare agent reset`
 clears authorized controllers and pairing codes while keeping the node key, caches, and
 running ranks. RDMA collectives and preparation TCP are unencrypted and require a trusted
-fabric. Orbit does not configure RoCE interfaces, routes, or firewalls; agent discovery,
-preflight fabric checks, agent-driven preparation, and automatic saved-group reconciliation
-are not implemented.
+fabric. Orbit does not configure RoCE interfaces, routes, or firewalls.
+
+## Phase 2 workflows: discovery, fabric check, prepare, and apply
+
+- **Agent discovery (`flare orbit discover`, `flare agent [--no-mdns]`):** When `flare agent`
+  binds a non-loopback address (including its default `0.0.0.0:29900`), it multicasts
+  `_flare-agent._tcp.local.` on the local link with live TXT fields (`v`, `fp`, `paired`,
+  `gpu`, `rails`) unless `--no-mdns` is passed. `flare orbit discover [--timeout N]` browses
+  LAN agents, and `flare orbit pair` verifies advertised fingerprints when resolving mDNS
+  targets.
+- **Fabric check (`flare orbit check`, `FABRIC_CHECK` frame 26):** Plans RoCE routes via
+  the same shape and rail count as serving. Ring and chain default to hardware hairpinning
+  (2 to 4 ranks); `--roce-proxy` selects CPU relaying (2 to 16 ranks). The check validates the
+  proposed ring or listed chain order, then exercises direct IPv4 rails with authenticated
+  TCP probes. NIC transit routes are planned but not TCP-probed. `--roce-ring --write`
+  saves only the order, not the relay mode, after whole-shape planning and direct-rail checks
+  succeed. Use the same topology and relay options when serving. TCP
+  reachability does not qualify RDMA queue pairs or hardware forwarding (see [TODO.txt](TODO.txt)).
+- **Agent-managed preparation (`flare orbit prepare`, `PREPARE` frame 27):** Verifies uniform
+  `[preparation] checkout` source identity across ranks, distributes an ephemeral `0600`
+  32-byte token passed via `--checkpoint-token-file`, streams bounded logs, and tears down
+  process groups cleanly on cancellation. Full multi-node GPU TP4 export and serving
+  qualification remains open (see [TODO.txt](TODO.txt)).
+- **Declarative reconciliation (`flare orbit apply [--dry-run]`):** Matches running groups
+  against saved `[[group]]` definitions using `GroupSpec::digest()` (`specs_match_for_digest`,
+  `STATUS` `spec_digest` / `supports_spec_digest`), refuses mixed legacy fleets before
+  stopping any group, keeps `--dry-run` strictly read-only (zero `DOWNLOAD` RPCs, trust-store
+  writes, or `CONTROLLERS` sync), and collects start errors across all planned starts.

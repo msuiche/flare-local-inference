@@ -68,9 +68,10 @@
     and the desktop application on Windows, where flare/src/mdns.rs is
     type-checked only. See api.md#mdns-advertisement.
 
-[ ] Orbit: mDNS discovery of agents, the fabric check with a ring-order proposal,
-    preparation through agents (PREPARE, `flare orbit prepare`), and
-    reconciliation (`flare orbit apply`).
+[ ] Orbit Phase 2 hardware qualification: extend `FABRIC_CHECK` with direct
+    RDMA one-shot queue-pair rail exercise on RoCE hardware
+    and qualify end-to-end `flare orbit prepare` signed TP4 export + serving on
+    a multi-node GPU cluster.
 
 [ ] Validate the unbuffered Windows core guard and parallel disk workers with
     complete DeepSeek Engram serving and with complete Qwen PLE serving;

@@ -1337,7 +1337,8 @@ fn plan_hairpin_chain_routes(
     Ok((routes, transit))
 }
 
-fn plan_shape_routes_with_transit(
+/// Plan every peer route and mark the ones that require NIC transit rather than a direct link.
+pub fn plan_shape_routes_with_transit(
     endpoints: &[Vec<Endpoint>],
     rank: usize,
     rails: usize,
@@ -1390,6 +1391,11 @@ pub fn plan_shape_routes(
     plan_shape_routes_with_transit(endpoints, rank, rails, shape, links).map(|(routes, _)| routes)
 }
 
+/// Number of rails opened by every rank during serving bootstrap.
+pub fn serving_rails(endpoints: &[Vec<Endpoint>]) -> usize {
+    endpoints.iter().map(Vec::len).min().unwrap_or(0).min(MAX_RAILS)
+}
+
 impl Fabric {
     /// The first selected device's RoCEv2 GID index, or `PREFERRED_GID_INDEX` when empty.
     pub fn gid_index(&self) -> u32 {
@@ -1423,7 +1429,7 @@ impl Fabric {
                 self.endpoints.len()
             )));
         }
-        let rails = endpoints.iter().map(Vec::len).min().unwrap().min(MAX_RAILS);
+        let rails = serving_rails(endpoints);
         let (routes, hairpin_transit) =
             plan_shape_routes_with_transit(endpoints, rank, rails, shape, links)?;
         Ok(Topology {

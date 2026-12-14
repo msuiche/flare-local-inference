@@ -152,17 +152,21 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                         .hub_cache(&home)
                         .unwrap_or_else(|| cache_support::hub_cache_default(&home)),
                     configuration.roce_selection(),
+                    configuration.preparation_checkout(&home),
+                    !agent_args.no_mdns,
                 ),
                 Some(cli::AgentCommand::Install {
                     join_code,
                     accept_first,
                     listen,
                     core_cache,
+                    no_mdns,
                 }) => orbit::agent::install(
                     &listen,
                     join_code.as_deref(),
                     accept_first,
                     core_cache.as_deref(),
+                    no_mdns,
                 ),
                 Some(cli::AgentCommand::Pair {
                     hosts,
@@ -627,6 +631,39 @@ fn orbit_command(args: cli::OrbitArgs, matches: &clap::ArgMatches) -> Result<(),
             push.transfer_streams,
         ),
         cli::OrbitCommand::Cores { cluster } => controller.cores(cluster.as_deref()),
+        cli::OrbitCommand::Discover { timeout } => orbit::controller::Controller::discover(timeout),
+        cli::OrbitCommand::Check {
+            cluster,
+            roce_ring,
+            roce_chain,
+            roce_proxy,
+            roce_switch_only,
+            write,
+        } => controller
+            .check(
+                cluster.as_deref(),
+                cluster::Shape::from_flags(roce_ring, roce_chain, roce_proxy),
+                roce_switch_only,
+                write,
+            )
+            .map(|_| ()),
+        cli::OrbitCommand::Prepare {
+            recipe,
+            cluster,
+            gpu,
+            rendezvous_port,
+            export_options,
+        } => controller.prepare(
+            &recipe,
+            cluster.as_deref(),
+            gpu,
+            rendezvous_port,
+            &export_options,
+        ),
+        cli::OrbitCommand::Apply { dry_run } => {
+            let defaults = cli::Run::orbit_defaults();
+            controller.apply(dry_run, &defaults).map(|_| ())
+        }
         cli::OrbitCommand::Run(run) => {
             let run_matches = matches.subcommand_matches("run").unwrap();
             controller.run(
@@ -655,6 +692,7 @@ fn orbit_command(args: cli::OrbitArgs, matches: &clap::ArgMatches) -> Result<(),
                     detach: run.detach,
                     verify_weights: run.serving.verify_weights,
                     run_args: run.run_args(),
+                    spec_digest_override: None,
                 },
             )
         }

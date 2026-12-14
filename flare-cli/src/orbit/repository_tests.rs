@@ -58,6 +58,12 @@ fn wait_for_marker(marker: &Path) -> Vec<String> {
     panic!("rank marker {} was not created in time", marker.display());
 }
 
+fn parse_rank_argv(words: &[String]) -> Box<crate::cli::Run> {
+    use clap::Parser;
+    let cli = crate::cli::Cli::try_parse_from(std::iter::once("flare").chain(words.iter().map(String::as_str))).unwrap();
+    let crate::cli::Command::Run(run) = cli.command else { panic!("expected rank run") };
+    run
+}
 fn wait_for_group_exit(harness: &Harness, name: &str) -> Value {
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
@@ -326,6 +332,7 @@ fn parse_orbit_run_options(
         verify_weights: run.serving.verify_weights,
         dry_run: run.dry_run,
         run_args: run.run_args(),
+        spec_digest_override: None,
     }
 }
 
@@ -500,12 +507,13 @@ fn multi_host_repository_launch_reaches_every_rank_start() {
         orbit,
         scratch.path().join("orbit.toml"),
     );
+    controller.save().unwrap();
     let options = parse_orbit_run_options(
         "owner/cluster",
         &profile_path,
         &publisher,
         &scratch.path().join("trust.toml"),
-        &[],
+        &["--persistent", "--name", "cluster", "--roce-chain", "--roce-proxy", "--kv-cache-extend=auto"],
     );
     controller
         .run(Some("owner/cluster"), None, options)
@@ -573,6 +581,27 @@ fn multi_host_repository_launch_reaches_every_rank_start() {
     assert_eq!(group0["exit"], 0);
     assert_eq!(group1["rank"], 1);
     assert_eq!(group1["exit"], 0);
+
+    let saved = Orbit::load(&controller.orbit_path).unwrap();
+    let spec = saved.group("cluster").unwrap();
+    assert!(spec.roce_chain && !spec.roce_ring && !spec.roce_hairpin);
+    for argv in [argv0, argv1] {
+        let rank = parse_rank_argv(argv);
+        assert!(rank.roce_chain && rank.roce_proxy && !rank.roce_hairpin);
+        assert_eq!(rank.load_options().kv_cache_extend, "auto".parse().unwrap());
+    }
+    // Named overrides reach both rank processes without rewriting the persisted definition.
+    for marker in [&marker0, &marker1] { fs::remove_file(marker).unwrap(); }
+    let options = parse_orbit_run_options("owner/cluster", &profile_path, &publisher,
+        &scratch.path().join("trust.toml"),
+        &["--name", "cluster", "--roce-ring", "--roce-hairpin", "--kv-cache-extend=off"]);
+    controller.run(None, None, options).unwrap();
+    for marker in [&marker0, &marker1] {
+        let rank = parse_rank_argv(&wait_for_marker(marker)[1..]);
+        assert!(rank.roce_ring && rank.roce_hairpin && !rank.roce_chain && !rank.roce_proxy);
+        assert_eq!(rank.serving.kv_cache_extend, Some("off".parse().unwrap()));
+    }
+    assert_eq!(Orbit::load(&controller.orbit_path).unwrap().group("cluster"), Some(spec));
 }
 
 #[test]
@@ -874,4 +903,121 @@ fn controller_rejects_relative_and_parent_traversal_download_replies() {
         );
         server.join().unwrap();
     }
+}
+
+#[test]
+fn phase2_apply_live_start_sets_spec_digest_and_second_apply_is_noop() {
+    let scratch = tempfile::tempdir().unwrap();
+    let marker = scratch.path().join("apply-live.txt");
+    let script = format!("{}sleep 30\n", recorder_script(&marker));
+    let zero = real_harness_with_script(89, &script, None);
+    let record = {
+        let mut session = pair_accept_first(&zero);
+        session.request(frame::STATUS, &json!({})).unwrap();
+        record(&zero.controller)
+    };
+
+    let (core_dir, profile_path, publisher) = build_signed_repository_core(
+        scratch.path(),
+        "apply-repo-core",
+        "owner/apply-live",
+        1,
+        0x51,
+        None,
+    );
+    let expected_primary = install_repository_entry(
+        &zero.agent.core_cache,
+        &core_dir,
+        &publisher,
+        "owner/apply-live",
+        "gb10",
+        1,
+    );
+    assert!(expected_primary.is_file());
+
+    let spec = super::store::GroupSpec {
+        name: "svc".into(),
+        core: "owner/apply-live".into(),
+        serving: ["--verify-weights", "--kv-cache-extend=auto", "--roce-ring", "--roce-chain",
+            "--roce-proxy", "--roce-hairpin"].map(str::to_owned).to_vec(),
+        rank_zero: vec![],
+        nodes: vec![],
+        gpus: vec![],
+        roce_ring: false,
+        transfer_streams: None,
+        roce_chain: false,
+        roce_hairpin: false,
+        executable: None,
+        publisher_keys: vec![profile_path.canonicalize().unwrap()],
+        trust_store: Some(scratch.path().join("trust.toml")),
+    };
+    let expected_digest = spec.digest();
+    let orbit = Orbit {
+        controllers: Some(record),
+        node: vec![node_for(&zero, "zero")],
+        cluster: Default::default(),
+        group: vec![spec],
+    };
+    let orbit_path = scratch.path().join("orbit.toml");
+    orbit.save(&orbit_path).unwrap();
+    let mut controller = Controller::new(Key::from_seed(&[89; 32]).unwrap(), orbit, orbit_path);
+    let mut run_args = crate::cli::Run::orbit_defaults();
+    run_args.serving.hub.offline = true;
+    run_args.serving.hub.revision = Some("gb10".into());
+    run_args.serving.dangerously_approve_key = Some(publisher.fingerprint());
+    run_args.serving.dangerously_accept_publisher = Some(publisher.namespace.clone());
+
+    // First live apply starts the saved group with empty nodes/gpus and binds spec_digest.
+    let first = controller.apply(false, &run_args).unwrap();
+    assert_eq!(first.start.len(), 1);
+    assert!(first.stop.is_empty());
+    let rank = parse_rank_argv(&wait_for_marker(&marker)[1..]);
+    assert_eq!(rank.load_options().kv_cache_extend, "auto".parse().unwrap());
+    assert!(!rank.roce_ring && !rank.roce_chain && !rank.roce_proxy && !rank.roce_hairpin);
+
+    // STATUS must report the exact saved spec_digest so reconciliation converges.
+    let mut session = super::agent::tests::connect(&zero, &zero.controller);
+    let status: Value =
+        serde_json::from_slice(&session.request(frame::STATUS, &json!({})).unwrap()).unwrap();
+    let running_group = status["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["name"] == "svc" && g["running"] == true)
+        .expect("live apply must leave svc running");
+    assert_eq!(
+        running_group["spec_digest"].as_str(),
+        Some(expected_digest.as_str()),
+        "live apply must propagate GroupSpec::digest() to STATUS"
+    );
+
+    // Second apply must converge to an idempotent no-op (keep == ["svc"], 0 stops, 0 starts).
+    let second = controller.apply(false, &run_args).unwrap();
+    assert_eq!(second.keep, vec!["svc".to_owned()]);
+    assert!(
+        second.stop.is_empty(),
+        "second apply must not stop: {:?}",
+        second.stop
+    );
+    assert!(
+        second.start.is_empty(),
+        "second apply must not start: {:?}",
+        second.start
+    );
+    assert!(second.conflicts.is_empty());
+
+    // An integrated GPU cannot back a RAM-only KV extension. Reject the replacement
+    // before STOP and verify the same group ID is still running, not a restarted copy.
+    controller.orbit.group[0].serving.push("--kv-cache-extend=ram".into());
+    controller.save().unwrap();
+    let error = controller.apply(false, &run_args).unwrap_err().to_string();
+    assert!(error.contains("--kv-cache-extend ram"), "{error}");
+    let status: Value = serde_json::from_slice(&session.request(frame::STATUS, &json!({})).unwrap()).unwrap();
+    assert!(status["groups"].as_array().unwrap().iter().any(|g| g["id"] == running_group["id"] && g["running"] == true));
+    // Removing the saved spec and re-applying must stop the managed group cleanly.
+    controller.orbit.group.clear();
+    controller.save().unwrap();
+    let third = controller.apply(false, &run_args).unwrap();
+    assert_eq!(third.stop.len(), 1);
+    assert!(third.start.is_empty());
 }

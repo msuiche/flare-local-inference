@@ -485,6 +485,10 @@ pub struct AgentArgs {
     /// Prepared-model cache root shared by staged and served cores.
     #[arg(long, alias = "model-cache", alias = "package-cache", value_name = "PATH")]
     pub core_cache: Option<PathBuf>,
+
+    /// Do not advertise this agent over mDNS (`_flare-agent._tcp.local.`).
+    #[arg(long)]
+    pub no_mdns: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -514,6 +518,9 @@ pub enum AgentCommand {
         /// Prepared-model cache root passed to the installed agent service.
         #[arg(long, alias = "model-cache", alias = "package-cache", value_name = "PATH")]
         core_cache: Option<PathBuf>,
+        /// Pass --no-mdns to the installed agent service.
+        #[arg(long)]
+        no_mdns: bool,
     },
     /// Remove this host's authorized controllers and pairing codes; keep its key and cache.
     Reset,
@@ -532,6 +539,11 @@ pub struct OrbitArgs {
     #[arg(long, value_name = "PATH", global = true)]
     pub key_file: Option<PathBuf>,
 }
+
+/// Default browse duration (seconds) for `flare orbit discover` and mDNS-assisted `pair`.
+pub const DEFAULT_DISCOVER_SECONDS: u64 = 3;
+/// Default rendezvous TCP port used by `flare orbit prepare`.
+pub const DEFAULT_PREPARE_RENDEZVOUS_PORT: u16 = 29600;
 
 #[derive(Debug, Subcommand)]
 pub enum OrbitCommand {
@@ -620,6 +632,55 @@ pub enum OrbitCommand {
     Cores {
         #[arg(long, value_name = "NAME")]
         cluster: Option<String>,
+    },
+    /// Browse the local network for advertised Orbit agents (`_flare-agent._tcp.local.`).
+    Discover {
+        /// Browse duration in seconds [default: 3].
+        #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_DISCOVER_SECONDS)]
+        timeout: u64,
+    },
+    /// Plan and exercise RoCE rails across a cluster, optionally proposing a ring order.
+    Check {
+        #[arg(long, value_name = "NAME")]
+        cluster: Option<String>,
+        /// Plan a physical ring and propose a neighbor-linked node order.
+        #[arg(long, group = "check_topology", conflicts_with = "roce_chain")]
+        roce_ring: bool,
+        /// Plan a physical chain in listed cluster order.
+        #[arg(long, group = "check_topology", conflicts_with = "roce_ring")]
+        roce_chain: bool,
+        /// Check CPU proxy routes instead of the default hardware hairpin routes.
+        #[arg(long, requires = "check_topology")]
+        roce_proxy: bool,
+        /// Restrict planned rails to subnets every rank holds (switch-only).
+        #[arg(long)]
+        roce_switch_only: bool,
+        /// Store the proposed `--roce-ring` node order back into the cluster definition.
+        #[arg(long, requires = "roce_ring")]
+        write: bool,
+    },
+    /// Run `ignition export` on rank zero and `ignition join` on peer nodes through agents.
+    Prepare {
+        /// Recipe alias, repository id, or checkpoint directory passed to `ignition export`.
+        #[arg(value_name = "RECIPE")]
+        recipe: String,
+        #[arg(long, value_name = "NAME")]
+        cluster: Option<String>,
+        /// GPU index used on each preparation host (passed as `--gpus` on rank 0, `--gpu` on peers).
+        #[arg(long, value_name = "INDEX")]
+        gpu: Option<u32>,
+        /// Rendezvous TCP port bound on rank zero for multi-node preparation [default: 29600].
+        #[arg(long, value_name = "PORT", default_value_t = DEFAULT_PREPARE_RENDEZVOUS_PORT)]
+        rendezvous_port: u16,
+        /// Additional options forwarded verbatim to `ignition export` on rank zero.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "EXPORT_OPTION")]
+        export_options: Vec<String>,
+    },
+    /// Reconcile saved `[[group]]` definitions in the orbit file against running agent groups.
+    Apply {
+        /// Print the stop/start/placement plan without modifying any running groups.
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -776,6 +837,10 @@ pub struct OrbitRun {
     #[arg(long, help_heading = "Multi-host options")]
     pub roce_proxy: bool,
 
+    /// Select hardware hairpinning for the explicit or saved ring or chain.
+    #[arg(long, conflicts_with = "roce_proxy", help_heading = "Multi-host options")]
+    pub roce_hairpin: bool,
+
     /// IP address for rank zero's HTTP server [default: saved group or 127.0.0.1].
     #[arg(long, value_name = "ADDR", help_heading = "Serving options")]
     pub host: Option<IpAddr>,
@@ -915,7 +980,7 @@ impl OrbitRun {
             roce_ring: self.roce_ring,
             roce_chain: self.roce_chain,
             roce_proxy: self.roce_proxy,
-            roce_hairpin: false,
+            roce_hairpin: self.roce_hairpin,
             rendezvous: None,
             rank: None,
             hosts: Vec::new(),
@@ -952,7 +1017,7 @@ pub enum TrustCommand {
     },
 }
 
-#[derive(Debug, Args)]
+#[derive(Clone, Debug, Args)]
 #[command(
     args_override_self = true,
     after_help = "Examples:\n  flare run model.safetensors --gpus 0 --host 127.0.0.1 --port 8000\n  flare run model.safetensors --embedding-table-storage ram --mtp-draft-tokens 3\n\nConcurrency and draft limits must fit the core's prepared capacities.\nOmitted options use host configuration, then core defaults."
@@ -1409,6 +1474,88 @@ impl std::ops::Deref for Run {
 }
 
 impl Run {
+    /// Default `Run` arguments used by `flare orbit apply` when resolving saved group cores.
+    pub fn orbit_defaults() -> Self {
+        Self {
+            core: None,
+            host: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            port: 8000,
+            served_model_name: None,
+            no_advertise: false,
+            roce_ring: false,
+            roce_chain: false,
+            roce_proxy: false,
+            roce_hairpin: false,
+            rendezvous: None,
+            rank: None,
+            hosts: Vec::new(),
+            agents_file: None,
+            controller_key: None,
+            transfer_streams: None,
+            stage_only: false,
+            prestaged: false,
+            api_key_file: None,
+            scheduler_policy: "balanced".to_owned(),
+            scheduler_terminal_value: None,
+            scheduler_terminal_age_price: None,
+            scheduler_checkpoint_extra_work_fraction: None,
+            bypass_performance_check: false,
+            wake_on_request: false,
+            no_wake_on_request: false,
+            sleep_on_idle: None,
+            sleep_on_idle_level: None,
+            serving: ServingOptions {
+                deployment: None,
+                publisher_keys: Vec::new(),
+                verify_weights: false,
+                dangerously_approve_key: None,
+                dangerously_accept_publisher: None,
+                trust_store: None,
+                hub: HubOptions {
+                    revision: None,
+                    filename: None,
+                    cache_dir: None,
+                    token_file: None,
+                    offline: false,
+                    tensor_parallel: Vec::new(),
+                    rank: None,
+                    core_cache: None,
+                    hub_cache: None,
+                },
+                gpus: Vec::new(),
+                kv_cache_limit: KvCacheLimit::Memory,
+                kv_cache_extend: None,
+                memory_limit: None,
+                pool_vram: None,
+                pool_ram: None,
+                roce_switch_only: false,
+                roce: Selection::default(),
+                max_concurrency: None,
+                embedding_table_storage: None,
+                embedding_table_cache_size: None,
+                embedding_table_resident_scales: false,
+                no_embedding_table_resident_scales: false,
+                no_embedding_table_prefetch: false,
+                embedding_table_workers: None,
+                mtp_draft_tokens: None,
+                mtp_verification_token_budget: None,
+                mtp_max_verification_token_budget: None,
+                mtp_adaptive_verification: false,
+                no_mtp_adaptive_verification: false,
+                mtp_adaptive_verification_alpha: None,
+                lossless_kv_compression: None,
+                prefix_cache_memory: None,
+                prefix_cache_background_batch_bytes: None,
+                prefix_cache_disk: None,
+                prefix_cache_disk_limit: None,
+                prefix_cache_drain_on_shutdown: None,
+                prefix_cache_max_age: None,
+                prefix_cache_pool: None,
+                prefix_cache_pool_ca: None,
+            },
+        }
+    }
+
     pub fn bind_address(&self) -> SocketAddr {
         SocketAddr::new(self.host, self.port)
     }
@@ -3445,6 +3592,114 @@ mod cache_cli_tests {
         };
         assert_eq!(cluster.as_deref(), Some("prod"));
         assert_eq!(group.as_deref(), Some("qwen-tp4"));
+    }
+
+    #[test]
+    fn orbit_phase2_commands_and_agent_no_mdns_parse_cleanly() {
+        assert!(matches!(
+            Cli::parse_from(["flare", "agent", "--no-mdns"]).command,
+            Command::Agent(AgentArgs { no_mdns: true, .. })
+        ));
+        assert!(matches!(
+            Cli::parse_from(["flare", "agent", "install", "--no-mdns"]).command,
+            Command::Agent(AgentArgs {
+                command: Some(AgentCommand::Install { no_mdns: true, .. }),
+                ..
+            })
+        ));
+        assert!(matches!(
+            Cli::parse_from(["flare", "orbit", "discover", "--timeout", "5"]).command,
+            Command::Orbit(OrbitArgs {
+                command: OrbitCommand::Discover { timeout: 5 },
+                ..
+            })
+        ));
+        assert!(matches!(
+            Cli::parse_from([
+                "flare",
+                "orbit",
+                "check",
+                "--cluster",
+                "sparks",
+                "--roce-ring",
+                "--write",
+            ])
+            .command,
+            Command::Orbit(OrbitArgs {
+                command: OrbitCommand::Check {
+                    cluster: Some(ref c),
+                    roce_ring: true,
+                    write: true,
+                    ..
+                },
+                ..
+            }) if c == "sparks"
+        ));
+        assert!(Cli::try_parse_from(["flare", "orbit", "check", "--roce-proxy"]).is_err());
+        for topology in ["--roce-ring", "--roce-chain"] {
+            let parsed = Cli::parse_from(["flare", "orbit", "check", topology, "--roce-proxy"]);
+            assert!(matches!(parsed.command, Command::Orbit(OrbitArgs {
+                command: OrbitCommand::Check { roce_proxy: true, .. }, ..
+            })));
+        }
+        // --write requires --roce-ring.
+        assert!(Cli::try_parse_from(["flare", "orbit", "check", "--write"]).is_err());
+        // --roce-ring and --roce-chain conflict.
+        assert!(
+            Cli::try_parse_from([
+                "flare",
+                "orbit",
+                "check",
+                "--roce-ring",
+                "--roce-chain",
+            ])
+            .is_err()
+        );
+        assert!(matches!(
+            Cli::parse_from([
+                "flare",
+                "orbit",
+                "prepare",
+                "qwen3.8-27b",
+                "--cluster",
+                "sparks",
+                "--gpu",
+                "0",
+                "--",
+                "--autotune-effort",
+                "off",
+            ])
+            .command,
+            Command::Orbit(OrbitArgs {
+                command: OrbitCommand::Prepare {
+                    ref recipe,
+                    cluster: Some(ref c),
+                    gpu: Some(0),
+                    ref export_options,
+                    ..
+                },
+                ..
+            }) if recipe == "qwen3.8-27b"
+                && c == "sparks"
+                && export_options == &["--autotune-effort", "off"]
+        ));
+        assert!(matches!(
+            Cli::parse_from(["flare", "orbit", "apply", "--dry-run"]).command,
+            Command::Orbit(OrbitArgs {
+                command: OrbitCommand::Apply { dry_run: true },
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn run_orbit_defaults_matches_clap_parsed_defaults() {
+        let mut parsed = match Cli::parse_from(["flare", "run", "placeholder"]).command {
+            Command::Run(run) => *run,
+            other => panic!("unexpected command: {other:?}"),
+        };
+        parsed.core = None;
+        assert_eq!(format!("{:?}", Run::orbit_defaults()), format!("{parsed:?}"));
     }
 
     #[test]

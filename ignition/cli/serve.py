@@ -619,7 +619,7 @@ def _export_hosts(args):
     rendezvous = HostRendezvous(args.rendezvous, args.ranks, identity=source_identity(),
                                 topology=local_topology(local[0]),
                                 checkpoint_fabric=_checkpoint_fabric(args),
-                                checkpoint_token_file=configuration.get("preparation.checkpoint_token_file").value,
+                                checkpoint_token_file=(str(args.checkpoint_token_file) if getattr(args, "checkpoint_token_file", None) is not None else configuration.get("preparation.checkpoint_token_file").value),
                                 b12x_environment=model.recipe.b12x_environment)
     with phase(progress, "Wait for tensor-parallel hosts") as stage:
         topologies = rendezvous.accept(report=stage.update)
@@ -842,7 +842,7 @@ def debug_serve(args) -> int:
         rendezvous = HostRendezvous(args.rendezvous, args.ranks, identity=source_identity(),
                                     topology=local_topology(local[0]),
                                     checkpoint_fabric=_checkpoint_fabric(args),
-                                    checkpoint_token_file=configuration.get("preparation.checkpoint_token_file").value,
+                                    checkpoint_token_file=(str(args.checkpoint_token_file) if getattr(args, "checkpoint_token_file", None) is not None else configuration.get("preparation.checkpoint_token_file").value),
                                     b12x_environment=model.recipe.b12x_environment)
         with phase(progress, "Wait for tensor-parallel hosts") as stage:
             topologies = rendezvous.accept(report=stage.update)
@@ -986,5 +986,5 @@ def join(args) -> int:
                export_staging=configuration.directory("export_staging"), identity=identity,
                core_cache=configuration.directory("core_cache"),
                kernel_cache=configuration.directory("kernel_cache"),
-               checkpoint_token_file=configuration.get("preparation.checkpoint_token_file").value)
+               checkpoint_token_file=(str(args.checkpoint_token_file) if getattr(args, "checkpoint_token_file", None) is not None else configuration.get("preparation.checkpoint_token_file").value))
     return 0
