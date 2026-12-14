@@ -381,18 +381,19 @@ fn responses_messages(body: &Value, allow_empty_input: bool) -> Result<(Option<S
                 )
             }
             "reasoning" => {
-                let source = item
-                    .get("content")
-                    .and_then(Value::as_array)
-                    .filter(|v| !v.is_empty())
-                    .or_else(|| item.get("summary").and_then(Value::as_array));
                 let mut parts = vec![];
-                if let Some(source) = source {
+                for key in ["content", "summary"] {
+                    let Some(source) = item.get(key).and_then(Value::as_array) else {
+                        continue;
+                    };
                     for part in source {
                         let text = field(part, "text")?;
                         if !text.is_empty() {
                             parts.push(Part::Reasoning(text.into()));
                         }
+                    }
+                    if !parts.is_empty() {
+                        break;
                     }
                 }
                 if parts.is_empty() && present(&item, "encrypted_content") {

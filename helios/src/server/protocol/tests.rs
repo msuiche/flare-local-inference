@@ -900,6 +900,28 @@ fn response_history_retains_reasoning_calls_results_and_namespaces() {
     assert_eq!(native[1]["tool_call_id"], "c");
 }
 #[test]
+fn responses_history_uses_summary_only_when_reasoning_text_is_empty() {
+    for (text, expected) in [("", "Check café hours"), ("Read the sign", "Read the sign")] {
+        let req = request(
+            Protocol::Responses,
+            json!({"input": [
+                {"role":"user", "content":"When does the café open?"},
+                {"type":"reasoning",
+                 "content":[{"type":"reasoning_text", "text":""}, {"type":"reasoning_text", "text":text}],
+                 "summary":[{"type":"summary_text", "text":"Check café hours"}]},
+                {"role":"assistant", "content":"At nine."},
+                {"role":"user", "content":"And on Sundays?"}
+            ]}),
+        );
+        let Input::Conversation(messages) = req.input else {
+            panic!()
+        };
+        let native = template_messages(&messages, ToolChoice::Auto, &[], true).unwrap();
+        assert_eq!(native[1]["reasoning_content"], expected);
+        assert_eq!(native[1]["content"], "At nine.");
+    }
+}
+#[test]
 fn messages_accept_webp_image_sources() {
     let req = request(
         Protocol::Messages,
