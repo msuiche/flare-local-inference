@@ -1257,7 +1257,7 @@ fn collect_async_transfer_health(
     checks
 }
 
-fn apply_sleep_undrained_shutdown(
+pub(super) fn apply_sleep_undrained_shutdown(
     shutdown: &mut Shutdown,
     controller: Option<&Arc<dyn crate::execution::SleepController>>,
 ) {
@@ -1287,7 +1287,7 @@ pub(super) fn check_async_transfers_health(metrics: &super::metrics::Metrics) ->
 /// While the runtime is in VMM sleep or a sleep/wake transition, `AsyncTransfer` channels may
 /// intentionally be `Draining` or `Idle`. Still fail health immediately if any channel latched
 /// a fatal fault or entered `Stopped` / `FailedDrain`.
-fn check_async_transfers_fatal_only(metrics: &super::metrics::Metrics) -> Result<()> {
+pub(super) fn check_async_transfers_fatal_only(metrics: &super::metrics::Metrics) -> Result<()> {
     for health in &metrics.async_transfer_health {
         health.check_allowing_paused()?;
     }

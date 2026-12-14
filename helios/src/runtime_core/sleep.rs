@@ -3393,4 +3393,376 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
             let _ = (driver.context_destroy)(context);
         }
     }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn live_cuda_vmm_pure_diffusion_runtime_sleep_wake_roundtrip() {
+        use crate::runtime_core::driver::{Access, CU_DEVICE_ATTRIBUTE_INTEGRATED, MemsetParams};
+        use crate::scheduler::DiffusionPolicyConfig;
+        use crate::server::diffusion_runtime::{
+            DiffusionEvent, DiffusionRequest, DiffusionRuntime,
+            tests::{MockDiffusionExecutor, test_diffusion_manifest_and_config},
+        };
+        use std::collections::BTreeMap;
+
+        if std::env::var_os("FLARE_RUN_CUDA_TESTS").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            return;
+        }
+
+        struct CudaSleepTestGuard {
+            driver: Arc<Driver>,
+            context: Handle,
+            stream: Handle,
+            graph_exec: Handle,
+            vmm: Option<Arc<Mutex<RankVmmState>>>,
+            weights_va: u64,
+            weights_bytes: usize,
+            checked: bool,
+        }
+
+        impl CudaSleepTestGuard {
+            fn cleanup_checked(&mut self) -> Result<()> {
+                self.checked = true;
+                unsafe {
+                    self.driver
+                        .check("cuCtxSetCurrent(cleanup)", (self.driver.context_set)(self.context))?;
+                    let undrained = self
+                        .vmm
+                        .as_ref()
+                        .is_some_and(|v| v.lock().unwrap().undrained_wake_work);
+                    if !undrained {
+                        if let Some(vmm) = self.vmm.take() {
+                            let remaining = vmm.lock().unwrap().take_teardown_mappings();
+                            for (addr, len) in remaining {
+                                self.driver
+                                    .check("cuMemUnmap(cleanup)", (self.driver.unmap)(addr, len))?;
+                            }
+                        }
+                        if self.weights_va != 0 {
+                            self.driver.check(
+                                "cuMemAddressFree(cleanup)",
+                                (self.driver.release_address)(self.weights_va, self.weights_bytes),
+                            )?;
+                            self.weights_va = 0;
+                        }
+                    }
+                    if !self.graph_exec.is_null() {
+                        self.driver.check(
+                            "cuGraphExecDestroy(cleanup)",
+                            (self.driver.executable_destroy)(self.graph_exec),
+                        )?;
+                        self.graph_exec = null_mut();
+                    }
+                    if !self.stream.is_null() {
+                        self.driver.check(
+                            "cuStreamDestroy(cleanup)",
+                            (self.driver.stream_destroy)(self.stream),
+                        )?;
+                        self.stream = null_mut();
+                    }
+                    if !self.context.is_null() {
+                        self.driver.check(
+                            "cuCtxDestroy(cleanup)",
+                            (self.driver.context_destroy)(self.context),
+                        )?;
+                        self.context = null_mut();
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        impl Drop for CudaSleepTestGuard {
+            fn drop(&mut self) {
+                if self.checked {
+                    return;
+                }
+                let _ = self.cleanup_checked();
+            }
+        }
+
+        let driver = Arc::new(Driver::load().expect("load CUDA driver"));
+        let mut device = 0i32;
+        let mut context = null_mut();
+        let mut stream = null_mut();
+        let mut integrated_attr = 0i32;
+        unsafe {
+            driver.check("cuInit", (driver.init)(0)).unwrap();
+            driver.check("cuDeviceGet", (driver.device)(&mut device, 0)).unwrap();
+            driver
+                .check(
+                    "cuDeviceGetAttribute(INTEGRATED)",
+                    (driver.device_attribute)(
+                        &mut integrated_attr,
+                        CU_DEVICE_ATTRIBUTE_INTEGRATED,
+                        device,
+                    ),
+                )
+                .unwrap();
+            driver
+                .check("cuCtxCreate_v2", (driver.context_create)(&mut context, 0, device))
+                .unwrap();
+            driver
+                .check("cuStreamCreate", (driver.stream_create)(&mut stream, 0))
+                .unwrap();
+        }
+        let mut guard = CudaSleepTestGuard {
+            driver: Arc::clone(&driver),
+            context,
+            stream,
+            graph_exec: null_mut(),
+            vmm: None,
+            weights_va: 0,
+            weights_bytes: 0,
+            checked: false,
+        };
+
+        let integrated = integrated_attr != 0;
+        let props = AllocationProperties {
+            kind: 1,
+            handles: 0,
+            location: Location { kind: 1, device },
+            windows: null_mut(),
+            flags: [0; 8],
+        };
+        let mut gran = 0usize;
+        unsafe {
+            driver
+                .check(
+                    "cuMemGetAllocationGranularity",
+                    (driver.granularity)(&mut gran, &props, 1),
+                )
+                .unwrap();
+        }
+        let weights_bytes = gran.max(2 << 20);
+        let access = Access {
+            location: Location { kind: 1, device },
+            flags: 3,
+        };
+        let mut weights_va = 0u64;
+        unsafe {
+            driver
+                .check(
+                    "cuMemAddressReserve",
+                    (driver.reserve)(&mut weights_va, weights_bytes, gran, 0, 0),
+                )
+                .unwrap();
+            guard.weights_va = weights_va;
+            guard.weights_bytes = weights_bytes;
+            let mut physical = 0u64;
+            driver
+                .check(
+                    "cuMemCreate",
+                    (driver.physical_create)(&mut physical, weights_bytes, &props, 0),
+                )
+                .unwrap();
+            let mapped = (driver.map)(weights_va, weights_bytes, 0, physical, 0);
+            (driver.physical_release)(physical);
+            driver.check("cuMemMap", mapped).unwrap();
+            driver
+                .check(
+                    "cuMemSetAccess",
+                    (driver.access)(weights_va, weights_bytes, &access, 1),
+                )
+                .unwrap();
+        }
+
+        // Capture a real CUDA graph executable targeting the tail of the fixed-VA allocation
+        // BEFORE sleep so post-wake replay proves zero-recapture execution at the same VA.
+        let marker_va = weights_va + (weights_bytes - 4096) as u64;
+        unsafe {
+            let mut graph = null_mut();
+            driver.check("cuGraphCreate", (driver.graph_create)(&mut graph, 0)).unwrap();
+            let mut node = null_mut();
+            let params = MemsetParams {
+                destination: marker_va,
+                pitch: 4096,
+                value: 0x5A,
+                element_size: 1,
+                width: 4096,
+                height: 1,
+            };
+            driver
+                .check(
+                    "cuGraphAddMemsetNode",
+                    (driver.graph_memset)(&mut node, graph, std::ptr::null(), 0, &params, context),
+                )
+                .unwrap();
+            let mut exec = null_mut();
+            driver
+                .check(
+                    "cuGraphInstantiateWithFlags",
+                    (driver.graph_instantiate)(&mut exec, graph, 0),
+                )
+                .unwrap();
+            let _ = (driver.graph_destroy)(graph);
+            guard.graph_exec = exec;
+        }
+
+        let expected_weights: Vec<u8> = (0..weights_bytes)
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 7)) & 0xff) as u8)
+            .collect();
+        unsafe {
+            driver
+                .check(
+                    "cuMemcpyHtoD_v2",
+                    (driver.upload)(weights_va, expected_weights.as_ptr().cast(), weights_bytes),
+                )
+                .unwrap();
+        }
+
+        let mut allocation_bases = HashMap::new();
+        allocation_bases.insert("weights".to_owned(), weights_va);
+        let mut active_mappings = HashMap::new();
+        active_mappings.insert("weights".to_owned(), vec![(weights_va, weights_bytes)]);
+        let vmm = Arc::new(Mutex::new(RankVmmState {
+            driver: Arc::clone(&driver),
+            context,
+            execution_context: context,
+            device,
+            rank: 0,
+            integrated,
+            multi_host: false,
+            peer_readers: HashMap::new(),
+            persistent_worker: None,
+            async_transfers: Vec::new(),
+            wake_tuning_graphs: Vec::new(),
+            has_non_vmm_device_allocations: false,
+            fixed_allocations: vec![FixedVmmAllocation {
+                name: "weights".into(),
+                address: weights_va,
+                nbytes: weights_bytes,
+                pinned: false,
+                preserve_in_level1: true,
+                zero_on_level2_wake: false,
+            }],
+            shared_cache: None,
+            allocation_bases,
+            reload_plan: None,
+            active_mappings,
+            sleeping_level: None,
+            poisoned: false,
+            undrained_wake_work: false,
+            reclaimed_bytes: 0,
+            kept_mapped_bytes: 0,
+            host_backup_bytes: 0,
+            host_backups: Vec::new(),
+            tuning_backups: Vec::new(),
+        }));
+        guard.vmm = Some(Arc::clone(&vmm));
+        let controller = ModelSleepController::new(vec![Arc::downgrade(&vmm)]);
+
+        let (manifest, config) = test_diffusion_manifest_and_config(Vec::new());
+        let exec_manifest = manifest.clone();
+        let runtime = DiffusionRuntime::start_with_executor(
+            &manifest,
+            config,
+            8,
+            32,
+            DiffusionPolicyConfig::default(),
+            move || {
+                Ok(MockDiffusionExecutor::new(
+                    exec_manifest,
+                    Arc::new(|w, h, seed| vec![(seed & 0xff) as u8; (w * h * 3) as usize]),
+                ))
+            },
+        )
+        .unwrap();
+        runtime.attach_sleep_controller(controller);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let run_one = |seed: u64| {
+            let mut gens = runtime
+                .generate(vec![DiffusionRequest {
+                    prompt_tokens: vec![1, 2, 3],
+                    prompt_positions: Vec::new(),
+                    vision_token_indices: Vec::new(),
+                    vision_images: Vec::new(),
+                    resolution_index: 0,
+                    total_steps: 2,
+                    seed,
+                    core_parameters: BTreeMap::new(),
+                }])
+                .unwrap();
+            rt.block_on(async {
+                while let Some(ev) = gens[0].events.recv().await {
+                    if let DiffusionEvent::Completed(img) = ev {
+                        return img.bytes;
+                    }
+                }
+                panic!("expected completed diffusion image");
+            })
+        };
+
+        assert_eq!(run_one(7), vec![7u8; 16 * 16 * 3]);
+
+        if integrated {
+            let err = runtime
+                .sleep(SleepLevel::Level1, std::time::Duration::from_secs(5))
+                .unwrap_err();
+            assert!(matches!(err, Error::Admission(AdmissionError::Feature(_))));
+        } else {
+            let sleep_report = runtime
+                .sleep(SleepLevel::Level1, std::time::Duration::from_secs(5))
+                .unwrap();
+            assert_eq!(sleep_report.level, 1);
+            assert_eq!(sleep_report.reclaimed_bytes, weights_bytes as u64);
+            assert_eq!(sleep_report.host_backup_bytes, weights_bytes as u64);
+            assert!(runtime.sleep_status().is_sleeping);
+
+            let wake_report = runtime.wake_up().unwrap();
+            assert_eq!(wake_report.restored_bytes, weights_bytes as u64);
+            assert!(!runtime.sleep_status().is_sleeping);
+
+            // Verify Level 1 host backup restored the exact fixed-VA weight bytes.
+            let mut actual_weights = vec![0u8; weights_bytes];
+            unsafe {
+                driver
+                    .check("cuCtxSetCurrent", (driver.context_set)(context))
+                    .unwrap();
+                driver
+                    .check(
+                        "cuMemcpyDtoH_v2",
+                        (driver.download)(
+                            actual_weights.as_mut_ptr().cast(),
+                            weights_va,
+                            weights_bytes,
+                        ),
+                    )
+                    .unwrap();
+            }
+            assert_eq!(actual_weights, expected_weights);
+
+            // Replay the EXACT pre-sleep CUDA graph executable without recapturing and verify
+            // it writes 0x5A into the remapped fixed-VA tail.
+            let mut marker_readback = vec![0u8; 4096];
+            unsafe {
+                driver
+                    .check(
+                        "cuGraphLaunch(post-wake)",
+                        (driver.graph_launch)(guard.graph_exec, stream),
+                    )
+                    .unwrap();
+                driver
+                    .check("cuStreamSynchronize(post-wake)", (driver.stream_sync)(stream))
+                    .unwrap();
+                driver
+                    .check(
+                        "cuMemcpyDtoH_v2(marker)",
+                        (driver.download)(marker_readback.as_mut_ptr().cast(), marker_va, 4096),
+                    )
+                    .unwrap();
+            }
+            assert_eq!(marker_readback, vec![0x5Au8; 4096]);
+            assert_eq!(run_one(9), vec![9u8; 16 * 16 * 3]);
+        }
+
+        let shutdown = runtime.close();
+        assert!(shutdown.drained);
+        assert!(shutdown.error.is_none());
+        guard.cleanup_checked().unwrap();
+    }
 }

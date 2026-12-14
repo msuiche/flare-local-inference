@@ -301,11 +301,12 @@
     scheduler/API and lifecycle tests, and the corresponding `designed, not
     implemented` marker in helios/model-contract.md is removed.
 
-[ ] Support zero-recapture VMM GPU sleep and wake (`/v1/sleep`, `/v1/wake_up`)
-    for pure-diffusion runtimes (`ServingRuntime::Diffusion`, currently
-    returning HTTP 400). Close when `DiffusionRuntime` drains in-flight steps
-    and coordinates `SleepController`, covered by CPU and Blackwell GPU
-    sleep/wake tests, and the limitation in docs/api.md is removed.
+[ ] Qualify zero-recapture VMM GPU sleep and wake (`/v1/sleep`, `/v1/wake_up`)
+    for pure-diffusion runtimes (`ServingRuntime::Diffusion`) against a full
+    exported pure-diffusion core on Blackwell GPU hardware. `DiffusionRuntime`
+    drain, `SleepController` coordination, CPU/HTTP lifecycle coverage,
+    `live_cuda_vmm_pure_diffusion_runtime_sleep_wake_roundtrip`, and
+    `docs/api.md` updates are in place.
 
 [x] Support cross-rank bulk output gathering and agreement for `OutputReadback`
     bindings with `rank_zero_only = false` on multi-rank deployments

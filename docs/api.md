@@ -642,12 +642,16 @@ without GPU submission unless prompt scoring is requested.
   classifier-free guidance (CFG) cores synthesize their unconditional baseline
   internally inside `DIFFUSION_ENCODE` while exposing guidance strength through
   declared `core_parameters` such as `guidance_scale`.
-- **Sleep and cache reset.** Multimodal omni cores (`ServingRuntime::Text`)
-  support `POST /v1/sleep`, `POST /v1/wake_up`, and `POST /v1/cache/reset`,
-  draining both active text and active diffusion requests before sleeping.
-  Pure-diffusion cores (`ServingRuntime::Diffusion`) do not currently implement
-  VMM GPU sleep or prefix-cache reset and return HTTP 400 on `/v1/sleep`,
-  `/v1/wake_up`, and `/v1/cache/reset`.
+- **Sleep and cache reset.** Both multimodal omni cores (`ServingRuntime::Text`)
+  and pure-diffusion cores (`ServingRuntime::Diffusion`) support `POST /v1/sleep`
+  and `POST /v1/wake_up`, draining in-flight diffusion steps and image
+  preprocessing before releasing VMM physical backing. When no VMM sleep
+  controller is attached, `POST /v1/sleep` returns HTTP 400 on both runtimes,
+  `POST /v1/wake_up` returns HTTP 400 on `ServingRuntime::Diffusion` and is an
+  idempotent HTTP 200 no-op (`restored_bytes: 0`) on `ServingRuntime::Text`,
+  and `GET /v1/sleep` remains a status query. `POST /v1/cache/reset` is
+  supported on multimodal omni cores and returns HTTP 400 on pure-diffusion
+  cores because they do not allocate a prefix KV cache.
 - **Scheduler policy.** Configuring `--scheduler-policy throughput` selects
   both `PolicyConfig::throughput()` for autoregressive text and
   `DiffusionPolicyConfig::throughput()` for iterative diffusion.

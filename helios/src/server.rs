@@ -8,7 +8,7 @@
 
 mod config;
 mod dashboard;
-mod diffusion_runtime;
+pub(crate) mod diffusion_runtime;
 mod http;
 mod images;
 mod inference;
@@ -273,22 +273,23 @@ impl ServingRuntime {
     }
 
     fn attach_sleep_controller(&self, controller: Arc<dyn SleepController>) {
-        if let Self::Text { model, .. } = self {
-            model.attach_sleep_controller(controller);
+        match self {
+            Self::Text { model, .. } => model.attach_sleep_controller(controller),
+            Self::Diffusion(diffusion) => diffusion.attach_sleep_controller(controller),
         }
     }
 
     fn sleep_status(&self) -> SleepStatus {
         match self {
             Self::Text { model, .. } => model.sleep_status(),
-            Self::Diffusion(_) => SleepStatus::default(),
+            Self::Diffusion(diffusion) => diffusion.sleep_status(),
         }
     }
 
     fn sleep_or_transitioning(&self) -> bool {
         match self {
             Self::Text { model, .. } => model.sleep_or_transitioning(),
-            Self::Diffusion(_) => false,
+            Self::Diffusion(diffusion) => diffusion.sleep_or_transitioning(),
         }
     }
 
@@ -309,30 +310,36 @@ impl ServingRuntime {
     fn validate_sleep(&self, level: SleepLevel) -> Result<()> {
         match self {
             Self::Text { model, .. } => model.validate_sleep(level),
-            Self::Diffusion(_) => Err(Error::admission(
-                AdmissionError::Feature,
-                "VMM GPU sleep is not configured for this runtime",
-            )),
+            Self::Diffusion(diffusion) => diffusion.validate_sleep(level),
         }
     }
 
     fn sleep(&self, level: SleepLevel, timeout: Duration) -> Result<SleepReport> {
         match self {
             Self::Text { model, .. } => model.sleep(level, timeout),
-            Self::Diffusion(_) => Err(Error::admission(
-                AdmissionError::Feature,
-                "VMM GPU sleep is not configured for this runtime",
-            )),
+            Self::Diffusion(diffusion) => diffusion.sleep(level, timeout),
+        }
+    }
+
+    fn validate_wake(&self) -> Result<()> {
+        match self {
+            Self::Text { model, .. } => {
+                if !model.healthy() {
+                    return Err(Error::admission(
+                        AdmissionError::Unavailable,
+                        "prepared model runtime is unavailable",
+                    ));
+                }
+                Ok(())
+            }
+            Self::Diffusion(diffusion) => diffusion.validate_wake(),
         }
     }
 
     fn wake_up(&self) -> Result<WakeReport> {
         match self {
             Self::Text { model, .. } => model.wake_up(),
-            Self::Diffusion(_) => Err(Error::admission(
-                AdmissionError::Feature,
-                "VMM GPU sleep is not configured for this runtime",
-            )),
+            Self::Diffusion(diffusion) => diffusion.wake_up(),
         }
     }
 
@@ -1263,11 +1270,14 @@ async fn wake_up_handler(
     let wake_state = state.clone();
     let result = tokio::spawn(async move {
         let _admin = wake_state.admin_lock.clone().lock_owned().await;
-        if *wake_state.shutdown_tx.borrow() || !wake_state.runtime.healthy() {
+        if *wake_state.shutdown_tx.borrow() {
             return Err((
                 StatusCode::SERVICE_UNAVAILABLE,
                 "prepared model runtime is unavailable".to_owned(),
             ));
+        }
+        if let Err(err) = wake_state.runtime.validate_wake() {
+            return Err((status(&err), err.to_string()));
         }
         let started = Instant::now();
         execute_wake_locked(&wake_state)

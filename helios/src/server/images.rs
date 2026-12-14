@@ -6662,4 +6662,495 @@ mod tests {
         assert!(shutdown.drained);
         assert!(shutdown.error.is_none());
     }
+
+    #[tokio::test]
+    async fn pure_diffusion_http_sleep_drains_active_generation_and_resumes_after_wake() {
+        use crate::execution::{SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeOutcome};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        struct MockPureDiffusionSleep {
+            status: Mutex<SleepStatus>,
+        }
+        impl SleepController for MockPureDiffusionSleep {
+            fn validate(&self, _level: SleepLevel) -> Result<()> {
+                Ok(())
+            }
+            fn sleep(&self, level: SleepLevel) -> Result<SleepOutcome> {
+                let host_backup_bytes = if level == SleepLevel::Level1 { 1 << 30 } else { 0 };
+                let outcome = SleepOutcome {
+                    level: level.as_u8(),
+                    reclaimed_bytes: 2 << 30,
+                    kept_mapped_bytes: 1 << 20,
+                    host_backup_bytes,
+                };
+                *self.status.lock().unwrap() = SleepStatus {
+                    is_sleeping: true,
+                    level: Some(level.as_u8()),
+                    reclaimed_bytes: outcome.reclaimed_bytes,
+                    kept_mapped_bytes: outcome.kept_mapped_bytes,
+                    host_backup_bytes: outcome.host_backup_bytes,
+                };
+                Ok(outcome)
+            }
+            fn wake(&self) -> Result<WakeOutcome> {
+                *self.status.lock().unwrap() = SleepStatus::default();
+                Ok(WakeOutcome {
+                    restored_bytes: 2 << 30,
+                })
+            }
+            fn status(&self) -> SleepStatus {
+                *self.status.lock().unwrap()
+            }
+        }
+
+        let (manifest, config) = test_diffusion_manifest_and_config(Vec::new());
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let recorded_exec = recorded.clone();
+        let denoise_gate = Arc::new(AtomicBool::new(false));
+        let denoise_gate_exec = denoise_gate.clone();
+        let exec_manifest = manifest.clone();
+
+        let runtime = Arc::new(
+            DiffusionRuntime::start_with_executor(
+                &manifest,
+                config,
+                8,
+                32,
+                DiffusionPolicyConfig::default(),
+                move || {
+                    let mut exec =
+                        MockDiffusionExecutor::new(exec_manifest, Arc::new(pattern_rgb));
+                    exec.recorded = recorded_exec;
+                    exec.hold_gates
+                        .insert(GraphKind::DiffusionDenoise, denoise_gate_exec);
+                    Ok(exec)
+                },
+            )
+            .unwrap(),
+        );
+        runtime.attach_sleep_controller(Arc::new(MockPureDiffusionSleep {
+            status: Mutex::new(SleepStatus::default()),
+        }));
+
+        let frontend = Arc::new(raw_text_frontend());
+        let response_model = runtime.config().model_id.clone();
+        let capabilities = Arc::new(runtime.capabilities().clone());
+        let state = Arc::new(HttpState {
+            first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
+            log_to_stderr: false,
+            runtime: ServingRuntime::Diffusion(runtime.clone()),
+            capabilities,
+            frontend,
+            images: None,
+            frontend_slots: Arc::new(Semaphore::new(2)),
+            ingress_slots: Arc::new(Semaphore::new(8)),
+            max_body_bytes: 1024 * 1024,
+            frontend_capacity: 2,
+            ingress_capacity: 8,
+            run: crate::server::run_id(),
+            ids: Default::default(),
+            api_key: None,
+            thinking_token_budget: None,
+            context_hint: String::new(),
+            capacity_hint: String::new(),
+            response_model,
+            started: Instant::now(),
+            generated: Default::default(),
+            accepting: Mutex::new(true),
+            sleep_paused_admission: AtomicBool::new(false),
+            sleep_on_idle: None,
+            sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+            wake_on_request: false,
+            last_activity_ms: std::sync::atomic::AtomicU64::new(0),
+            shutdown_tx: watch::channel(false).0,
+            admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_wake: Mutex::new(None),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = router(state.clone(), &[], 1024 * 1024);
+        let serving = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (health_status, _, health_bytes) = send_json(addr, "GET", "/health", None).await;
+        assert_eq!(health_status, StatusCode::OK);
+        let health_json: Value = serde_json::from_slice(&health_bytes).unwrap();
+        assert_eq!(health_json["status"], "ok");
+
+        // Start an image generation that blocks inside DiffusionDenoise.
+        let active_img = tokio::spawn(async move {
+            send_json(
+                addr,
+                "POST",
+                "/v1/images/generations",
+                Some(json!({
+                    "prompt": "aurora",
+                    "size": "16x16",
+                    "num_inference_steps": 2,
+                    "seed": 11
+                })),
+            )
+            .await
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if recorded
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.kind == GraphKind::DiffusionDenoise)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.kind == GraphKind::DiffusionDenoise));
+
+        // Issue POST /v1/sleep while DiffusionDenoise is held in flight.
+        let sleep_req = tokio::spawn(async move {
+            send_json(addr, "POST", "/v1/sleep", Some(json!({ "level": 1 }))).await
+        });
+
+        // Wait until sleep pauses HTTP admission so new image requests get HTTP 503.
+        let pause_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < pause_deadline {
+            if !*state.accepting.lock().unwrap() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!*state.accepting.lock().unwrap());
+        assert!(!runtime.sleep_status().is_sleeping);
+        let (paused_status, _, _) = send_json(
+            addr,
+            "POST",
+            "/v1/images/generations",
+            Some(json!({ "prompt": "blocked", "size": "16x16" })),
+        )
+        .await;
+        assert_eq!(paused_status, StatusCode::SERVICE_UNAVAILABLE);
+
+        // Release held DiffusionDenoise so active generation finishes and sleep completes.
+        denoise_gate.store(true, Ordering::Release);
+        let (img_status, _, img_bytes) = active_img.await.unwrap();
+        assert_eq!(
+            img_status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&img_bytes)
+        );
+        let (sleep_status, _, sleep_bytes) = sleep_req.await.unwrap();
+        assert_eq!(
+            sleep_status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&sleep_bytes)
+        );
+        let sleep_json: Value = serde_json::from_slice(&sleep_bytes).unwrap();
+        assert_eq!(sleep_json["is_sleeping"], true);
+        assert_eq!(sleep_json["level"], 1);
+        assert_eq!(sleep_json["reclaimed_bytes"], 2u64 << 30);
+        assert_eq!(sleep_json["evicted_checkpoints"], 0);
+        assert_eq!(sleep_json["evicted_pages"], 0);
+
+        // GET /v1/sleep and GET /health reflect sleeping state; POST /v1/cache/reset stays 400.
+        let (status_code, _, status_bytes) = send_json(addr, "GET", "/v1/sleep", None).await;
+        assert_eq!(status_code, StatusCode::OK);
+        let status_json: Value = serde_json::from_slice(&status_bytes).unwrap();
+        assert_eq!(status_json["is_sleeping"], true);
+        assert_eq!(status_json["level"], 1);
+
+        let (health_sleep_status, _, health_sleep_bytes) =
+            send_json(addr, "GET", "/health", None).await;
+        assert_eq!(health_sleep_status, StatusCode::OK);
+        let health_sleep_json: Value = serde_json::from_slice(&health_sleep_bytes).unwrap();
+        assert_eq!(health_sleep_json["status"], "sleeping");
+        assert_eq!(health_sleep_json["level"], 1);
+
+        let (reset_status, _, _) = send_json(addr, "POST", "/v1/cache/reset", None).await;
+        assert_eq!(reset_status, StatusCode::BAD_REQUEST);
+
+        // Downgrade Level 1 -> Level 2 works; Level 2 -> Level 1 returns 400.
+        let (l2_status, _, l2_bytes) =
+            send_json(addr, "POST", "/v1/sleep", Some(json!({ "level": 2 }))).await;
+        assert_eq!(l2_status, StatusCode::OK);
+        let l2_json: Value = serde_json::from_slice(&l2_bytes).unwrap();
+        assert_eq!(l2_json["level"], 2);
+        let (l1_status, _, _) =
+            send_json(addr, "POST", "/v1/sleep", Some(json!({ "level": 1 }))).await;
+        assert_eq!(l1_status, StatusCode::BAD_REQUEST);
+
+        // Wake up and verify normal image generation resumes.
+        let (wake_status, _, wake_bytes) = send_json(addr, "POST", "/v1/wake_up", None).await;
+        assert_eq!(
+            wake_status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&wake_bytes)
+        );
+        let wake_json: Value = serde_json::from_slice(&wake_bytes).unwrap();
+        assert_eq!(wake_json["is_sleeping"], false);
+        assert_eq!(wake_json["restored_bytes"], 2u64 << 30);
+
+        let (after_status, _, after_bytes) = send_json(
+            addr,
+            "POST",
+            "/v1/images/generations",
+            Some(json!({
+                "prompt": "sunrise",
+                "size": "16x16",
+                "num_inference_steps": 2,
+                "seed": 22
+            })),
+        )
+        .await;
+        assert_eq!(
+            after_status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&after_bytes)
+        );
+
+        serving.abort();
+        let shutdown = runtime.close();
+        assert!(shutdown.drained);
+        assert!(shutdown.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn pure_diffusion_http_sleep_drain_timeout_restores_admission() {
+        use crate::execution::{SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeOutcome};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        struct NoopSleep;
+        impl SleepController for NoopSleep {
+            fn validate(&self, _level: SleepLevel) -> Result<()> {
+                Ok(())
+            }
+            fn sleep(&self, level: SleepLevel) -> Result<SleepOutcome> {
+                Ok(SleepOutcome {
+                    level: level.as_u8(),
+                    reclaimed_bytes: 0,
+                    kept_mapped_bytes: 0,
+                    host_backup_bytes: 0,
+                })
+            }
+            fn wake(&self) -> Result<WakeOutcome> {
+                Ok(WakeOutcome { restored_bytes: 0 })
+            }
+            fn status(&self) -> SleepStatus {
+                SleepStatus::default()
+            }
+        }
+
+        let (manifest, config) = test_diffusion_manifest_and_config(Vec::new());
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let recorded_exec = recorded.clone();
+        let denoise_gate = Arc::new(AtomicBool::new(false));
+        let denoise_gate_exec = denoise_gate.clone();
+        let exec_manifest = manifest.clone();
+
+        let runtime = Arc::new(
+            DiffusionRuntime::start_with_executor(
+                &manifest,
+                config,
+                8,
+                32,
+                DiffusionPolicyConfig::default(),
+                move || {
+                    let mut exec =
+                        MockDiffusionExecutor::new(exec_manifest, Arc::new(pattern_rgb));
+                    exec.recorded = recorded_exec;
+                    exec.hold_gates
+                        .insert(GraphKind::DiffusionDenoise, denoise_gate_exec);
+                    Ok(exec)
+                },
+            )
+            .unwrap(),
+        );
+        runtime.attach_sleep_controller(Arc::new(NoopSleep));
+
+        let frontend = Arc::new(raw_text_frontend());
+        let response_model = runtime.config().model_id.clone();
+        let capabilities = Arc::new(runtime.capabilities().clone());
+        let state = Arc::new(HttpState {
+            first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
+            log_to_stderr: false,
+            runtime: ServingRuntime::Diffusion(runtime.clone()),
+            capabilities,
+            frontend,
+            images: None,
+            frontend_slots: Arc::new(Semaphore::new(2)),
+            ingress_slots: Arc::new(Semaphore::new(8)),
+            max_body_bytes: 1024 * 1024,
+            frontend_capacity: 2,
+            ingress_capacity: 8,
+            run: crate::server::run_id(),
+            ids: Default::default(),
+            api_key: None,
+            thinking_token_budget: None,
+            context_hint: String::new(),
+            capacity_hint: String::new(),
+            response_model,
+            started: Instant::now(),
+            generated: Default::default(),
+            accepting: Mutex::new(true),
+            sleep_paused_admission: AtomicBool::new(false),
+            sleep_on_idle: None,
+            sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+            wake_on_request: false,
+            last_activity_ms: std::sync::atomic::AtomicU64::new(0),
+            shutdown_tx: watch::channel(false).0,
+            admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_wake: Mutex::new(None),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = router(state, &[], 1024 * 1024);
+        let serving = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let active_img = tokio::spawn(async move {
+            send_json(
+                addr,
+                "POST",
+                "/v1/images/generations",
+                Some(json!({
+                    "prompt": "held",
+                    "size": "16x16",
+                    "num_inference_steps": 2,
+                    "seed": 17
+                })),
+            )
+            .await
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if recorded
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.kind == GraphKind::DiffusionDenoise)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Sleep with a short 1s timeout hits 409 Conflict while DiffusionDenoise is held.
+        let (sleep_status, _, _) = send_json(
+            addr,
+            "POST",
+            "/v1/sleep?level=1&timeout_seconds=1",
+            None,
+        )
+        .await;
+        assert_eq!(sleep_status, StatusCode::CONFLICT);
+        assert!(!runtime.sleep_status().is_sleeping);
+
+        // Release gate -> original request finishes AND admission was restored for new requests.
+        denoise_gate.store(true, Ordering::Release);
+        let (orig_status, _, _) = active_img.await.unwrap();
+        assert_eq!(orig_status, StatusCode::OK);
+
+        let (next_status, _, next_bytes) = send_json(
+            addr,
+            "POST",
+            "/v1/images/generations",
+            Some(json!({
+                "prompt": "after-timeout",
+                "size": "16x16",
+                "num_inference_steps": 2,
+                "seed": 18
+            })),
+        )
+        .await;
+        assert_eq!(
+            next_status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&next_bytes)
+        );
+
+        // Hold a direct runtime.generate(...) request with HTTP ingress empty so
+        // POST /v1/sleep passes wait_for_ingress_drain and times out inside
+        // DiffusionRuntime::sleep(...), exercising AdmissionPauseGuard::reopen()
+        // end-to-end through HTTP.
+        recorded.lock().unwrap().clear();
+        denoise_gate.store(false, Ordering::Release);
+        let direct_req = crate::server::diffusion_runtime::DiffusionRequest {
+            prompt_tokens: vec![1, 2, 3],
+            prompt_positions: Vec::new(),
+            vision_token_indices: Vec::new(),
+            vision_images: Vec::new(),
+            resolution_index: 0,
+            total_steps: 2,
+            seed: 19,
+            core_parameters: std::collections::BTreeMap::new(),
+        };
+        let mut direct_gens = runtime.generate(vec![direct_req]).unwrap();
+        let direct_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < direct_deadline {
+            if recorded
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.kind == GraphKind::DiffusionDenoise)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let (rt_sleep_status, _, _) =
+            send_json(addr, "POST", "/v1/sleep?level=1&timeout_seconds=1", None).await;
+        assert_eq!(rt_sleep_status, StatusCode::CONFLICT);
+        assert!(!runtime.sleep_status().is_sleeping);
+        assert!(runtime.healthy());
+
+        denoise_gate.store(true, Ordering::Release);
+        let mut direct_done = false;
+        while let Some(ev) = direct_gens[0].events.recv().await {
+            if matches!(
+                ev,
+                crate::server::diffusion_runtime::DiffusionEvent::Completed(_)
+            ) {
+                direct_done = true;
+                break;
+            }
+        }
+        assert!(direct_done);
+
+        let (post_rt_status, _, post_rt_bytes) = send_json(
+            addr,
+            "POST",
+            "/v1/images/generations",
+            Some(json!({
+                "prompt": "after-runtime-timeout",
+                "size": "16x16",
+                "num_inference_steps": 2,
+                "seed": 20
+            })),
+        )
+        .await;
+        assert_eq!(
+            post_rt_status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&post_rt_bytes)
+        );
+
+        serving.abort();
+        let shutdown = runtime.close();
+        assert!(shutdown.drained);
+        assert!(shutdown.error.is_none());
+    }
 }
