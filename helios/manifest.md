@@ -258,14 +258,32 @@ contiguous device buffer distinct from reserved transport buffers and graph
 inputs, with `shape[0] == batch_capacity` and `nbytes` divisible by
 `batch_capacity`. Participating ranks copy the buffer to a preallocated pinned
 host staging buffer after `frame.produced` and return each copy in
-`FrameCompletion.outputs` (`Vec<BufferReadback>`); non-zero ranks skip copies
-marked `rank_zero_only = true`. Multi-rank deployments (`world_size > 1`)
-currently require `rank_zero_only = true` on every `OutputReadback` and reject
-`rank_zero_only = false` at load and executor startup; cross-rank output
-gathering and agreement for `rank_zero_only = false` is designed, not
-implemented. Because bulk readback buffers are single-buffered on device, any
-graph with non-empty `output_bindings` drains in-flight frames before launch
-and blocks subsequent frames until its transfer completes.
+`FrameCompletion.outputs` (`Vec<BufferReadback>`, one entry per declared
+binding in declaration order); non-zero ranks skip copies marked
+`rank_zero_only = true`. Because bulk readback buffers are single-buffered on
+device, any graph with non-empty `output_bindings` drains in-flight frames
+before launch and blocks subsequent frames until its transfer completes.
+
+On a multi-rank deployment (`world_size > 1`), a binding with
+`rank_zero_only = false` is copied on every rank, and rank zero verifies the
+copies against each other before publishing the frame. `ThreadedExecutor`
+receives each peer's copies in its completion reply and checks exact dtype,
+shape, and byte equality. `TensorParallelExecutor` appends a compact
+`(nbytes, 32-byte Blake2b-256 digest)` entry (40 bytes per all-rank binding,
+preceded by an 8-byte count word when non-empty) to the peer's `COMPLETE`
+control packet, taking names, dtypes, and shapes from rank zero's manifest
+(which every rank's `HELLO` layout must match for bindings and flags), and
+verifies each peer's `(nbytes, digest)` against rank zero's copy. A missing,
+extra, or differing copy fails that frame and poisons the executor, and
+nothing is published for it. The published `FrameCompletion.outputs` holds rank
+zero's copies. `OutputReadback` declares no shard layout, so ranks that hold
+different bytes for one binding violate the contract: distinct per-rank shards
+cannot be assembled into one output, and such a buffer must declare
+`rank_zero_only = true`. The `COMPLETE` packet (completion records plus the
+all-rank output digest trailer) must fit the 64 MiB control packet limit,
+which is validated at executor startup before any CUDA work on rank zero and on
+each peer; raw output buffers themselves are not shipped over the control
+socket and are not bounded by the 64 MiB packet limit.
 
 `request_slots` equals `max_active.next_power_of_two()`; runtime admission may
 use a smaller `SchedulerLimits.max_active` while transport buffers retain their

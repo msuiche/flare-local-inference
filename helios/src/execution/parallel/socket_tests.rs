@@ -13,7 +13,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::*;
-use crate::execution::{CompletionRecord, GraphKind, TokenVector};
+use crate::execution::{
+    BufferReadback, CompletionRecord, Dtype, FrameCompletion, GraphKind, OutputReadback,
+    TokenVector,
+};
 use crate::offload::{CopyEngineGate, OffloadPriority, PeerGraphLeases};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2794,4 +2797,399 @@ fn submit_step_chains_trailing_barrier_behind_prefill_with_commit_barrier_and_pa
     let s2 = t2.join().unwrap();
     assert!(s1.drained && s1.error.is_none(), "{s1:?}");
     assert!(s2.drained && s2.error.is_none(), "{s2:?}");
+}
+
+fn readback_manifest() -> ExecutionManifest {
+    let mut manifest = pipelined_manifest();
+    manifest.buffers.push(crate::execution::BufferDescriptor {
+        name: "rgb".into(),
+        address: 0x10_0000,
+        nbytes: 4 * 2 * 2 * 3,
+        dtype: Dtype::Uint8,
+        shape: vec![4, 2, 2, 3],
+        strides: vec![2 * 2 * 3, 2 * 3, 3, 1],
+    });
+    manifest.buffers.push(crate::execution::BufferDescriptor {
+        name: "sidecar".into(),
+        address: 0x20_0000,
+        nbytes: 4 * 2 * 4,
+        dtype: Dtype::Float32,
+        shape: vec![4, 2],
+        strides: vec![2, 1],
+    });
+    let mut decode = manifest.graphs[0].clone();
+    decode.name = "diffusion_decode".into();
+    decode.kind = GraphKind::DiffusionDecode;
+    decode.handle += 0x200;
+    decode.output_bindings = vec![
+        OutputReadback {
+            buffer_name: "rgb".into(),
+            rank_zero_only: false,
+        },
+        OutputReadback {
+            buffer_name: "sidecar".into(),
+            rank_zero_only: true,
+        },
+    ];
+    manifest.graphs.push(decode);
+    manifest.validate().unwrap();
+    manifest
+}
+
+fn drive_raw_peer_frame(
+    coord: &mut ParallelCoordinator<MockEngine>,
+    peer: &mut Channel,
+    local: &MockControl,
+    graph: usize,
+) {
+    assert_eq!(coord.submit(graph, &[], false).unwrap(), Some(Fence(1)));
+    assert_eq!(wait_channel_message(peer).unwrap().0, PREPARE);
+    peer.send(READY, &identity(Fence(1), graph)).unwrap();
+    poll_until_submitted(coord, local, 1);
+    assert_eq!(wait_channel_message(peer).unwrap().0, COMMIT);
+}
+
+fn close_released_idle_coordinator(
+    coord: &mut ParallelCoordinator<MockEngine>,
+    mut peer: Channel,
+) -> Shutdown {
+    let peer_thread = thread::spawn(move || {
+        let (tag, bytes) = wait_channel_message(&mut peer).unwrap();
+        assert_eq!(tag, DRAIN);
+        assert!(bytes.is_empty());
+        peer.send(DRAINED, &[]).unwrap();
+        let (tag, bytes) = wait_channel_message(&mut peer).unwrap();
+        assert_eq!(tag, RELEASE, "a drained coordinator releases its peer");
+        assert!(bytes.is_empty());
+        assert_channel_closed(&mut peer);
+    });
+    let shutdown = coord.close();
+    peer_thread.join().unwrap();
+    shutdown
+}
+
+/// Completion packet as a peer sends it: records, then any all-rank output copies.
+fn completion_with_outputs(value: &FrameCompletion) -> Vec<u8> {
+    let mut packet = completion(value);
+    append_output_digests(&mut packet, &value.outputs);
+    packet
+}
+
+#[test]
+fn completion_packet_carries_all_rank_outputs_only_when_present() -> Result<()> {
+    let manifest = readback_manifest();
+    let decode = manifest.graphs.len() - 1;
+    let image = (0..48u8)
+        .map(|value| value.wrapping_mul(3))
+        .collect::<Vec<_>>();
+    let plain = default_completion(&manifest, Fence(7), 0, 100);
+    assert_eq!(completion_with_outputs(&plain), completion(&plain));
+
+    let mut done = default_completion(&manifest, Fence(7), decode, 100);
+    done.outputs.push(BufferReadback {
+        buffer_name: "rgb".into(),
+        dtype: Dtype::Uint8,
+        shape: vec![4, 2, 2, 3],
+        bytes: image.clone(),
+    });
+    let outputs_of = |packet: &[u8], graph: usize| -> Result<Vec<protocol::OutputDigest>> {
+        let mut reader = Reader(packet);
+        reader.number()?;
+        reader.number()?;
+        timing(&mut reader)?;
+        proposal_confidence(
+            &mut reader,
+            manifest.request_capacity(),
+            manifest.completion_token_capacity,
+        )?;
+        speculative_survival(
+            &mut reader,
+            manifest.request_capacity(),
+            manifest.completion_token_capacity,
+        )?;
+        reader.bytes(manifest.completion_bytes())?;
+        let outputs = wire::output_digests(&mut reader, &manifest, graph)?;
+        reader.end()?;
+        Ok(outputs)
+    };
+    let packet = completion_with_outputs(&done);
+    // Compact digest trailer: 8-byte count + 40 bytes (nbytes + 32-byte Blake2b-256) per binding.
+    assert_eq!(
+        packet.len() - completion(&done).len(),
+        8 + wire::OUTPUT_DIGEST_WIRE_BYTES
+    );
+    assert_eq!(
+        outputs_of(&packet, decode)?,
+        vec![protocol::OutputDigest {
+            buffer_name: "rgb".into(),
+            nbytes: image.len(),
+            digest: protocol::output_digest(&image),
+        }]
+    );
+
+    let after_records = |suffix: &[u8]| {
+        let mut packet = completion(&done);
+        packet.extend_from_slice(suffix);
+        packet
+    };
+    let mut wrong_count = Vec::new();
+    number(&mut wrong_count, 2);
+    let mut wrong_size = Vec::new();
+    number(&mut wrong_size, 1);
+    number(&mut wrong_size, 47);
+    let mut short_payload = Vec::new();
+    number(&mut short_payload, 1);
+    number(&mut short_payload, 48);
+    short_payload.extend_from_slice(&protocol::output_digest(&image)[..24]);
+    let mut trailing = packet.clone();
+    trailing.push(0);
+    for (packet, graph, expected) in [
+        (after_records(&[]), decode, "truncated tensor-parallel control packet"),
+        (
+            after_records(&wrong_count),
+            decode,
+            "rank output readback count differs from its ABI",
+        ),
+        (
+            after_records(&wrong_size),
+            decode,
+            "rank output readback size differs from its ABI",
+        ),
+        (
+            after_records(&short_payload),
+            decode,
+            "truncated tensor-parallel control packet",
+        ),
+        (trailing, decode, "trailing tensor-parallel control bytes"),
+        (
+            packet.clone(),
+            0,
+            "rank completion size differs from its ABI",
+        ),
+    ] {
+        assert_eq!(
+            outputs_of(&packet, graph).unwrap_err().to_string(),
+            expected
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn coordinator_verifies_all_rank_outputs_received_over_socket() {
+    let manifest = readback_manifest();
+    let decode = manifest.graphs.len() - 1;
+    let image = (0..48u8)
+        .map(|value| value.wrapping_mul(3))
+        .collect::<Vec<_>>();
+    let mut divergent = image.clone();
+    divergent[17] ^= 0x80;
+    let rgb = |bytes: &[u8]| BufferReadback {
+        buffer_name: "rgb".into(),
+        dtype: Dtype::Uint8,
+        shape: vec![4, 2, 2, 3],
+        bytes: bytes.to_vec(),
+    };
+    let sidecar = BufferReadback {
+        buffer_name: "sidecar".into(),
+        dtype: Dtype::Float32,
+        shape: vec![4, 2],
+        bytes: vec![0; 4 * 2 * 4],
+    };
+    let peer_done = |bytes: &[u8]| {
+        let mut done = default_completion(&manifest, Fence(1), decode, 200);
+        done.outputs.push(rgb(bytes));
+        done
+    };
+    let rank_zero = || {
+        let mut done = default_completion(&manifest, Fence(1), decode, 100);
+        done.outputs = vec![rgb(&image), sidecar.clone()];
+        done
+    };
+
+    // 1. An agreeing peer copy publishes rank zero's bindings in declaration order.
+    {
+        let local_ctrl = MockControl::new();
+        let (mut coord, mut peers) =
+            start_coordinator_with_raw_peers(manifest.clone(), local_ctrl.clone(), 1);
+        drive_raw_peer_frame(&mut coord, &mut peers[0], &local_ctrl, decode);
+        local_ctrl.complete_frame(rank_zero());
+        peers[0]
+            .send(COMPLETE, &completion_with_outputs(&peer_done(&image)))
+            .unwrap();
+        let published = poll_until_some(&mut coord);
+        assert_eq!(published.fence, Fence(1));
+        assert_eq!(published.graph_index, decode);
+        assert_eq!(published.outputs, rank_zero().outputs);
+        assert_eq!(published.timing.gpu_ns[1], Some(200));
+        let shutdown = close_released_idle_coordinator(&mut coord, peers.remove(0));
+        assert!(shutdown.drained && shutdown.error.is_none(), "{shutdown:?}");
+    }
+
+    // 2. A differing peer copy fails the frame before publication and poisons the coordinator.
+    {
+        let local_ctrl = MockControl::new();
+        let (mut coord, mut peers) =
+            start_coordinator_with_raw_peers(manifest.clone(), local_ctrl.clone(), 1);
+        drive_raw_peer_frame(&mut coord, &mut peers[0], &local_ctrl, decode);
+        local_ctrl.complete_frame(rank_zero());
+        peers[0]
+            .send(COMPLETE, &completion_with_outputs(&peer_done(&divergent)))
+            .unwrap();
+        let err = poll_until_err(&mut coord);
+        assert!(
+            err.contains("rank 1: output readback \"rgb\" differs between rank zero and the peer"),
+            "{err}"
+        );
+        assert_eq!(coord.outstanding(), 0);
+        let shutdown = close_poisoned_idle_coordinator(&mut coord, peers.remove(0));
+        assert!(!shutdown.drained && shutdown.error.is_some());
+        assert_eq!(local_ctrl.state.lock().unwrap().abandon_calls, 1);
+    }
+
+    // 3. A missing, miscounted, resized, truncated, or padded payload fails closed. The
+    //    rejected completion leaves the frame pending, so close() abandons the coordinator
+    //    without draining the peer.
+    let agreeing = peer_done(&image);
+    let mut wrong_count = Vec::new();
+    number(&mut wrong_count, 2);
+    let mut wrong_size = Vec::new();
+    number(&mut wrong_size, 1);
+    number(&mut wrong_size, 47);
+    let mut short_payload = Vec::new();
+    number(&mut short_payload, 1);
+    number(&mut short_payload, 48);
+    short_payload.extend_from_slice(&protocol::output_digest(&image)[..24]);
+    let with_suffix = |suffix: &[u8]| {
+        let mut packet = completion(&agreeing);
+        packet.extend_from_slice(suffix);
+        packet
+    };
+    let mut trailing = completion_with_outputs(&agreeing);
+    trailing.push(0);
+    for (packet, expected) in [
+        (
+            completion(&agreeing),
+            "truncated tensor-parallel control packet",
+        ),
+        (
+            with_suffix(&wrong_count),
+            "rank output readback count differs from its ABI",
+        ),
+        (
+            with_suffix(&wrong_size),
+            "rank output readback size differs from its ABI",
+        ),
+        (
+            with_suffix(&short_payload),
+            "truncated tensor-parallel control packet",
+        ),
+        (trailing, "trailing tensor-parallel control bytes"),
+    ] {
+        let local_ctrl = MockControl::new();
+        let (mut coord, mut peers) =
+            start_coordinator_with_raw_peers(manifest.clone(), local_ctrl.clone(), 1);
+        drive_raw_peer_frame(&mut coord, &mut peers[0], &local_ctrl, decode);
+        local_ctrl.complete_frame(rank_zero());
+        peers[0].send(COMPLETE, &packet).unwrap();
+        let err = poll_until_err(&mut coord);
+        assert!(err.contains(expected), "{err}");
+        assert!(!coord.close().drained);
+    }
+
+    // 4. A graph without all-rank bindings keeps its packet shape, so padding is rejected
+    //    and leaves the frame pending.
+    {
+        let local_ctrl = MockControl::new();
+        let (mut coord, mut peers) =
+            start_coordinator_with_raw_peers(manifest.clone(), local_ctrl.clone(), 1);
+        drive_raw_peer_frame(&mut coord, &mut peers[0], &local_ctrl, 0);
+        local_ctrl.complete_frame(default_completion(&manifest, Fence(1), 0, 100));
+        let mut padded = completion(&default_completion(&manifest, Fence(1), 0, 200));
+        padded.push(0);
+        peers[0].send(COMPLETE, &padded).unwrap();
+        let err = poll_until_err(&mut coord);
+        assert!(err.contains("rank completion size differs from its ABI"), "{err}");
+        assert!(!coord.close().drained);
+    }
+}
+
+#[test]
+fn socket_peer_transports_all_rank_outputs_and_rank_zero_publishes_its_copy() {
+    for use_tcp in [false, true] {
+        let manifest = readback_manifest();
+        let decode = manifest.graphs.len() - 1;
+        let rgb = |bytes: &[u8]| BufferReadback {
+            buffer_name: "rgb".into(),
+            dtype: Dtype::Uint8,
+            shape: vec![4, 2, 2, 3],
+            bytes: bytes.to_vec(),
+        };
+        let sidecar = BufferReadback {
+            buffer_name: "sidecar".into(),
+            dtype: Dtype::Float32,
+            shape: vec![4, 2],
+            bytes: vec![0; 4 * 2 * 4],
+        };
+        let local_ctrl = MockControl::new();
+        let peer_ctrl = MockControl::new();
+        let (root, peer) = if use_tcp {
+            tcp_pair()
+        } else {
+            crate::execution::rank_stream::test_pair().unwrap()
+        };
+        let m1 = manifest.clone();
+        let c1 = peer_ctrl.clone();
+        let peer_thread = thread::spawn(move || {
+            serve_rank_with(
+                peer,
+                1,
+                2,
+                PeerGraphLeases::new(None, Vec::new()),
+                MockEngine::new(m1, c1),
+            )
+        });
+        let c0 = local_ctrl.clone();
+        let mut coordinator =
+            ParallelCoordinator::new_with(manifest.clone(), vec![root], move |m| {
+                Ok(MockEngine::new(m, c0))
+            })
+            .unwrap();
+
+        for fence in [1u64, 2] {
+            let image = (0..48u8)
+                .map(|value| value.wrapping_mul(fence as u8 + 3))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                coordinator.submit(decode, &[], false).unwrap(),
+                Some(Fence(fence))
+            );
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while local_ctrl.state.lock().unwrap().submitted.len() < fence as usize {
+                assert!(Instant::now() < deadline, "frame {fence} never committed");
+                assert!(coordinator.poll().unwrap().is_none());
+                thread::sleep(Duration::from_millis(2));
+            }
+            peer_ctrl.wait_submitted(fence as usize);
+            let outputs = vec![rgb(&image), sidecar.clone()];
+            let mut rank_zero = default_completion(&manifest, Fence(fence), decode, 100);
+            rank_zero.outputs = outputs.clone();
+            local_ctrl.complete_frame(rank_zero);
+            let mut peer_done = default_completion(&manifest, Fence(fence), decode, 200);
+            peer_done.outputs.push(rgb(&image));
+            peer_ctrl.complete_frame(peer_done);
+            let published = poll_until_some(&mut coordinator);
+            assert_eq!(published.fence, Fence(fence));
+            assert_eq!(published.outputs, outputs);
+            assert_eq!(published.timing.gpu_ns[1], Some(200));
+        }
+
+        let shutdown = coordinator.close();
+        assert!(shutdown.drained && shutdown.error.is_none(), "{shutdown:?}");
+        let peer_shutdown = peer_thread.join().unwrap();
+        assert!(
+            peer_shutdown.drained && peer_shutdown.error.is_none(),
+            "{peer_shutdown:?}"
+        );
+    }
 }

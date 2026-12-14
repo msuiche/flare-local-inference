@@ -767,6 +767,7 @@ fn two_frame_window_retains_preparing_and_unconsumed_completions() {
         fence: Fence(sequence), graph: 0, requires_empty_queue: false, blocks_following: false, uploads: Vec::new(),
         dispatched: Instant::now(), committed: false, queued: sequence > 1,
         ready: vec![false; 3], completions: (0..4).map(|_| None).collect(),
+        peer_output_digests: vec![Vec::new(); 3],
     };
     let mut pending = VecDeque::new();
     assert!(window_available(&pending, false, &manifest));
@@ -833,6 +834,13 @@ fn startup_tuning_rank_agreement_includes_producers_bindings_and_buffer_schemas(
 #[test]
 fn socket_completion_capacity_is_checked_before_rank_startup() {
     let mut manifest = crate::execution::tests::manifest();
+    // With no peer outputs the legacy packet has no trailer, even at the exact limit.
+    manifest.max_active = 1;
+    let metadata = manifest.completion_fields() - manifest.completion_token_capacity;
+    manifest.completion_token_capacity = (64 << 20) / 8 - 9 - metadata;
+    validate_completion_packet(&manifest).unwrap();
+    manifest.completion_token_capacity += 1;
+    assert!(validate_completion_packet(&manifest).is_err());
     manifest.max_active = 64;
     manifest.completion_token_capacity = 65;
     validate_completion_packet(&manifest).unwrap();
@@ -884,35 +892,89 @@ fn socket_parallel_execution_rejects_persistent_workers() {
 }
 
 #[test]
-fn socket_parallel_execution_rejects_peer_output_readbacks() {
+fn socket_parallel_execution_budgets_output_digest_trailer_and_allows_large_all_rank_outputs() {
     let mut manifest = crate::execution::tests::manifest();
+    // Each all-rank output carries only a 40-byte (nbytes, blake2b-256) digest on COMPLETE,
+    // so a 128 MiB all-rank output buffer easily fits inside the 64 MiB control packet.
     manifest.buffers.push(crate::execution::BufferDescriptor {
-        name: "rgb_out".into(),
-        address: 0x10_0000,
-        nbytes: 64 * 64 * 3,
-        dtype: crate::execution::Dtype::Uint8,
-        shape: vec![1, 64, 64, 3],
-        strides: vec![64 * 64 * 3, 64 * 3, 3, 1],
+        name: "video_out".into(),
+        address: 0x2_0000_0000,
+        nbytes: 128 * 1024 * 1024,
+        dtype: Dtype::Uint8,
+        shape: vec![4, 32 * 1024 * 1024],
+        strides: vec![32 * 1024 * 1024, 1],
     });
     manifest.graphs[0].output_bindings.push(crate::execution::OutputReadback {
-        buffer_name: "rgb_out".into(),
+        buffer_name: "video_out".into(),
         rank_zero_only: false,
     });
+    validate_completion_packet(&manifest).unwrap();
+
+    // Verify exact per-graph digest trailer boundary (8-byte count + 40 bytes per binding):
+    // size completion_records so room is 56 bytes (fits 1 digest trailer = 48 B, rejects 2 = 88 B).
+    manifest.buffers.push(crate::execution::BufferDescriptor {
+        name: "extra_out".into(),
+        address: 0x3_0000_0000,
+        nbytes: 16,
+        dtype: Dtype::Uint8,
+        shape: vec![4, 4],
+        strides: vec![4, 1],
+    });
+    let metadata = manifest.completion_fields() - manifest.completion_token_capacity;
+    let req_cap = manifest.request_capacity();
+    let fields = ((64 << 20) - 9 * 8 - 48) / (req_cap * 8);
+    manifest.completion_token_capacity = fields - metadata;
+    let comp = manifest
+        .buffers
+        .iter_mut()
+        .find(|b| b.name == "completion_records")
+        .unwrap();
+    comp.address = 0x1_0000_0000;
+    comp.shape = vec![2, req_cap, fields];
+    comp.strides = vec![req_cap * fields, fields, 1];
+    comp.nbytes = 2 * req_cap * fields * 8;
+    // A second graph with one small binding must not add trailer bytes to graphs[0].
+    let mut other = manifest.graphs[0].clone();
+    other.name = "other_graph".into();
+    other.handle += 0x100;
+    other.output_bindings = vec![crate::execution::OutputReadback {
+        buffer_name: "extra_out".into(),
+        rank_zero_only: false,
+    }];
+    manifest.graphs.push(other);
+    validate_completion_packet(&manifest).unwrap();
+    manifest.graphs.pop();
+
+    // Adding a second all-rank binding on graphs[0] requires 8 + 80 = 88 bytes > 56 bytes room.
+    manifest.graphs[0].output_bindings.push(crate::execution::OutputReadback {
+        buffer_name: "extra_out".into(),
+        rank_zero_only: false,
+    });
+    assert!(validate_completion_packet(&manifest)
+        .unwrap_err()
+        .to_string()
+        .contains("packet capacity"));
+    // Marking the second binding rank_zero_only drops its digest from the peer trailer.
+    manifest.graphs[0].output_bindings[1].rank_zero_only = true;
+    validate_completion_packet(&manifest).unwrap();
+    manifest.graphs[0].output_bindings[1].rank_zero_only = false;
+
+    manifest.validate().unwrap();
     let (root_stream, peer_stream) = crate::execution::rank_stream::test_pair().unwrap();
     let root_err = unsafe { TensorParallelExecutor::new(manifest.clone(), vec![root_stream]) }
         .err()
-        .expect("TensorParallelExecutor::new must reject peer output readbacks");
+        .expect("TensorParallelExecutor::new must reject a digest trailer beyond one packet");
     assert!(
-        root_err.to_string().contains("rank_zero_only"),
+        root_err.to_string().contains("packet capacity"),
         "unexpected error: {root_err}"
     );
     let shutdown = unsafe { serve_rank(manifest, peer_stream, 1, 2) };
     assert!(shutdown.drained);
     let peer_err = shutdown
         .error
-        .expect("serve_rank must reject peer output readbacks");
+        .expect("serve_rank must reject a digest trailer beyond one packet");
     assert!(
-        peer_err.to_string().contains("rank_zero_only"),
+        peer_err.to_string().contains("packet capacity"),
         "unexpected error: {peer_err}"
     );
 }

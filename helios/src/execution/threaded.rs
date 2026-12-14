@@ -952,13 +952,6 @@ impl ThreadedExecutor {
                 "persistent workers are only supported on single-rank cores",
             ));
         }
-        if manifest.has_peer_output_readbacks()
-            || ranks.iter().any(ExecutionManifest::has_peer_output_readbacks)
-        {
-            return Err(invalid(
-                "multi-rank output_bindings require rank_zero_only = true",
-            ));
-        }
         for rank in &ranks {
             rank.validate()?;
             if !same_layout(&manifest, rank) {
@@ -1491,6 +1484,12 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
             };
             agreement(&root, &completion)
                 .map_err(|error| invalid(format!("rank {}: {error}", index + 1)))?;
+            protocol::agree_outputs(
+                &root,
+                &completion,
+                &self.local.manifest().graphs[root.graph_index],
+            )
+            .map_err(|error| invalid(format!("rank {}: {error}", index + 1)))?;
             root.timing.merge_rank(index + 1, completion.timing)?;
         }
         root.timing.queued = frame.queued;

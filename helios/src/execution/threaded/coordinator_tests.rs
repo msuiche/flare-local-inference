@@ -9,7 +9,10 @@ use super::{
     ThreadedCoordinator, ThreadedRankEngine, Upload, VecDeque, WatchdogState,
     finish_startup_handshake, invalid, mpsc, run_peer_thread, thread,
 };
-use crate::execution::{CompletionRecord, ExecutionTiming, GraphKind, ReadinessIntervals};
+use crate::execution::{
+    BufferDescriptor, BufferReadback, CompletionRecord, Dtype, ExecutionTiming, GraphKind,
+    OutputReadback, ReadinessIntervals,
+};
 use crate::{Error, ExecutionError};
 use std::{
     sync::{
@@ -1670,4 +1673,171 @@ fn threaded_coordinator_migrate_kv_pages_dispatches_peers_before_local_copy() {
         assert_eq!(*trace.migrated.lock().unwrap(), vec![batch.clone()]);
     }
     assert!(coord.close().drained);
+}
+
+fn readback_manifest() -> ExecutionManifest {
+    let mut manifest = test_manifest();
+    manifest.buffers.push(BufferDescriptor {
+        name: "image".into(),
+        address: 0x10_0000,
+        nbytes: 4 * 2 * 2 * 3,
+        dtype: Dtype::Uint8,
+        shape: vec![4, 2, 2, 3],
+        strides: vec![2 * 2 * 3, 2 * 3, 3, 1],
+    });
+    manifest.buffers.push(BufferDescriptor {
+        name: "sidecar".into(),
+        address: 0x20_0000,
+        nbytes: 4 * 2 * 4,
+        dtype: Dtype::Float32,
+        shape: vec![4, 2],
+        strides: vec![2, 1],
+    });
+    let mut decode = manifest.graphs[0].clone();
+    decode.name = "diffusion_decode".into();
+    decode.kind = GraphKind::DiffusionDecode;
+    decode.handle += 0x100;
+    decode.output_bindings = vec![
+        OutputReadback {
+            buffer_name: "image".into(),
+            rank_zero_only: false,
+        },
+        OutputReadback {
+            buffer_name: "sidecar".into(),
+            rank_zero_only: true,
+        },
+    ];
+    manifest.graphs.push(decode);
+    manifest
+}
+
+#[test]
+fn threaded_coordinator_publishes_rank_zero_outputs_after_peer_output_agreement() {
+    let manifest = readback_manifest();
+    let readback_graph = manifest.graphs.len() - 1;
+    let image = (0..48u8).map(|value| value.wrapping_mul(5)).collect::<Vec<_>>();
+    let sidecar = [0.25f32; 8]
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect::<Vec<_>>();
+    let readback = |name: &str, dtype: Dtype, shape: &[usize], bytes: &[u8]| BufferReadback {
+        buffer_name: name.into(),
+        dtype,
+        shape: shape.to_vec(),
+        bytes: bytes.to_vec(),
+    };
+    let rank_zero_outputs = || {
+        vec![
+            readback("image", Dtype::Uint8, &[4, 2, 2, 3], &image),
+            readback("sidecar", Dtype::Float32, &[4, 2], &sidecar),
+        ]
+    };
+    let peer_outputs = || vec![readback("image", Dtype::Uint8, &[4, 2, 2, 3], &image)];
+    let with_outputs = |outputs: Vec<BufferReadback>| {
+        move |fence: Fence, graph: usize| -> Result<FrameCompletion> {
+            Ok(FrameCompletion {
+                outputs: outputs.clone(),
+                ..make_completion(fence, graph, 100, 42, 1, None)
+            })
+        }
+    };
+
+    // Every rank returns its copy of the all-rank image, and rank zero also returns the
+    // binding that peers skip. The published completion keeps rank zero's copies.
+    {
+        let release = Arc::new(AtomicU64::new(1));
+        let (mut local, _local_trace) =
+            FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+        let (mut peer1, _peer1_trace) =
+            FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+        let (mut peer2, _peer2_trace) =
+            FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+        local.on_complete = Some(Box::new(with_outputs(rank_zero_outputs())));
+        peer1.on_complete = Some(Box::new(with_outputs(peer_outputs())));
+        peer2.on_complete = Some(Box::new(with_outputs(peer_outputs())));
+
+        let mut coord = spawn_coordinator(local, vec![peer1, peer2], TEST_TIMEOUT);
+        assert_eq!(
+            coord.submit(readback_graph, &[], false).unwrap(),
+            Some(Fence(1))
+        );
+        let completion = poll_until(&mut coord, TEST_TIMEOUT).unwrap();
+        assert_eq!(completion.fence, Fence(1));
+        assert_eq!(completion.graph_index, readback_graph);
+        assert_eq!(completion.outputs, rank_zero_outputs());
+        assert!(completion.timing.gpu_ns[..3].iter().all(Option::is_some));
+        let shutdown = coord.close();
+        assert!(shutdown.drained && shutdown.error.is_none(), "{shutdown:?}");
+    }
+
+    // A peer whose copy differs fails the frame before publication and poisons every rank.
+    {
+        let release = Arc::new(AtomicU64::new(1));
+        let (mut local, local_trace) =
+            FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+        let (mut peer1, _peer1_trace) =
+            FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+        let (mut peer2, _peer2_trace) =
+            FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+        local.on_complete = Some(Box::new(with_outputs(rank_zero_outputs())));
+        peer1.on_complete = Some(Box::new(with_outputs(peer_outputs())));
+        let mut divergent = image.clone();
+        divergent[17] ^= 0x80;
+        peer2.on_complete = Some(Box::new(with_outputs(vec![readback(
+            "image",
+            Dtype::Uint8,
+            &[4, 2, 2, 3],
+            &divergent,
+        )])));
+
+        let mut coord = spawn_coordinator(local, vec![peer1, peer2], TEST_TIMEOUT);
+        assert_eq!(
+            coord.submit(readback_graph, &[], false).unwrap(),
+            Some(Fence(1))
+        );
+        let err = poll_until(&mut coord, TEST_TIMEOUT)
+            .expect_err("expected output readback agreement rejection");
+        assert!(
+            err.to_string().contains(
+                "rank 2: output readback \"image\" differs between rank zero and the peer"
+            ),
+            "{err}"
+        );
+        // pop_completed_front removed the frame before agreement rejected it.
+        assert_eq!(coord.outstanding(), 0);
+        assert!(!coord.can_submit(false));
+        assert_err_contains(coord.poll(), "differs between rank zero and the peer");
+        let shutdown = coord.close();
+        assert!(!shutdown.drained);
+        assert!(!local_trace.closed.load(Ordering::Acquire));
+        assert!(local_trace.abandoned.lock().unwrap().is_some());
+        assert!(coord.peers.iter().all(|peer| peer.thread.is_none()));
+    }
+
+    // A peer that returns no copy of an all-rank binding fails the same way.
+    {
+        let release = Arc::new(AtomicU64::new(1));
+        let (mut local, _local_trace) =
+            FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+        let (peer1, _peer1_trace) = FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+        let (mut peer2, _peer2_trace) =
+            FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+        local.on_complete = Some(Box::new(with_outputs(rank_zero_outputs())));
+        peer2.on_complete = Some(Box::new(with_outputs(peer_outputs())));
+
+        let mut coord = spawn_coordinator(local, vec![peer1, peer2], TEST_TIMEOUT);
+        assert_eq!(
+            coord.submit(readback_graph, &[], false).unwrap(),
+            Some(Fence(1))
+        );
+        let err = poll_until(&mut coord, TEST_TIMEOUT)
+            .expect_err("expected missing peer output rejection");
+        assert!(
+            err.to_string().contains(
+                "rank 1: peer output readback count differs from the graph bindings"
+            ),
+            "{err}"
+        );
+        assert!(!coord.close().drained);
+    }
 }

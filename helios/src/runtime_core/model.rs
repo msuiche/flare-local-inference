@@ -208,28 +208,6 @@ fn validate_persistent_worker_topology(
     Ok(())
 }
 
-fn validate_output_readback_topology(
-    cores: &[Core],
-    cluster: Option<&ClusterRank>,
-) -> Result<()> {
-    let has_peer_readback = cores.iter().any(|core| {
-        core.execution.as_ref().is_some_and(|execution| {
-            execution.graphs.iter().any(|graph| {
-                graph
-                    .output_bindings
-                    .iter()
-                    .any(|binding| !binding.rank_zero_only)
-            })
-        })
-    });
-    if has_peer_readback && (cores.len() > 1 || cluster.is_some()) {
-        return Err(invalid(
-            "multi-rank output_bindings require rank_zero_only = true",
-        ));
-    }
-    Ok(())
-}
-
 /// Returns true only when every distinct pair of local GPUs has pairwise NVLink P2P access.
 /// Falls back to `false` (treat as PCIe) when fewer than two ranks are local or NVML cannot
 /// confirm NVLink connectivity.
@@ -601,7 +579,6 @@ impl NativeModel {
             Files::validate(&files, core)?;
         }
         validate_persistent_worker_topology(&cores, cluster.as_ref())?;
-        validate_output_readback_topology(&cores, cluster.as_ref())?;
         let roce = transports
             .into_iter()
             .zip(&cores)
@@ -3714,58 +3691,6 @@ mod identity_tests {
             .unwrap_err()
             .to_string();
         assert!(cluster_err.contains("single-rank"), "{cluster_err}");
-    }
-
-    #[test]
-    fn output_readback_topology_rejects_multi_rank_and_cluster_peer_readbacks() {
-        let make_core = |rank_zero_only: bool| Core {
-            resources: std::collections::HashMap::new(),
-            events: vec![],
-            architecture: [12, 0],
-            allocations: vec![],
-            modules: vec![],
-            functions: vec![],
-            graphs: vec![],
-            reservations: vec![],
-            execution: Some(protobuf::wire::Execution {
-                graphs: vec![protobuf::wire::ExecutionGraph {
-                    name: "diffusion_decode".into(),
-                    kind: "diffusion_decode".into(),
-                    sampling_mode: "general".into(),
-                    batch_capacity: 1,
-                    token_capacity: 256,
-                    output_bindings: vec![protobuf::wire::OutputReadback {
-                        buffer_name: "rgb_out".into(),
-                        rank_zero_only,
-                    }],
-                    ..Default::default()
-                }],
-                ..Default::default()
-            }),
-            context: super::super::format::Context::default(),
-            strided_initializers: vec![],
-            external_extents: vec![],
-        };
-        let cluster = ClusterRank {
-            world: 2,
-            rank: 0,
-            export_id: "cluster-export".into(),
-        };
-
-        validate_output_readback_topology(&[make_core(false)], None).unwrap();
-        validate_output_readback_topology(&[make_core(true), make_core(true)], None).unwrap();
-        validate_output_readback_topology(&[make_core(true)], Some(&cluster)).unwrap();
-
-        let multi_err =
-            validate_output_readback_topology(&[make_core(false), make_core(false)], None)
-                .unwrap_err()
-                .to_string();
-        assert!(multi_err.contains("rank_zero_only"), "{multi_err}");
-
-        let cluster_err = validate_output_readback_topology(&[make_core(false)], Some(&cluster))
-            .unwrap_err()
-            .to_string();
-        assert!(cluster_err.contains("rank_zero_only"), "{cluster_err}");
     }
 
     #[test]

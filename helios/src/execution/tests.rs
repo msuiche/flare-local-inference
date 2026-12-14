@@ -1686,13 +1686,12 @@ fn output_readback_manifest_validation_checks_generic_bindings_drain_and_overlap
     changed_buf.graphs[2].output_bindings[0].buffer_name = "out_other".into();
     assert_ne!(layout_base, parallel::wire::layout(&changed_buf));
 
-    // ThreadedExecutor rejects peer output readbacks (`rank_zero_only: false`) on multi-rank cores.
-    assert!(base.has_peer_output_readbacks());
-    let threaded_err = unsafe { threaded::ThreadedExecutor::new(base.clone(), vec![base.clone()]) }
-        .err()
-        .expect("ThreadedExecutor::new must reject rank_zero_only = false output bindings");
-    assert!(
-        threaded_err.to_string().contains("rank_zero_only"),
-        "unexpected error: {threaded_err}"
+    // Bindings copied on every rank are distinct from those only rank zero copies.
+    assert_eq!(
+        base.graphs[2]
+            .all_rank_output_bindings()
+            .map(|binding| binding.buffer_name.as_str())
+            .collect::<Vec<_>>(),
+        ["out_sidecar"]
     );
 }

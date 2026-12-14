@@ -254,6 +254,13 @@ impl GraphDescriptor {
         self.kind.pipelines() && self.output_bindings.is_empty()
     }
 
+    /// Output readbacks copied on every rank. Non-zero ranks skip the others.
+    pub fn all_rank_output_bindings(&self) -> impl Iterator<Item = &OutputReadback> {
+        self.output_bindings
+            .iter()
+            .filter(|binding| !binding.rank_zero_only)
+    }
+
     pub fn packed_tokens(&self) -> usize {
         if self.packed_token_capacity != 0 {
             return self.packed_token_capacity;
@@ -874,16 +881,6 @@ impl ExecutionManifest {
             .ok_or_else(|| {
                 Error::execution(ExecutionError::Manifest, format!("unknown buffer {name:?}"))
             })
-    }
-
-    /// Whether any graph declares a bulk output readback with `rank_zero_only == false`.
-    pub(crate) fn has_peer_output_readbacks(&self) -> bool {
-        self.graphs.iter().any(|graph| {
-            graph
-                .output_bindings
-                .iter()
-                .any(|binding| !binding.rank_zero_only)
-        })
     }
 
     /// Maximum total readback bytes across any graph for outputs this rank participates in.

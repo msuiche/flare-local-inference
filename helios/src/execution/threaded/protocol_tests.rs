@@ -7,7 +7,10 @@
 use super::{
     ExecutionManifest, Fence, FrameCompletion, Result, VecDeque, invalid, mpsc, protocol::*,
 };
-use crate::execution::{BufferDescriptor, CompletionRecord, Dtype, ExecutionTiming, GraphKind, OutputReadback};
+use crate::execution::{
+    BufferDescriptor, BufferReadback, CompletionRecord, Dtype, ExecutionTiming, GraphKind,
+    OutputReadback,
+};
 use std::collections::{BTreeSet, HashSet};
 
 fn manifest() -> ExecutionManifest {
@@ -369,7 +372,8 @@ fn rank_coordinator_matches_model_edges() {
 }
 
 fn error(result: Result<()>, expected: &str) {
-    assert_eq!(result.unwrap_err().to_string(), expected);
+    // The expectation is also the panic message when a guard accepts.
+    assert_eq!(result.expect_err(expected).to_string(), expected);
 }
 
 #[test]
@@ -756,4 +760,226 @@ fn single_flag_step_barriers_maps_grammar_non_pipelining_and_oob_graphs() {
         assert_eq!(single_flag_step_barriers(&manifest, graph, false), (true, false));
         assert_eq!(single_flag_step_barriers(&manifest, graph, true), (true, true));
     }
+}
+
+#[test]
+fn rank_outputs_agree_only_when_every_all_rank_copy_is_identical() {
+    let mut descriptor = manifest().graphs[0].clone();
+    descriptor.output_bindings = vec![
+        OutputReadback {
+            buffer_name: "rgb".into(),
+            rank_zero_only: false,
+        },
+        OutputReadback {
+            buffer_name: "sidecar".into(),
+            rank_zero_only: true,
+        },
+        OutputReadback {
+            buffer_name: "audio".into(),
+            rank_zero_only: false,
+        },
+    ];
+    let readback = |name: &str, dtype: Dtype, shape: &[usize], bytes: &[u8]| BufferReadback {
+        buffer_name: name.into(),
+        dtype,
+        shape: shape.to_vec(),
+        bytes: bytes.to_vec(),
+    };
+    let image = (0..8u8).collect::<Vec<_>>();
+    let audio = [1.5f32; 2].iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<_>>();
+    let root = FrameCompletion {
+        outputs: vec![
+            readback("rgb", Dtype::Uint8, &[1, 2, 2, 2], &image),
+            readback("sidecar", Dtype::Float32, &[1, 2], &[0; 8]),
+            readback("audio", Dtype::Float32, &[1, 2], &audio),
+        ],
+        ..completion(1, 0)
+    };
+    let peer_copies = |outputs: Vec<BufferReadback>| FrameCompletion {
+        outputs,
+        ..completion(1, 0)
+    };
+    let rgb = || readback("rgb", Dtype::Uint8, &[1, 2, 2, 2], &image);
+    let sound = || readback("audio", Dtype::Float32, &[1, 2], &audio);
+
+    // A peer reports one copy per all-rank binding and no copy of the rank-zero-only binding.
+    agree_outputs(&root, &peer_copies(vec![rgb(), sound()]), &descriptor).unwrap();
+
+    // Rank zero keeps its own copy of a binding that peers skip.
+    let mut rank_zero_only = descriptor.clone();
+    for binding in &mut rank_zero_only.output_bindings {
+        binding.rank_zero_only = true;
+    }
+    agree_outputs(&root, &peer_copies(Vec::new()), &rank_zero_only).unwrap();
+    error(
+        agree_outputs(&root, &peer_copies(vec![rgb()]), &rank_zero_only),
+        "peer output readback count differs from the graph bindings",
+    );
+
+    let differs = "output readback \"rgb\" differs between rank zero and the peer";
+    let mut changed_image = image.clone();
+    *changed_image.last_mut().unwrap() ^= 1;
+    error(
+        agree_outputs(
+            &root,
+            &peer_copies(vec![
+                readback("rgb", Dtype::Uint8, &[1, 2, 2, 2], &changed_image),
+                sound(),
+            ]),
+            &descriptor,
+        ),
+        differs,
+    );
+    error(
+        agree_outputs(
+            &root,
+            &peer_copies(vec![
+                readback("rgb", Dtype::Uint8, &[1, 2, 2, 2], &image[..7]),
+                sound(),
+            ]),
+            &descriptor,
+        ),
+        differs,
+    );
+    error(
+        agree_outputs(
+            &root,
+            &peer_copies(vec![
+                readback("rgb", Dtype::Int32, &[1, 2, 2, 2], &image),
+                sound(),
+            ]),
+            &descriptor,
+        ),
+        differs,
+    );
+    error(
+        agree_outputs(
+            &root,
+            &peer_copies(vec![
+                readback("rgb", Dtype::Uint8, &[1, 4, 2], &image),
+                sound(),
+            ]),
+            &descriptor,
+        ),
+        differs,
+    );
+
+    // A missing, extra, reordered, or rank-zero-only peer copy fails closed.
+    error(
+        agree_outputs(&root, &peer_copies(vec![rgb()]), &descriptor),
+        "peer output readback count differs from the graph bindings",
+    );
+    error(
+        agree_outputs(&root, &peer_copies(vec![rgb(), sound(), sound()]), &descriptor),
+        "peer output readback count differs from the graph bindings",
+    );
+    error(
+        agree_outputs(
+            &root,
+            &peer_copies(vec![
+                readback("sidecar", Dtype::Float32, &[1, 2], &[0; 8]),
+                rgb(),
+                sound(),
+            ]),
+            &descriptor,
+        ),
+        "peer output readback count differs from the graph bindings",
+    );
+    error(
+        agree_outputs(&root, &peer_copies(vec![sound(), rgb()]), &descriptor),
+        "output readback \"rgb\" differs between rank zero and the peer",
+    );
+
+    // Rank zero's own copies must follow the declared bindings.
+    let incomplete = FrameCompletion {
+        outputs: root.outputs[..2].to_vec(),
+        ..completion(1, 0)
+    };
+    error(
+        agree_outputs(&incomplete, &peer_copies(vec![rgb(), sound()]), &descriptor),
+        "rank-zero output readbacks differ from the graph bindings",
+    );
+    let reordered = FrameCompletion {
+        outputs: vec![
+            readback("audio", Dtype::Float32, &[1, 2], &audio),
+            readback("sidecar", Dtype::Float32, &[1, 2], &[0; 8]),
+            readback("rgb", Dtype::Uint8, &[1, 2, 2, 2], &image),
+        ],
+        ..completion(1, 0)
+    };
+    error(
+        agree_outputs(&reordered, &peer_copies(vec![rgb(), sound()]), &descriptor),
+        "rank-zero output readbacks differ from the graph bindings",
+    );
+}
+
+
+#[test]
+fn rank_output_digests_agree_only_when_length_and_blake2b_match() {
+    let mut descriptor = manifest().graphs.remove(0);
+    descriptor.output_bindings = vec![
+        OutputReadback {
+            buffer_name: "rgb".into(),
+            rank_zero_only: false,
+        },
+        OutputReadback {
+            buffer_name: "sidecar".into(),
+            rank_zero_only: true,
+        },
+        OutputReadback {
+            buffer_name: "audio".into(),
+            rank_zero_only: false,
+        },
+    ];
+    let readback = |name: &str, bytes: &[u8]| BufferReadback {
+        buffer_name: name.into(),
+        dtype: Dtype::Uint8,
+        shape: vec![1, bytes.len()],
+        bytes: bytes.to_vec(),
+    };
+    let image = vec![10u8, 20, 30, 40, 50, 60, 70, 80];
+    let audio = vec![1u8, 2, 3, 4];
+    let root = FrameCompletion {
+        outputs: vec![
+            readback("rgb", &image),
+            readback("sidecar", &[0; 8]),
+            readback("audio", &audio),
+        ],
+        ..completion(1, 0)
+    };
+    let expected = root_output_digests(&root, &descriptor).unwrap();
+    assert_eq!(expected.len(), 2);
+    agree_output_digests(&expected, &expected).unwrap();
+
+    // Differing digest fails closed.
+    let mut flipped = expected.clone();
+    flipped[0].digest[0] ^= 1;
+    error(
+        agree_output_digests(&expected, &flipped),
+        "output readback \"rgb\" differs between rank zero and the peer",
+    );
+
+    // Differing byte count fails closed.
+    let mut resized = expected.clone();
+    resized[1].nbytes += 1;
+    error(
+        agree_output_digests(&expected, &resized),
+        "output readback \"audio\" differs between rank zero and the peer",
+    );
+
+    // Missing peer digest fails closed.
+    error(
+        agree_output_digests(&expected, &expected[..1]),
+        "peer output readback count differs from the graph bindings",
+    );
+
+    // Rank zero mismatch fails closed.
+    let bad_root = FrameCompletion {
+        outputs: root.outputs[..2].to_vec(),
+        ..completion(1, 0)
+    };
+    error(
+        root_output_digests(&bad_root, &descriptor).map(|_| ()),
+        "rank-zero output readbacks differ from the graph bindings",
+    );
 }

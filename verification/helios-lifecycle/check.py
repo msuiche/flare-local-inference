@@ -793,6 +793,35 @@ def main():
                  "    let requires_empty_queue = requires_empty_queue;",
                  "DiffusionDenoise must not chain an output_bindings graph"),
             ])
+            check_mutations(cargo, ROOT / "helios/src/execution/threaded/protocol.rs",
+                "execution::threaded::protocol_tests::rank_outputs_agree_only_when_every_all_rank_copy_is_identical", [
+                ("differing all-rank output bytes agree",
+                 "            || copy.bytes != output.bytes\n", "",
+                 "output readback \"rgb\" differs between rank zero and the peer"),
+                ("differing all-rank output layout agrees",
+                 "            || copy.dtype != output.dtype\n"
+                 "            || copy.shape != output.shape\n",
+                 "            || false\n",
+                 "output readback \"rgb\" differs between rank zero and the peer"),
+                ("absent peer output copy agrees",
+                 "    if peer.outputs.len() != all_rank_copies().count() {", "    if false {",
+                 "peer output readback count differs from the graph bindings"),
+                ("mismatched rank-zero outputs agree",
+                 "    if root.outputs.len() != descriptor.output_bindings.len()\n", "    if false\n",
+                 "rank-zero output readbacks differ from the graph bindings"),
+            ])
+            check_mutations(cargo, ROOT / "helios/src/execution/threaded/protocol.rs",
+                "execution::threaded::protocol_tests::rank_output_digests_agree_only_when_length_and_blake2b_match", [
+                ("differing peer output digest agrees",
+                 "            || actual.digest != expected.digest\n", "",
+                 "output readback \"rgb\" differs between rank zero and the peer"),
+                ("differing peer output digest nbytes agrees",
+                 "            || actual.nbytes != expected.nbytes\n", "",
+                 "output readback \"audio\" differs between rank zero and the peer"),
+                ("absent peer output digest agrees",
+                 "    if peer_digests.len() != root_digests.len() {", "    if false {",
+                 "peer output readback count differs from the graph bindings"),
+            ])
             check_mutations(cargo, ROOT / "helios/src/execution/manifest.rs", RANK_TEST, [
                 ("output_bindings graph pipelines",
                  "        self.kind.pipelines() && self.output_bindings.is_empty()",

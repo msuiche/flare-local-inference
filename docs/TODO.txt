@@ -307,11 +307,27 @@
     and coordinates `SleepController`, covered by CPU and Blackwell GPU
     sleep/wake tests, and the limitation in docs/api.md is removed.
 
-[ ] Support cross-rank bulk output gathering and agreement for `OutputReadback`
+[x] Support cross-rank bulk output gathering and agreement for `OutputReadback`
     bindings with `rank_zero_only = false` on multi-rank deployments
-    (`world_size > 1`, currently rejected at core selection and executor
-    startup). Close when peer outputs are transported and verified across ranks
-    and the multi-rank restriction in helios/manifest.md is removed.
+    (`world_size > 1`, previously rejected at core selection and executor
+    startup). Rank zero gathers every peer copy and verifies it against its own
+    copy (helios/manifest.md). CPU coordinator and socket tests cover agreement,
+    divergence, absent, and malformed payloads; live multi-GPU and multi-host
+    qualification remain open below.
+
+[ ] Qualify all-rank `OutputReadback` agreement (`rank_zero_only = false`) on
+    real multi-GPU and multi-host deployments. Close when a tensor-parallel
+    core that serves replicated diffusion outputs passes agreement on live
+    GPUs and a core whose ranks hold different bytes for one binding fails
+    closed without publishing the frame.
+
+[ ] Decide whether `OutputReadback` declares a shard layout so ranks that hold
+    different bytes of one binding can be assembled into one output on
+    multi-rank deployments. Assembly changes the captured-graph output
+    contract and needs project-owner approval; until then such buffers must
+    declare `rank_zero_only = true`, and differing bytes fail the frame. Close
+    when the contract is approved and specified in helios/manifest.md, or
+    rejected.
 
 [ ] Qualify remaining Gemma 4 vision configurations (`vision.patch_features = 768`
     alongside `ImageLayoutKind::Bracketed` and `ImagePreparationKind::AreaBudget`).

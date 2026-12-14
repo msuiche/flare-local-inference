@@ -7,7 +7,7 @@
 use std::{fmt::Write as _, time::Duration};
 
 use super::{ExecutionManifest, Fence, FrameCompletion, Result, VecDeque, invalid};
-use crate::execution::GraphKind;
+use crate::execution::{GraphDescriptor, GraphKind};
 
 pub(crate) trait PendingFrame {
     fn fence(&self) -> Fence;
@@ -202,6 +202,126 @@ pub(crate) fn pop_completed_front<P: PendingFrame>(pending: &mut VecDeque<P>) ->
         return None;
     }
     pending.pop_front()
+}
+
+/// Verify that a peer rank's bulk output readbacks agree with rank zero's copies.
+///
+/// A binding with `rank_zero_only == false` is copied on every rank, and every rank
+/// registers that buffer with the same dtype, shape, and extent. Rank zero reports one
+/// copy per declared binding in declaration order; the peer reports one copy per
+/// all-rank binding, also in declaration order. Each all-rank copy must be present on
+/// both ranks with equal dtype, shape, and bytes. The published completion keeps rank
+/// zero's copy. `OutputReadback` declares no shard layout, so distinct per-rank
+/// contents are a contract violation rather than an output to assemble.
+fn validate_root_outputs(
+    root: &FrameCompletion,
+    descriptor: &GraphDescriptor,
+) -> Result<()> {
+    if root.outputs.len() != descriptor.output_bindings.len()
+        || root
+            .outputs
+            .iter()
+            .zip(&descriptor.output_bindings)
+            .any(|(output, binding)| output.buffer_name != binding.buffer_name)
+    {
+        return Err(invalid(
+            "rank-zero output readbacks differ from the graph bindings",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn agree_outputs(
+    root: &FrameCompletion,
+    peer: &FrameCompletion,
+    descriptor: &GraphDescriptor,
+) -> Result<()> {
+    validate_root_outputs(root, descriptor)?;
+    let all_rank_copies = || {
+        descriptor
+            .output_bindings
+            .iter()
+            .zip(&root.outputs)
+            .filter(|(binding, _)| !binding.rank_zero_only)
+    };
+    if peer.outputs.len() != all_rank_copies().count() {
+        return Err(invalid(
+            "peer output readback count differs from the graph bindings",
+        ));
+    }
+    for ((binding, output), copy) in all_rank_copies().zip(&peer.outputs) {
+        if copy.buffer_name != binding.buffer_name
+            || copy.dtype != output.dtype
+            || copy.shape != output.shape
+            || copy.bytes != output.bytes
+        {
+            return Err(invalid(format!(
+                "output readback {:?} differs between rank zero and the peer",
+                binding.buffer_name
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) const OUTPUT_DIGEST_BYTES: usize = 32;
+
+/// Compact digest of one all-rank output readback carried over a socket `COMPLETE` packet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OutputDigest {
+    pub buffer_name: String,
+    pub nbytes: usize,
+    pub digest: [u8; OUTPUT_DIGEST_BYTES],
+}
+
+/// Compute the 32-byte Blake2b-256 digest of an output readback payload.
+pub(crate) fn output_digest(bytes: &[u8]) -> [u8; OUTPUT_DIGEST_BYTES] {
+    use blake2::{Blake2b, Digest, digest::consts::U32};
+    Blake2b::<U32>::digest(bytes).into()
+}
+
+/// Compute rank zero's expected `(buffer_name, nbytes, blake2b-256)` digests for every
+/// all-rank output binding of `descriptor` once per completing frame.
+pub(crate) fn root_output_digests(
+    root: &FrameCompletion,
+    descriptor: &GraphDescriptor,
+) -> Result<Vec<OutputDigest>> {
+    validate_root_outputs(root, descriptor)?;
+    Ok(descriptor
+        .output_bindings
+        .iter()
+        .zip(&root.outputs)
+        .filter(|(binding, _)| !binding.rank_zero_only)
+        .map(|(binding, output)| OutputDigest {
+            buffer_name: binding.buffer_name.clone(),
+            nbytes: output.bytes.len(),
+            digest: output_digest(&output.bytes),
+        })
+        .collect())
+}
+
+/// Verify that a socket peer's `(nbytes, blake2b-256)` output digests match rank zero's copies.
+pub(crate) fn agree_output_digests(
+    root_digests: &[OutputDigest],
+    peer_digests: &[OutputDigest],
+) -> Result<()> {
+    if peer_digests.len() != root_digests.len() {
+        return Err(invalid(
+            "peer output readback count differs from the graph bindings",
+        ));
+    }
+    for (expected, actual) in root_digests.iter().zip(peer_digests) {
+        if actual.buffer_name != expected.buffer_name
+            || actual.nbytes != expected.nbytes
+            || actual.digest != expected.digest
+        {
+            return Err(invalid(format!(
+                "output readback {:?} differs between rank zero and the peer",
+                expected.buffer_name
+            )));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn format_completion_deadline_error<P: PendingFrame>(

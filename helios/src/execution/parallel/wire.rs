@@ -8,7 +8,10 @@ use std::io::{ErrorKind, IoSlice, Read, Write};
 use std::time::{Duration, Instant};
 
 use crate::cache::Fence;
-use crate::execution::{ExecutionManifest, FrameCompletion, OwnedUpload, RankStream, Upload};
+use crate::execution::threaded::protocol::{OUTPUT_DIGEST_BYTES, OutputDigest, output_digest};
+use crate::execution::{
+    BufferReadback, ExecutionManifest, FrameCompletion, OwnedUpload, RankStream, Upload,
+};
 use crate::{Error, ExecutionError, Failure, Result};
 
 pub(super) const HELLO: u8 = 1;
@@ -459,8 +462,21 @@ pub(super) fn validate_completion_packet(manifest: &ExecutionManifest) -> Result
         .and_then(|n| manifest.request_capacity().checked_mul(manifest.completion_token_capacity - 1)
             .and_then(|sidecar| sidecar.checked_mul(4 * sidecars)).and_then(|sidecar| n.checked_add(sidecar)))
         .and_then(|n| n.checked_add((9 + 2 * readiness) * 8));
-    if bytes.is_none_or(|bytes| bytes > MAX_PACKET) {
-        return Err(invalid("prepared completion frame exceeds the tensor-parallel control packet capacity"));
+    let too_large = || invalid("prepared completion frame exceeds the tensor-parallel control packet capacity");
+    let room = bytes.and_then(|n| MAX_PACKET.checked_sub(n)).ok_or_else(too_large)?;
+    // Only the completing graph contributes a trailer: an 8-byte count word plus 40 bytes
+    // (8-byte nbytes + 32-byte Blake2b-256 digest) per all-rank output binding.
+    // No all-rank outputs means no trailer bytes.
+    for graph in &manifest.graphs {
+        let count = graph.all_rank_output_bindings().count();
+        if count > 0 {
+            let trailer = count
+                .checked_mul(OUTPUT_DIGEST_WIRE_BYTES)
+                .and_then(|n| n.checked_add(8));
+            if trailer.and_then(|n| room.checked_sub(n)).is_none() {
+                return Err(too_large());
+            }
+        }
     }
     Ok(())
 }
@@ -804,4 +820,70 @@ pub(super) fn timing(reader: &mut Reader<'_>) -> Result<super::super::ExecutionT
         wall_ns,
         queued: queued == 1,
     })
+}
+
+/// Per-binding socket trailer width: 8-byte byte length + 32-byte Blake2b-256 digest.
+pub(super) const OUTPUT_DIGEST_WIRE_BYTES: usize = 8 + OUTPUT_DIGEST_BYTES;
+
+/// Append compact `(nbytes, blake2b-256)` digests of a rank's all-rank output readbacks
+/// to an encoded `COMPLETE` packet: a count word, then one 8-byte byte length and 32-byte
+/// Blake2b-256 digest per output in binding declaration order. A frame without all-rank
+/// outputs appends nothing, so its packet is unchanged.
+pub(super) fn append_output_digests(bytes: &mut Vec<u8>, outputs: &[BufferReadback]) {
+    if outputs.is_empty() {
+        return;
+    }
+    bytes.reserve(8 + outputs.len() * OUTPUT_DIGEST_WIRE_BYTES);
+    number(bytes, outputs.len());
+    for output in outputs {
+        number(bytes, output.bytes.len());
+        bytes.extend_from_slice(&output_digest(&output.bytes));
+    }
+}
+
+/// Read a peer's `(nbytes, blake2b-256)` digests for `graph`'s all-rank output readbacks
+/// from the rest of an encoded `COMPLETE` packet. Names, dtypes, and shapes come from rank
+/// zero's manifest, which the peer's `HELLO` layout matched.
+pub(super) fn output_digests(
+    reader: &mut Reader<'_>,
+    manifest: &ExecutionManifest,
+    graph: usize,
+) -> Result<Vec<OutputDigest>> {
+    let Some(descriptor) = manifest.graphs.get(graph) else {
+        return end_without_outputs(reader);
+    };
+    let expected = descriptor.all_rank_output_bindings().count();
+    if expected == 0 {
+        return end_without_outputs(reader);
+    }
+    if reader.number()? != expected {
+        return Err(invalid("rank output readback count differs from its ABI"));
+    }
+    descriptor
+        .all_rank_output_bindings()
+        .map(|binding| {
+            let buffer = manifest.buffer(&binding.buffer_name)?;
+            let nbytes = reader.number()?;
+            if nbytes != buffer.nbytes {
+                return Err(invalid("rank output readback size differs from its ABI"));
+            }
+            let digest: [u8; OUTPUT_DIGEST_BYTES] = reader
+                .bytes(OUTPUT_DIGEST_BYTES)?
+                .try_into()
+                .expect("exact digest length");
+            Ok(OutputDigest {
+                buffer_name: binding.buffer_name.clone(),
+                nbytes,
+                digest,
+            })
+        })
+        .collect()
+}
+
+fn end_without_outputs(reader: &mut Reader<'_>) -> Result<Vec<OutputDigest>> {
+    if reader.0.is_empty() {
+        Ok(Vec::new())
+    } else {
+        Err(invalid("rank completion size differs from its ABI"))
+    }
 }

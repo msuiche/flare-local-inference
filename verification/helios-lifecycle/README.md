@@ -206,7 +206,16 @@ identity remain external to these helper checks.
 
 Queue removal happens before completion agreement and timing merging. The model's
 removed fence represents bookkeeping removal, not successful publication to the
-scheduler. Tests exercise a rejected agreement after removal.
+scheduler. Tests exercise a rejected agreement after removal. After the record
+agreement, each peer's copies of the bindings every rank read back
+(`rank_zero_only = false`) must match rank zero's copies in name, dtype, shape,
+and bytes; an absent, extra, or differing copy is rejected at the same point.
+`agree_outputs` (threaded full-copy agreement) and `agree_output_digests`
+(socket compact `(nbytes, blake2b-256)` agreement, sharing rank-zero binding
+validation via `validate_root_outputs`) compare outputs sequentially and are
+outside the TLA+ projection. CPU tests cover agreement, divergence, and absent
+copies on both paths, and `check.py --mutations` breaks each of their
+comparisons.
 
 `RankDispatch.tla` separately models three ordered peer sends, local submission,
 independent rank completion, failure, publication, and release. A peer may finish

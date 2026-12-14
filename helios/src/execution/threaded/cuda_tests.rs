@@ -117,11 +117,20 @@ fn four_cuda_rank_threads_preserve_two_frames_and_device_continuations() {
 
 mod synthetic_cuda_fault_tests {
     use super::*;
-    use crate::execution::{COMPLETION_METADATA_FIELDS, GraphKind, Upload};
+    use crate::execution::{
+        COMPLETION_METADATA_FIELDS, BufferDescriptor, Dtype, GraphKind, OutputReadback, Upload,
+    };
     use crate::runtime_core::driver::{CopyEndpoint, CopyParams, Driver, Handle};
     use std::ptr::null_mut;
 
     const VECTOR_RECORD_FIELDS: usize = COMPLETION_METADATA_FIELDS + 16;
+    const OUTPUT_BYTES: usize = 4 * 2 * 2 * 3;
+
+    fn output_bytes(pattern: u8) -> Vec<u8> {
+        (0..OUTPUT_BYTES)
+            .map(|index| (index as u8).wrapping_mul(pattern))
+            .collect()
+    }
 
     fn encoded_completion_template(
         consumed_tokens: i64,
@@ -172,7 +181,7 @@ mod synthetic_cuda_fault_tests {
     }
 
     impl SyntheticRank {
-        fn new(ordinal: i32, diverge_graph1: bool) -> Self {
+        fn new(ordinal: i32, diverge_graph1: bool, output_pattern: Option<u8>) -> Self {
             let driver = Driver::load().expect("CUDA driver must load");
             let mut device = 0;
             let mut context = null_mut();
@@ -201,7 +210,8 @@ mod synthetic_cuda_fault_tests {
                                submission_sequence: u64,
                                completion_records: u64,
                                tokens: u64,
-                               device_sink: u64|
+                               device_sink: u64,
+                               output_copy: Option<(u64, u64)>|
              -> Handle {
                 let mut graph = null_mut();
                 unsafe {
@@ -264,6 +274,9 @@ mod synthetic_cuda_fault_tests {
                         );
                     }
                     add_copy(tokens, device_sink, 32, None);
+                    if let Some((source, destination)) = output_copy {
+                        add_copy(source, destination, OUTPUT_BYTES, None);
+                    }
                 }
                 templates.push(graph);
                 graph
@@ -305,6 +318,13 @@ mod synthetic_cuda_fault_tests {
             let completion_records = alloc(&driver, &mut allocations, records_bytes);
             let tokens = alloc(&driver, &mut allocations, 32);
             let device_sink = alloc(&driver, &mut allocations, 32);
+            let (rgb_source, rgb_output) = output_pattern.map_or((0, 0), |_| {
+                let source = alloc(&driver, &mut allocations, OUTPUT_BYTES);
+                (
+                    source,
+                    alloc(&driver, &mut allocations, OUTPUT_BYTES),
+                )
+            });
             let normal_template = alloc(&driver, &mut allocations, slot_bytes);
 
             let normal_bytes = encoded_completion_template(4, 1, 42);
@@ -323,6 +343,17 @@ mod synthetic_cuda_fault_tests {
                     .check("cuMemsetD8_v2", (driver.zero)(device_sink, 0, 32))
                     .unwrap();
             }
+            if let Some(pattern) = output_pattern {
+                let bytes = output_bytes(pattern);
+                unsafe {
+                    driver
+                        .check(
+                            "cuMemcpyHtoD_v2",
+                            (driver.upload)(rgb_source, bytes.as_ptr().cast(), bytes.len()),
+                        )
+                        .unwrap();
+                }
+            }
 
             let normal_graph = build_graph(
                 &driver,
@@ -333,6 +364,7 @@ mod synthetic_cuda_fault_tests {
                 completion_records,
                 tokens,
                 device_sink,
+                output_pattern.map(|_| (rgb_source, rgb_output)),
             );
             // Manifest::validate requires unique executable handles per graph entry, so instantiate
             // distinct CUgraphExec handles from the shared normal_graph template when graphs match.
@@ -362,6 +394,7 @@ mod synthetic_cuda_fault_tests {
                     completion_records,
                     tokens,
                     device_sink,
+                    output_pattern.map(|_| (rgb_source, rgb_output)),
                 );
                 instantiate_graph(&driver, &mut executables, divergent_graph)
             } else {
@@ -397,6 +430,20 @@ mod synthetic_cuda_fault_tests {
             init_graph.kind = GraphKind::Init;
             init_graph.handle = exec_init as usize;
             manifest.graphs.push(init_graph);
+            if output_pattern.is_some() {
+                manifest.buffers.push(BufferDescriptor {
+                    name: "rgb_output".into(),
+                    address: rgb_output as usize,
+                    nbytes: OUTPUT_BYTES,
+                    dtype: Dtype::Uint8,
+                    shape: vec![4, 2, 2, 3],
+                    strides: vec![2 * 2 * 3, 2 * 3, 3, 1],
+                });
+                manifest.graphs[0].output_bindings.push(OutputReadback {
+                    buffer_name: "rgb_output".into(),
+                    rank_zero_only: false,
+                });
+            }
             manifest
                 .validate()
                 .expect("synthetic manifest must validate");
@@ -500,7 +547,7 @@ mod synthetic_cuda_fault_tests {
 
     fn four_rank_executor(diverge_rank: Option<i32>) -> (Vec<SyntheticRank>, ThreadedExecutor) {
         let ranks: Vec<_> = (0..4)
-            .map(|d| SyntheticRank::new(d, diverge_rank == Some(d)))
+            .map(|d| SyntheticRank::new(d, diverge_rank == Some(d), None))
             .collect();
         let mut manifests: Vec<_> = ranks.iter().map(|r| r.manifest.clone()).collect();
         let root_manifest = manifests.remove(0);
@@ -857,6 +904,55 @@ mod synthetic_cuda_fault_tests {
 
             close_and_assert_clean(executor, &format!("round {round}"));
             drop(ranks);
+        }
+    }
+
+    fn four_rank_output_executor(
+        divergent_rank: Option<i32>,
+    ) -> (Vec<SyntheticRank>, ThreadedExecutor) {
+        let ranks: Vec<_> = (0..4)
+            .map(|d| {
+                let pattern = if divergent_rank == Some(d) { 0x1d } else { 0x07 };
+                SyntheticRank::new(d, false, Some(pattern))
+            })
+            .collect();
+        let mut manifests: Vec<_> = ranks.iter().map(|r| r.manifest.clone()).collect();
+        let root_manifest = manifests.remove(0);
+        let executor = unsafe { ThreadedExecutor::new(root_manifest, manifests).unwrap() };
+        (ranks, executor)
+    }
+
+    #[test]
+    #[ignore = "requires four assigned CUDA devices"]
+    fn four_assigned_cuda_devices_verify_all_rank_output_readbacks_before_publication() {
+        require_four_cuda_devices();
+        let payload = tokens_payload([7, 8, 9, 10]);
+        let uploads = tokens_upload(&payload, 0);
+
+        // 1. Every rank holds the same bytes for the binding that all ranks read back.
+        {
+            let (_ranks, mut executor) = four_rank_output_executor(None);
+            let fence = executor.submit(0, &uploads, false).unwrap().unwrap();
+            let completion = poll_until_completion(&mut executor);
+            assert_eq!(completion.fence, fence);
+            assert_eq!(completion.outputs.len(), 1);
+            assert_eq!(completion.outputs[0].buffer_name, "rgb_output");
+            assert_eq!(completion.outputs[0].bytes, output_bytes(0x07));
+            close_and_assert_clean(executor, "all-rank output agreement");
+        }
+
+        // 2. Rank 2 holds different bytes: the frame is not published and the executor poisons.
+        {
+            let (_ranks, mut executor) = four_rank_output_executor(Some(2));
+            executor.submit(0, &uploads, false).unwrap().unwrap();
+            let err = poll_until_error(&mut executor, "expected all-rank output disagreement");
+            assert!(
+                err.contains(
+                    "rank 2: output readback \"rgb_output\" differs between rank zero and the peer"
+                ),
+                "{err}"
+            );
+            close_and_assert_poisoned(executor, "all-rank output disagreement");
         }
     }
 }
