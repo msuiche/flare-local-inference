@@ -2093,14 +2093,32 @@ impl Root {
         validate_name(candidate, "entry id")?;
         let _publication = Lock::shared(self.publication_lock())?;
         let _coordination = Lock::exclusive(self.lock_path("models", model))?;
-        for suffix in 1..=9999u32 {
+        let directory = self.root.join("models").join(model);
+        // Pruning orders same-minute versions by ordinal. Filling a gap left by
+        // removal would make this install look older than a published version.
+        let mut first_suffix = 1;
+        if let Some(base) = super::naming::parse_version(candidate)
+            && base.ordinal == 1
+            && directory.try_exists().map_err(failure)?
+        {
+            for entry in fs::read_dir(&directory).map_err(failure)? {
+                let name = entry.map_err(failure)?.file_name();
+                if let Some(version) = name.to_str().and_then(super::naming::parse_version)
+                    && version.build == base.build
+                    && version.timestamp == base.timestamp
+                {
+                    first_suffix = first_suffix.max(version.ordinal.saturating_add(1));
+                }
+            }
+        }
+        for suffix in first_suffix..=9999u32 {
             let id = if suffix == 1 {
                 candidate.to_owned()
             } else {
                 format!("{candidate}-{suffix}")
             };
             validate_name(&id, "entry id")?;
-            if fs::symlink_metadata(self.root.join("models").join(model).join(&id)).is_ok() {
+            if fs::symlink_metadata(directory.join(&id)).is_ok() {
                 continue;
             }
             let Some(reservation) = Lock::try_exclusive(self.entry_lock(model, &id))? else {
@@ -8119,6 +8137,36 @@ mod tests {
         assert!(root.payload(id_old_tp4).unwrap().is_none());
         assert!(root.payload(id_shared).unwrap().is_some());
         assert!(root.payload(id_custom).unwrap().is_some());
+    }
+
+    #[test]
+    fn prune_versions_keeps_the_latest_same_minute_install_after_removal() {
+        let temporary = Temporary::new();
+        let root = temporary.root();
+        let model = "fixture";
+        let candidate = "gb202-tp1-202611281000";
+        let install = |name: &str, weights: &[u8]| {
+            let directory = temporary.0.join(name);
+            let id = PayloadId::of(weights);
+            let publisher = publish_fixture(&directory, &[("weights", weights)], &[(id, 0)]);
+            let staging = root.stage_named(model, candidate).unwrap();
+            let plan = root
+                .plan_acquisition(core_source(&directory, &publisher))
+                .unwrap();
+            let entry = root.install_planned_named(plan, staging).unwrap();
+            entry.id().to_owned()
+        };
+
+        let first = install("first", b"weights1");
+        install("second", b"weights2");
+        root.remove(model, &first, false).unwrap();
+        let latest = install("third", b"weights3");
+
+        root.prune_versions().unwrap();
+        root.collect().unwrap();
+        assert_eq!(root.versions(model).unwrap(), [latest]);
+        assert!(root.payload(PayloadId::of(b"weights3")).unwrap().is_some());
+        assert!(root.payload(PayloadId::of(b"weights2")).unwrap().is_none());
     }
 
     #[test]
