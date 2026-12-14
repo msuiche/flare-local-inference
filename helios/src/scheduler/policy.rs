@@ -1856,7 +1856,7 @@ impl RequestScheduler {
                         value.prefill_within(
                             work,
                             r.initial_prefill_tokens(),
-                            r.scheduled_consumed + work as u64 == r.prompt_tokens as u64,
+                            r.prefill_emits_token(r.scheduled_consumed as usize + work),
                         ),
                     );
                 }
@@ -1909,7 +1909,7 @@ impl RequestScheduler {
                         value.prefill_within(
                             work,
                             r.initial_prefill_tokens(),
-                            r.scheduled_consumed + work as u64 == r.prompt_tokens as u64,
+                            r.prefill_emits_token(r.scheduled_consumed as usize + work),
                         ),
                     );
                 }
@@ -2573,7 +2573,7 @@ impl RequestScheduler {
         value: LaneValue,
     ) -> f64 {
         let end = r.scheduled_consumed as usize + tokens;
-        let first_output = end == r.prompt_tokens;
+        let first_output = r.prefill_emits_token(end);
         let initial = r.initial_prefill_tokens();
         let mut val = value.prefill_within(tokens, initial, first_output);
         if !first_output

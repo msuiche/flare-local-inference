@@ -346,7 +346,7 @@ impl RequestScheduler {
                 if work == 0 {
                     continue;
                 }
-                let first_output = start + work == request.prompt_tokens;
+                let first_output = request.prefill_emits_token(start + work);
                 let kind = self.resolve_prefill_kind_from(request, start, capacity, work, cut);
                 if terminal_only && kind == GraphKind::Prefill {
                     continue;
@@ -415,7 +415,7 @@ impl RequestScheduler {
                         let ns = predictor.predict(work, request.consumed_tokens);
                         if ns > 0 {
                             let per_ms = 1e6 / ns as f64;
-                            let first = start + work == request.prompt_tokens;
+                            let first = request.prefill_emits_token(start + work);
                             token_rate = token_rate.max((work as f64 + f64::from(first)) * per_ms);
                         }
                     }

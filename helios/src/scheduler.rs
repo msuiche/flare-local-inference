@@ -343,6 +343,10 @@ impl LiveRequest {
         if self.prompt_logprobs { GraphKind::ScoredPrefill } else { GraphKind::Prefill }
     }
 
+    fn prefill_emits_token(&self, end: usize) -> bool {
+        end == self.prompt_tokens && self.max_new_tokens > 0
+    }
+
     pub(crate) fn feature_index(&self, canonical: i32) -> Result<i64> {
         if canonical < 0 {
             return Ok(i64::from(canonical));

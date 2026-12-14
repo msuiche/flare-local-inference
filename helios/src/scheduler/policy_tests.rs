@@ -7504,6 +7504,46 @@ fn unmeasured_terminal_prefill_discovery_uses_terminal_catalog_and_mixed_respect
 }
 
 #[test]
+fn score_only_prefill_earns_no_generated_token_credit() {
+    let mut s = super::tests::scheduler(2, 16, 0);
+    s.configure_policy(PolicyConfig {
+        output_token_value: 64.0,
+        token_fairness: 0.0,
+        ..Default::default()
+    })
+    .unwrap();
+    s.scored_prefill_graphs(&[512]).unwrap();
+    let mut graphs = super::tests::duration_graphs(2);
+    let mut scored = graphs
+        .iter()
+        .find(|g| g.kind == GraphKind::Prefill && g.token_capacity == 512)
+        .unwrap()
+        .clone();
+    scored.kind = GraphKind::ScoredPrefill;
+    scored.name = "scored-512".into();
+    scored.estimated_duration_ns = MS;
+    graphs.push(scored);
+    s.measured_graph_durations(&graphs).unwrap();
+
+    let scored_prompt = |tokens, budget| RequestSpec {
+        prompt_logprobs: true,
+        ..super::tests::spec(tokens, budget)
+    };
+    let score_only = s.admit(scored_prompt(128, 0)).unwrap();
+    let generating = s.admit(scored_prompt(96, 1)).unwrap();
+    initialize(&mut s, score_only);
+    initialize(&mut s, generating);
+
+    // Both prompts finish in one millisecond. Only the shorter one earns 64 units for output.
+    let plan = s.plan().unwrap();
+    assert_eq!(plan.kind, GraphKind::ScoredPrefill);
+    assert_eq!(plan.lanes[0].request, generating);
+    let token_rate = |handle| s.service_rates(s.request(handle).unwrap()).0;
+    assert_eq!(token_rate(score_only), Some(128.0));
+    assert_eq!(token_rate(generating), Some(97.0));
+}
+
+#[test]
 fn first_output_wait_pricing_is_inert_for_throughput_zero_decoders_and_score_only() {
     // 1. Throughput policy (`decode_age_price == 0.0`) leaves `first_output_value == 0.0`.
     let mut tp = interactive_engine(4, false);
