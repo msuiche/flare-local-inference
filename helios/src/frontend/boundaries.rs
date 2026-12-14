@@ -60,20 +60,29 @@ pub(super) fn token_ends(
     let mut result = Vec::with_capacity(cuts.len());
     let mut tokens = 0;
     let mut prefix_end = 0;
+    let mut last_safe = 0;
     for (byte, hint) in cuts {
         let byte = byte.min(text_len);
-        while tokens < offsets.len() && prefix_end.max(offsets[tokens].1) <= byte {
-            prefix_end = prefix_end.max(offsets[tokens].1);
+        while tokens < offsets.len() && offsets[tokens].1 <= byte {
             tokens += 1;
+            // A crossing token can overlap several tokens that share a Unicode character.
+            // Only hints may retreat to the last prefix disjoint from the entire suffix.
+            if !hints.is_empty() {
+                prefix_end = prefix_end.max(offsets[tokens - 1].1);
+                if prefix_end <= suffix_start[tokens] {
+                    last_safe = tokens;
+                }
+            }
         }
-        // Hints may floor a crossing token; overlapping Unicode spans still cannot split.
-        let boundary = if hint { prefix_end } else { byte };
-        if tokens > 0
-            && tokens < offsets.len()
-            && suffix_start[tokens] >= boundary
-            && result.last() != Some(&tokens)
-        {
-            result.push(tokens);
+        let end = if hint {
+            last_safe
+        } else if suffix_start[tokens] >= byte {
+            tokens
+        } else {
+            continue;
+        };
+        if end > 0 && end < offsets.len() && result.last() != Some(&end) {
+            result.push(end);
         }
     }
     Ok(result)
@@ -105,6 +114,14 @@ mod tests {
         );
         assert!(token_ends(&[4, 2], &[], &[(0, 2), (2, 6)], 6).is_err());
         assert!(token_ends(&[2], &[], &[(0, 7)], 6).is_err());
+    }
+
+    #[test]
+    fn checkpoint_hint_skips_the_entire_overlapping_token_group() {
+        let offsets = [(0, 1), (1, 4), (1, 4), (1, 5), (5, 6)];
+        assert_eq!(token_ends(&[4, 5], &[], &offsets, 6).unwrap(), [4]);
+        assert_eq!(token_ends(&[4, 5], &[4, 5], &offsets, 6).unwrap(), [1, 4]);
+        assert!(token_ends(&[], &[4], &offsets[1..], 6).unwrap().is_empty());
     }
 
     #[test]

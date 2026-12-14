@@ -121,6 +121,30 @@ fn bpe_crossings_and_unicode_offsets_use_the_complete_encoding() {
 }
 
 #[test]
+fn checkpoint_hint_keeps_a_reusable_prefix_when_a_merge_spans_text_blocks() {
+    // Byte-level BPE merges the last byte of é with the s in the next block.
+    let frontend = frontend_with_merges(
+        "{% for part in messages[0].content %}{{ part.text }}{% endfor %}{% mark %}",
+        TemplateEncoding::Text,
+        vec![("©".into(), "s".into())],
+    );
+    let prefix = frontend.encode("Les caf", false).unwrap();
+    for suffix in ["s ouverts", "s fermés"] {
+        let mut messages = [json!({"role":"user", "content":[
+            {"type":"text", "text":"Les café"}, {"type":"text", "text":suffix}
+        ]})];
+        let plain = frontend.render_chat(&messages, &Map::new()).unwrap();
+        messages[0]["_checkpoint_hints"] = json!([1]);
+        let marked = frontend.render_chat(&messages, &Map::new()).unwrap();
+        assert_eq!(marked.text, plain.text);
+        assert_eq!(marked.token_ids, plain.token_ids);
+        assert!(plain.message_boundaries.is_empty());
+        assert_eq!(marked.message_boundaries, [prefix.len()]);
+        assert!(marked.token_ids.starts_with(&prefix));
+    }
+}
+
+#[test]
 fn continuation_clips_marks_and_segments_before_mapping() {
     let frontend=frontend("{% for m in messages %}{{m.content}}{% mark %}|{% endfor %}",TemplateEncoding::Text);
     let rendered=frontend.render_chat(&[json!({"role":"user","content":"A"}),json!({"role":"assistant","content":"café  "})],
