@@ -256,7 +256,8 @@ def partition_dim1(tensor, lcm_shards: int, shard_indices: Sequence[int]) -> Par
             f'dim-1 extent {tensor.shape[1]} is not divisible by {len(indices)} shard indices'
         )
     outer_rows = int(tensor.shape[0])
-    row_bytes = int(tensor.stride(0)) * tensor.element_size()
+    # Contiguity does not constrain the leading stride of a single row.
+    row_bytes = math.prod(tensor.shape[1:]) * tensor.element_size()
     atom_row_bytes = row_bytes // len(indices)
     return Partitioned(
         lcm_shards=lcm_shards,

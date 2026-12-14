@@ -356,6 +356,16 @@ def test_combine_subcommand_removed_and_relocate_weights_registered():
     assert parsed.prefix == "weights/"
 
 
+def test_column_partitions_cover_only_the_single_row_weight_view():
+    import torch
+    from ignition.preparation.rebuild_manifest import partition_dim1
+
+    # A single row can be contiguous while retaining the wider parent row stride.
+    weight = torch.arange(16, dtype=torch.int16).reshape(2, 8)[1:, 2:6]
+    parts = partition_dim1(weight, 2, (0, 1)).parts
+    assert [(part.byte_offset, part.atom_row_bytes) for part in parts] == [(0, 4), (4, 4)]
+
+
 def test_strided_field_3d_and_partition_descriptors_validate():
     import torch
     from ignition.preparation.execution import StridedFieldSpec, StridedInitializerSpec
