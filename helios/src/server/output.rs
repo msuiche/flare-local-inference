@@ -310,28 +310,29 @@ impl<'a, P: ModelOutput> Decoder<'a, P> {
     ///
     /// A token's decoded text can stay in a parser buffer while the parser is
     /// still ruling out a delimiter, so a token that published nothing joins the
-    /// region of the next published span. A span that carries both regions
-    /// credits reasoning, which is the region it opens. Tokens that never
-    /// publish, such as the end-of-turn token, stay uncredited, and a span
-    /// published only from `finish()` credits the pool the same way. Worker-decoded
-    /// pieces are credited one piece at a time, so a batch that closes reasoning
-    /// and opens content credits only the pieces whose spans published
-    /// reasoning.
+    /// region of the next published span. Text and tool calls consume these
+    /// tokens without crediting reasoning. If a span also publishes reasoning,
+    /// reasoning takes precedence. Tokens that never publish, such as the
+    /// end-of-turn token, stay uncredited. The same rules apply to spans
+    /// published by `finish()` and to each worker-decoded piece in a batch.
     fn attribute(&mut self, tokens: u32, events: &[Event]) {
         self.unattributed_tokens += tokens;
         let mut reasoning = false;
-        let mut content = false;
+        let mut non_reasoning = false;
         for event in events {
             match event {
                 Event::Reasoning(text) if !text.is_empty() => reasoning = true,
-                Event::Content(text) if !text.is_empty() => content = true,
+                Event::Content(text) if !text.is_empty() => non_reasoning = true,
+                Event::ToolBegin { .. } | Event::ToolArguments { .. } | Event::ToolEnd { .. } => {
+                    non_reasoning = true;
+                }
                 _ => {}
             }
         }
         if reasoning {
             self.reasoning_tokens += self.unattributed_tokens;
             self.unattributed_tokens = 0;
-        } else if content {
+        } else if non_reasoning {
             self.unattributed_tokens = 0;
         }
     }

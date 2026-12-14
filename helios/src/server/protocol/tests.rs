@@ -1275,6 +1275,65 @@ fn messages_stream_reconstructs_ordered_buffered_blocks() {
     assert_eq!(json!(blocks), expected["content"]);
     assert_eq!(frames.last().unwrap().data["type"], "message_stop");
 }
+
+#[test]
+fn chat_usage_excludes_tool_calls_before_a_thinking_frame() {
+    use crate::{
+        output::{OutputConfig, OutputPipeline, tagged},
+        server::output::{Decoder, tests::frontend},
+    };
+
+    let pieces = [
+        "<|message_model|>",
+        "lookup",
+        "<|content_invoke_tool_json|>",
+        r#"{"name":"lookup","args":{"q":"café"}}"#,
+        "<|end_message|>",
+        "<|content_thinking|>",
+        "Plan",
+    ];
+    let frontend = frontend(&pieces);
+    let mut contracts: Value = serde_json::from_str(include_str!(
+        "../../../tests/support/contracts/inkling2_frontend.json"
+    ))
+    .unwrap();
+    let config = OutputConfig {
+        syntax: serde_json::from_value(contracts["text"].take()).unwrap(),
+        control_tokens: [0, 2, 4, 5]
+            .map(|id| (id, pieces[id as usize].into()))
+            .to_vec(),
+        content: tagged::OutputConfig {
+            start: tagged::OutputStart::RecipientFrame,
+            structured: false,
+            tools: vec![json!({"function":{"name":"lookup"}})],
+        },
+    };
+    let mut decoder = Decoder::<OutputPipeline>::new(&frontend, &[], Some(config));
+    let mut enc = encoder(Protocol::Chat);
+    let tokens = [0, 1, 2, 3, 4, 0, 5, 6, 4];
+    for token in tokens {
+        enc.apply(0, decoder.push(token).unwrap()).unwrap();
+    }
+    enc.apply(0, decoder.finish(Termination::Eos).unwrap())
+        .unwrap();
+    enc.report_reasoning_tokens(0, decoder.reasoning_tokens());
+    let frames = enc
+        .finish(0, Termination::Eos, tokens.len() as u32, 0, None)
+        .unwrap();
+    let response = enc.response();
+    let message = &response["choices"][0]["message"];
+    assert_eq!(
+        message["tool_calls"][0]["function"]["arguments"],
+        r#"{"q":"café"}"#
+    );
+    assert_eq!(message["reasoning_content"], "Plan");
+    let usage = &response["usage"];
+    assert_eq!(usage["completion_tokens"], tokens.len());
+    // The thinking frame contributes its two headers and the token spelling "Plan".
+    assert_eq!(usage["completion_tokens_details"]["reasoning_tokens"], 3);
+    assert_eq!(&frames[frames.len() - 2].data["usage"], usage);
+}
+
 #[test]
 fn chat_usage_reports_reasoning_tokens_and_completions_omits_them() {
     let mut chat = encoder(Protocol::Chat);
