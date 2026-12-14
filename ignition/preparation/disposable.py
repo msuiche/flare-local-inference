@@ -10,7 +10,7 @@ import torch
 
 
 def storage_ranges(values):
-    """Deduplicate backing storage for explicitly declared scratch tensor trees."""
+    """Keep the largest declared backing extent at each scratch address."""
     storage = {}
 
     def visit(value):
@@ -21,8 +21,9 @@ def storage_ranges(values):
             if value.is_meta:
                 raise ValueError("export scratch must have materialized storage")
             backing = value.untyped_storage()
-            if backing.nbytes():
-                storage[backing.data_ptr()] = backing.nbytes()
+            if nbytes := backing.nbytes():
+                address = backing.data_ptr()
+                storage[address] = max(nbytes, storage.get(address, 0))
         elif is_dataclass(value):
             for field in fields(value):
                 visit(getattr(value, field.name))
