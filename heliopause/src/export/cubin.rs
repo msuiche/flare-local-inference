@@ -327,10 +327,20 @@ impl<'a> Elf<'a> {
 }
 
 fn is_debug_section(name: &[u8]) -> bool {
-    [b".debug".as_slice(), b".zdebug", b".nv_debug"]
-        .iter()
-        .any(|needle| name.windows(needle.len()).any(|w| w == *needle))
-        || name == b".comment"
+    // Relocations and Mercury can wrap a section name. After the section kind,
+    // a suffix such as `debug_tiles` in `.text.debug_tiles` names the kernel.
+    let Some(section) = name.strip_prefix(b".") else {
+        return false;
+    };
+    let kind = section
+        .split(|&byte| byte == b'.')
+        .find(|part| !matches!(*part, b"rel" | b"rela" | b"nv" | b"merc" | b"capmerc"));
+    name == b".comment"
+        || kind.is_some_and(|kind| {
+            kind.starts_with(b"debug")
+                || kind.starts_with(b"zdebug")
+                || kind.starts_with(b"nv_debug")
+        })
 }
 
 fn is_mercury_section(section: &Section, name: &[u8]) -> bool {
@@ -1651,6 +1661,51 @@ mod tests {
     }
 
     #[test]
+    fn pruning_preserves_debug_prefixed_kernel_sections() {
+        let mut image = multi_kernel_cubin_with(FixtureOptions {
+            use_externs_attr: true,
+            extra_section: Some((
+                b".rela.debug_info".to_vec(),
+                SHT_RELA,
+                0,
+                3,
+                15,
+                8,
+                24,
+                vec![0; 24],
+            )),
+            ..Default::default()
+        });
+        // Rename the live symbol and its sections without shifting string table offsets.
+        for entry in image.split_mut(|&byte| byte == 0) {
+            if entry.ends_with(b"live_kernel") {
+                let start = entry.len() - b"live_kernel".len();
+                entry[start..].copy_from_slice(b"debug_tiles");
+            }
+        }
+
+        let clean = strip_debug(&image).unwrap();
+        let stripped = Elf::parse(&clean).unwrap();
+        assert_eq!(stripped.sections[15].size, 0);
+        assert_eq!(stripped.sections[16].size, 0);
+
+        let pruned = strip_and_prune(&image, &BTreeSet::from(["debug_tiles"])).unwrap();
+        let elf = Elf::parse(&pruned).unwrap();
+        let contents = |name: &[u8]| {
+            elf.sections
+                .iter()
+                .position(|s| elf.string(elf.names, s.name).unwrap() == name)
+                .map(|i| elf.contents(i).unwrap())
+        };
+        assert_eq!(contents(b".text.debug_tiles").unwrap(), &[0x11; 64]);
+        assert_eq!(contents(b".nv.constant0.debug_tiles").unwrap(), &[0xaa; 64]);
+        // Only the kernel's .nv.info entry references this helper.
+        assert_eq!(contents(b".text.helper_fn").unwrap(), &[0x22; 32]);
+        assert!(contents(b".text.dead_kernel").is_none());
+        assert!(contents(b".debug_info").is_none());
+    }
+
+    #[test]
     fn pruning_preserves_standalone_and_no_phdr_modules() {
         let original = multi_kernel_cubin(false);
         let standalone = strip_and_prune(&original, &BTreeSet::new()).unwrap();
@@ -1900,6 +1955,32 @@ mod tests {
         put(&mut image, 60, defs.len() as u64, 2);
         put(&mut image, 62, 1, 2);
         image
+    }
+
+    #[test]
+    fn stripping_preserves_debug_prefixed_kernel_sections_in_mercury() {
+        let image = state_fixture_cubin(
+            &[
+                (
+                    b".nv.capmerc.text.debug_tiles",
+                    1,
+                    SHF_CUDA_MERCURY,
+                    16,
+                    vec![1; 16],
+                ),
+                (b".nv_debug_line_sass", 1, 0, 8, vec![2; 8]),
+                (b".zdebug_line", 1, 0, 8, vec![3; 8]),
+                (b".nv.merc.debug_info", 1, SHF_CUDA_MERCURY, 8, vec![4; 8]),
+            ],
+            SHT_CUDA_MERC_SYMTAB,
+            &[(b"debug_tiles", 0x12, 5, 16)],
+        );
+        let clean = strip_debug(&image).unwrap();
+        let elf = Elf::parse(&clean).unwrap();
+        assert_eq!(elf.contents(5).unwrap(), &[1; 16]);
+        for section in &elf.sections[6..] {
+            assert_eq!(section.size, 0);
+        }
     }
 
     #[test]
