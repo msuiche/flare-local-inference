@@ -60,8 +60,11 @@ enum PollOutcome {
 
 pub(crate) fn endpoint_url(base_url: &str) -> String {
     let trimmed = base_url.trim().trim_end_matches('/');
-    if trimmed.ends_with("/v1/worker") {
+    let host_and_path = trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest);
+    if host_and_path.ends_with("/v1/worker") {
         trimmed.to_owned()
+    } else if host_and_path.ends_with("/v1") {
+        format!("{trimmed}/worker")
     } else {
         format!("{trimmed}/v1/worker")
     }
@@ -286,6 +289,19 @@ mod tests {
             endpoint_url("http://127.0.0.1:8000/v1/worker/"),
             "http://127.0.0.1:8000/v1/worker"
         );
+    }
+
+    #[test]
+    fn worker_endpoint_accepts_the_openai_api_base_url() {
+        assert_eq!(
+            endpoint_url("http://127.0.0.1:8000/v1"),
+            "http://127.0.0.1:8000/v1/worker"
+        );
+        assert_eq!(
+            endpoint_url("https://localhost/flare/v1/"),
+            "https://localhost/flare/v1/worker"
+        );
+        assert_eq!(endpoint_url("http://v1"), "http://v1/v1/worker");
     }
 
     #[test]
