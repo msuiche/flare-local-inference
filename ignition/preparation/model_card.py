@@ -4,6 +4,7 @@
 """The model license as the checkpoint's model card declares it."""
 
 from pathlib import Path
+from urllib.parse import quote
 
 from .protection import License
 
@@ -22,7 +23,7 @@ def model_license(snapshot, repository=None, revision=None, *, subpath=''):
     from ignition.declaration import validate_relative_path
 
     prefix = validate_relative_path(subpath, 'model card subpath') if subpath else ''
-    blob_prefix = f'{prefix}/' if prefix else ''
+    blob_prefix = f'{quote(prefix)}/' if prefix else ''
     card = Path(snapshot) / 'README.md'
     if not card.is_file():
         return None
@@ -44,13 +45,15 @@ def model_license(snapshot, repository=None, revision=None, *, subpath=''):
         pass
     elif isinstance(link, str) and link and base is not None and not link.startswith(('http://', '/')):
         relative = link[2:] if blob_prefix and link.startswith('./') else link
+        # Unlike a filename, a relative URL can contain delimiters and existing escapes.
+        relative = quote(relative, safe=":/?#[]@!$&'()*+,;=%")
         link = f'{base}/blob/{revision}/{blob_prefix}{relative}'
     else:
         link = ''
         stored = sorted(p.name for p in Path(snapshot).iterdir()
                         if p.is_file() and p.name.lower().startswith(('license', 'licence')))
         if stored and base is not None:
-            link = f'{base}/blob/{revision}/{blob_prefix}{stored[0]}'
+            link = f'{base}/blob/{revision}/{blob_prefix}{quote(stored[0])}'
         elif base is not None:
             link = base
     return License(str(name), link)

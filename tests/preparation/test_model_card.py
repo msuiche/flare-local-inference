@@ -19,6 +19,22 @@ def test_spdx_license_links_the_stored_license_file(tmp_path):
         'apache-2.0', 'https://huggingface.co/org/model/blob/abc123/LICENSE')
 
 
+def test_discovered_license_filename_is_encoded_as_a_path(tmp_path):
+    card(tmp_path, 'license: mit\n')
+    (tmp_path / 'LICENSE #1.txt').write_text('MIT License')
+    assert model_license(tmp_path, 'org/model', 'abc123') == License(
+        'mit', 'https://huggingface.co/org/model/blob/abc123/LICENSE%20%231.txt')
+
+
+def test_relative_license_link_preserves_url_syntax_under_an_overlay(tmp_path):
+    carrier = tmp_path / 'base model'
+    carrier.mkdir()
+    card(carrier, 'license: other\nlicense_link: "legal/Conditions générales.md?raw=1#part%202"\n')
+    assert model_license(carrier, 'org/model', 'abc123', subpath=carrier.name) == License(
+        'other', 'https://huggingface.co/org/model/blob/abc123/base%20model/legal/'
+                 'Conditions%20g%C3%A9n%C3%A9rales.md?raw=1#part%202')
+
+
 def test_custom_license_uses_its_name_and_relative_link(tmp_path):
     card(tmp_path, 'license: other\nlicense_name: example-community\nlicense_link: LICENSE.md\n')
     assert model_license(tmp_path, 'org/model', 'abc123') == License(
