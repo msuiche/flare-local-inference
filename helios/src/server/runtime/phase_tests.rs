@@ -592,6 +592,8 @@ fn worker_submit_filters_graph_kinds_and_requeue_resets_pre_token_submission() {
     worker.requeue(handle, true);
     assert_eq!(worker.parked.front().unwrap().0.timings.get().first_step_ns, None);
 
+    assert!(worker.metrics.render().contains("\nflare_swapped_requests 0\n"));
+
     // Re-admission submits Init (still None), then two Prefill chunks ending in the first token.
     let _ = worker.admit().unwrap();
     let readmitted = worker.active.iter().flatten().next().unwrap().request;
@@ -1350,6 +1352,7 @@ fn forced_reasoning_close_obeys_text_stops_and_park_cancellation() {
         } else {
             assert!(finished.is_empty());
             assert_eq!(worker.parked.len(), 1);
+            assert!(worker.metrics.render().contains("\nflare_swapped_requests 0\n"));
             if mode == 1 {
                 let carried = worker.parked[0].1.carried;
                 generation.cancel();
@@ -1890,6 +1893,7 @@ fn ignored_eos_at_the_output_limit_finishes_for_length() {
         finished,
         vec![(2, "length", crate::output::Termination::OutputLimit)]
     );
+    assert_finish_counts(&worker.metrics.render(), &[("length", 1)]);
 }
 
 #[test]
@@ -4764,6 +4768,7 @@ fn exercise_text_preemption(
         }
     }
     assert!(worker.scheduler.stats().preemptions > 0);
+    assert!(worker.metrics.render().contains("\nflare_swapped_requests 1\n"));
     let (incoming, parked) = worker.parked.front_mut().unwrap();
     assert!(parked.carried.generated_tokens > 0);
     assert_eq!(
@@ -4828,6 +4833,7 @@ fn exercise_text_preemption(
     }
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     assert!(worker.parked.is_empty());
+    assert!(worker.metrics.render().contains("\nflare_swapped_requests 0\n"));
     let resumed = worker.active.iter().flatten().next().unwrap().request;
     let live = worker.scheduler.request(resumed).unwrap();
     let resumed_accounting = live.checkpoint_accounting();
@@ -8705,6 +8711,7 @@ fn speculative_host_stop_truncates_burst_and_reports_observed_token_count() {
                 },
             ))
         );
+        assert_finish_counts(&worker.metrics.render(), &[("stop_sequence", 1)]);
         assert!(worker.active.iter().all(Option::is_none));
         assert_eq!(worker.scheduler.stats().active_requests, 0);
         assert!(worker.plan().unwrap().0.is_none());
@@ -8826,6 +8833,7 @@ fn pipelined_speculative_host_stop_retires_in_flight_frame_without_leaking_outpu
                 },
             ))
         );
+        assert_finish_counts(&worker.metrics.render(), &[("stop_sequence", 1)]);
 
         // Frame 2 completes cleanly: no extra events, no snapshot, pages reclaimed.
         worker.complete(GraphKind::Speculative, frame2).unwrap();
@@ -12145,6 +12153,26 @@ fn chatml_tool_fixture() -> Fixture {
     fixture
 }
 
+fn assert_finish_counts(text: &str, expected: &[(&str, u64)]) {
+    let mut counts = std::collections::BTreeMap::new();
+    for line in text.lines() {
+        if let Some(sample) = line.strip_prefix("flare_requests_finished_total{finish_reason=\"") {
+            let (label, count) = sample.split_once("\"} ").unwrap();
+            assert!(counts.insert(label, count.parse::<u64>().unwrap()).is_none());
+        }
+    }
+    for label in [
+        "stop", "length", "stop_sequence", "tool_calls", "protocol_stop", "abort", "error",
+    ] {
+        let count = expected
+            .iter()
+            .find(|(reason, _)| *reason == label)
+            .map_or(0, |&(_, n)| n);
+        assert_eq!(counts.remove(label), Some(count), "{label}");
+    }
+    assert!(counts.is_empty(), "unexpected finish labels: {counts:?}");
+}
+
 fn worker_for_http_state<'a>(
     state: &'a super::super::HttpState,
     stop: &'a AtomicBool,
@@ -12427,6 +12455,193 @@ async fn wait_for_admitted(worker: &mut Worker<'_>, count: usize) {
     );
 }
 
+async fn scrape_metrics(state: &Arc<super::super::HttpState>) -> String {
+    let response = super::super::metrics(
+        axum::extract::State(state.clone()),
+        "/metrics".parse().unwrap(),
+        axum::http::HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    assert_eq!(
+        response.headers()["content-type"],
+        "text/plain; version=0.0.4; charset=utf-8"
+    );
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    String::from_utf8(bytes.into()).unwrap()
+}
+
+#[tokio::test]
+async fn metrics_scrape_reports_configured_draft_depth_before_the_first_round() {
+    for (enabled, fixed, expected) in [(false, None, 0), (true, None, 7), (true, Some(2), 5)] {
+        let mut fixture = Fixture::new();
+        if enabled {
+            fixture.config.speculative_widths = (1..=8).collect();
+            fixture.config.speculative_fixed_width = fixed;
+        }
+        let mut graphs = crate::model::testing::manifest(&fixture.config).graphs;
+        // A width-two target can verify a prefix of a longer proposal.
+        for graph in &mut graphs {
+            if graph.kind == GraphKind::Speculative && graph.token_capacity == 2 {
+                graph.draft_tokens = 5;
+            }
+        }
+        fixture.metrics = Arc::new(
+            super::super::metrics::Metrics::new(0, 0, 0, fixture.config.completion_token_capacity)
+                .with_speculation(&fixture.config, &graphs),
+        );
+        let (sender, _receiver) = mpsc::sync_channel(4);
+        let state = http_state_for(fixture, sender, None, &[]);
+        let text = scrape_metrics(&state).await;
+        for (name, kind) in [
+            ("speculative_draft_tokens", "gauge"),
+            ("swapped_requests", "gauge"),
+            ("requests_finished_total", "counter"),
+        ] {
+            assert_eq!(text.matches(&format!("# HELP flare_{name} ")).count(), 1);
+            assert_eq!(text.matches(&format!("# TYPE flare_{name} {kind}\n")).count(), 1);
+        }
+        assert!(text.contains(&format!("\nflare_speculative_draft_tokens {expected}\n")));
+        assert!(text.contains("\nflare_swapped_requests 0\n"));
+        assert_finish_counts(&text, &[]);
+        assert!(text.contains("flare_speculative_drafts_total{depth=\"15\",source=\"mtp\",outcome=\"offered\"} 0\n"));
+    }
+}
+
+#[tokio::test]
+async fn metrics_scrape_tracks_preemption_through_blocked_readmission_and_abort() {
+    for shutdown in [false, true] {
+        let mut fixture = Fixture::new();
+        fixture.config.prepared_sequence_tokens = 512;
+        fixture.config.limits.max_sequence_tokens = 512;
+        fixture.config.limits.pages = 4;
+        fixture.config.limits.max_active = 2;
+        let (sender, receiver) = mpsc::sync_channel(4);
+        let state = http_state_for(fixture, sender, None, &[]);
+        let model = state.runtime.as_text().unwrap();
+        let prompt = |token| {
+            let data = PromptData {
+                positions: (0..64).map(|i| [i; 3]).collect(),
+                vision_token_indices: vec![-1; 64],
+                ..Default::default()
+            };
+            let mut prompt = Fixture::prompt_for(vec![token; 64], 192, data);
+            prompt.sampling = model.config().sampling_defaults.clone();
+            prompt
+        };
+        let generations = model.generate_many(vec![prompt(0), prompt(2)]).unwrap();
+        let stop = AtomicBool::new(false);
+        let mut worker = worker_for_http_state(&state, &stop, receiver);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        assert_eq!(worker.scheduler.stats().active_requests, 2);
+        let mut seq = 0;
+        while worker.parked.is_empty() {
+            assert!(seq < 256, "expected page pressure");
+            emit_worker_tokens(&mut worker, &mut seq, &[1]);
+        }
+        // Both decoders can run out of pages before either checkpoint retires.
+        // Readmission leaves only one request waiting, regardless of which won.
+        let _ = worker.admit().unwrap();
+        assert_eq!(worker.parked.len(), 1);
+        let waiting = &worker.parked[0].0;
+        assert!(waiting.blocked.is_some());
+        let reader = generations
+            .iter()
+            .find(|g| Arc::ptr_eq(&g.cancelled, &waiting.cancelled))
+            .unwrap();
+        let preemptions = worker.scheduler.stats().preemptions;
+        assert!(preemptions > 0);
+        let events = format!("\nflare_preemptions_total {preemptions}\n");
+        worker.update_metrics();
+        let parked = scrape_metrics(&state).await;
+        assert!(parked.contains("\nflare_swapped_requests 1\n"));
+        assert!(parked.contains(&events));
+        assert_finish_counts(&parked, &[]);
+        if shutdown {
+            worker.fail_all(&Error::execution(ExecutionError::Worker, "worker stopped"));
+        } else {
+            reader.cancel();
+            let _ = worker.admit().unwrap();
+            assert!(worker.parked.is_empty());
+        }
+        worker.update_metrics();
+        let terminal = scrape_metrics(&state).await;
+        assert!(terminal.contains("\nflare_swapped_requests 0\n"));
+        assert!(terminal.contains(&events));
+        if shutdown {
+            assert_finish_counts(&terminal, &[("error", 2)]);
+        } else {
+            assert_finish_counts(&terminal, &[("abort", 1)]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn metrics_scrape_counts_validated_tool_calls_but_not_truncated_or_stopped_calls() {
+    for reason in ["tool_calls", "length", "stop_sequence"] {
+        let (sender, receiver) = mpsc::sync_channel(4);
+        let state = http_state_for(chatml_tool_fixture(), sender, None, &[]);
+        let stop = AtomicBool::new(false);
+        let path = "/v1/chat/completions";
+        let mut body = tool_request_body(path, true, 9);
+        let mut tokens = [
+            "</think>", "<tool_call>", "<function=lookup>", "<parameter=n>", "a",
+            "</parameter>", "</function>", "</tool_call>", "<eos>",
+        ].map(|s| state.frontend.tokenizer().token_to_id(s).unwrap());
+        if reason != "tool_calls" {
+            tokens[8] = state.frontend.tokenizer().token_to_id("b").unwrap();
+        }
+        if reason == "stop_sequence" {
+            body["stop"] = serde_json::json!("b");
+        }
+        let response = send_http_generate(&state, path, body).await;
+        let mut worker = worker_for_http_state(&state, &stop, receiver);
+        wait_for_admitted(&mut worker, 1).await;
+        emit_worker_tokens(&mut worker, &mut 0, &tokens);
+        assert!(worker.active.iter().all(Option::is_none));
+        let response = response.await.unwrap();
+        assert_finish_counts(&scrape_metrics(&state).await, &[]);
+        let bytes = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        let wire_reason = if reason == "stop_sequence" { "stop" } else { reason };
+        assert!(
+            std::str::from_utf8(&bytes)
+                .unwrap()
+                .contains(&format!("\"finish_reason\":\"{wire_reason}\""))
+        );
+        let text = scrape_metrics(&state).await;
+        assert_finish_counts(&text, &[(reason, 1)]);
+        assert!(text.contains("\nflare_requests_completed_total 1\n"));
+    }
+}
+
+#[test]
+fn validated_native_output_keeps_the_worker_finish_reason() {
+    let fixture = Fixture::new();
+    let (runtime, receiver) = group_runtime(&fixture, 1);
+    let data = PromptData {
+        positions: vec![[0; 3]],
+        vision_token_indices: vec![-1],
+        ..Default::default()
+    };
+    let prompt = Fixture::prompt_for(vec![0], 1, data);
+    let mut generation = runtime
+        .generate_for_output(vec![prompt], None)
+        .unwrap()
+        .remove(0);
+    let mut worker = fixture.worker(receiver);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    budget_pass(&mut worker, &mut 0, &[1]);
+    assert_eq!(budget_events(&mut generation).1, [(1, 1, "length")]);
+    assert_finish_counts(&worker.metrics.render(), &[]);
+    generation.complete_output();
+    drop(generation);
+    assert_finish_counts(&worker.metrics.render(), &[("length", 1)]);
+}
+
 #[tokio::test]
 async fn output_stream_tool_call_parse_failure_counts_as_failed_not_cancelled() {
     use futures_util::StreamExt;
@@ -12552,6 +12767,7 @@ async fn output_failure_after_worker_completion_counts_as_failed_without_double_
         assert_eq!(state.runtime.metrics().failed.load(Ordering::Relaxed), 1);
         assert_eq!(state.runtime.metrics().completed.load(Ordering::Relaxed), 0);
         assert_eq!(state.runtime.metrics().cancelled.load(Ordering::Relaxed), 0);
+        assert_finish_counts(&state.runtime.metrics().render(), &[("error", 1)]);
     }
 }
 
@@ -12637,6 +12853,7 @@ async fn http_normal_completion_and_multichoice_output_failure_accounting() {
                 0,
                 "{path} stream={stream_mode}"
             );
+            assert_finish_counts(&state.runtime.metrics().render(), &[("stop", 1)]);
         }
     }
 
@@ -12737,6 +12954,8 @@ async fn http_normal_completion_and_multichoice_output_failure_accounting() {
     assert_eq!(state.runtime.metrics().cancelled.load(Ordering::Relaxed), 1);
     assert_eq!(state.runtime.metrics().completed.load(Ordering::Relaxed), 0);
 
+    assert_finish_counts(&state.runtime.metrics().render(), &[("error", 1), ("abort", 1)]);
+
     // Deferred client disconnect after the worker already finished generating
     // (`GENERATED`) and retired the active slot, before the HTTP stream reads
     // or validates the terminal event, counts as cancelled rather than completed.
@@ -12765,7 +12984,9 @@ async fn http_normal_completion_and_multichoice_output_failure_accounting() {
     let response = response_task.await.unwrap();
     assert_eq!(response.status(), axum::http::StatusCode::OK);
     // Drop the unread SSE stream without consuming or validating `Finished`.
+    assert_finish_counts(&state.runtime.metrics().render(), &[]);
     drop(response);
+    assert_finish_counts(&state.runtime.metrics().render(), &[("abort", 1)]);
     assert_eq!(state.runtime.metrics().cancelled.load(Ordering::Relaxed), 1);
     assert_eq!(state.runtime.metrics().completed.load(Ordering::Relaxed), 0);
     assert_eq!(state.runtime.metrics().failed.load(Ordering::Relaxed), 0);
@@ -14536,6 +14757,7 @@ fn tml_frame_guard_flushes_text_stops_and_continues_thinking_budget_on_inject() 
             "held TextStops prefix 'b' must be flushed on Terminate: {pieces:?}"
         );
         assert_eq!(finished, Some((9, "stop", crate::output::Termination::ProtocolStop)));
+        assert_finish_counts(&worker.metrics.render(), &[("protocol_stop", 1)]);
     }
 
     // 3. InjectToken on the final token (remaining == 1) of a thinking_token_budget pass must

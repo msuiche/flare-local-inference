@@ -355,6 +355,10 @@ impl Encoder {
         self.timings[index] = timings;
     }
 
+    pub fn finished_with_tool_calls(&self, index: usize) -> bool {
+        self.reasons[index] == Some("tool_calls")
+    }
+
     /// Record how many of a choice's generated tokens the output pipeline
     /// published as reasoning. The count is absolute, so streaming usage can
     /// refresh it with the decoder's running total on every chunk.

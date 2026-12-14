@@ -884,7 +884,10 @@ pub(super) async fn start_generation(
                         });
                     if let Some(generation) = generations[index].take() {
                         match &result {
-                            Ok(_) => generation.complete_output(),
+                            Ok(_) => generation.complete_response(
+                                termination,
+                                encoder.finished_with_tool_calls(index),
+                            ),
                             Err(_) => generation.fail_output(),
                         }
                     }

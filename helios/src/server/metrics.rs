@@ -50,6 +50,54 @@ use crate::{
     scheduler::SchedulerStats,
 };
 
+/// A text generation has one terminal outcome, even when its reader and worker race.
+#[derive(Clone, Copy)]
+pub(super) enum FinishReason {
+    Stop,
+    Length,
+    StopSequence,
+    ToolCalls,
+    ProtocolStop,
+    Abort,
+    Error,
+}
+
+impl FinishReason {
+    const LABELS: [(Self, &'static str); 7] = [
+        (Self::Stop, "stop"),
+        (Self::Length, "length"),
+        (Self::StopSequence, "stop_sequence"),
+        (Self::ToolCalls, "tool_calls"),
+        (Self::ProtocolStop, "protocol_stop"),
+        (Self::Abort, "abort"),
+        (Self::Error, "error"),
+    ];
+}
+
+impl From<crate::output::Termination> for FinishReason {
+    fn from(termination: crate::output::Termination) -> Self {
+        use crate::output::Termination;
+        match termination {
+            Termination::Eos => Self::Stop,
+            Termination::OutputLimit => Self::Length,
+            Termination::UserStop => Self::StopSequence,
+            Termination::ProtocolStop => Self::ProtocolStop,
+            Termination::Cancelled => Self::Abort,
+            Termination::ExecutionError => Self::Error,
+        }
+    }
+}
+
+/// Stays with the continuation across failed admission attempts, including
+/// temporary removal from the queue to check available resources.
+pub(super) struct SwappedRequest<'a>(&'a AtomicU64);
+
+impl Drop for SwappedRequest<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 #[derive(Default)]
 struct RoundMetrics {
     rounds: AtomicU64,
@@ -228,6 +276,9 @@ pub(super) struct Metrics {
     draft_rounds: AtomicU64,
     verification_drafts: AtomicU64,
     verification_rounds: AtomicU64,
+    speculative_draft_tokens: u64,
+    swapped_requests: AtomicU64,
+    pub(super) finished: [AtomicU64; FinishReason::LABELS.len()],
     pub admitted: AtomicU64,
     pub http_requests: [AtomicU64; 7],
     pub completed: AtomicU64,
@@ -345,6 +396,43 @@ impl Metrics {
             draft_sources: (0..token_capacity.saturating_sub(1)).map(|_| Default::default()).collect(),
             ..Self::default()
         }
+    }
+
+    pub(super) fn with_speculation(
+        mut self,
+        config: &crate::model::ModelConfig,
+        graphs: &[crate::execution::GraphDescriptor],
+    ) -> Self {
+        // Proposal depth is independent of verification width and completion storage.
+        if config.has_learned_drafts() {
+            self.speculative_draft_tokens = graphs
+                .iter()
+                .filter(|g| g.kind == GraphKind::Speculative)
+                .filter(|g| {
+                    config
+                        .speculative_fixed_width
+                        .is_none_or(|w| w == g.token_capacity)
+                })
+                .map(|g| g.draft_tokens)
+                .max()
+                .unwrap_or(0) as u64;
+        }
+        self
+    }
+
+    pub(super) fn swap_request(&self) -> SwappedRequest<'_> {
+        self.swapped_requests.fetch_add(1, Ordering::Relaxed);
+        SwappedRequest(&self.swapped_requests)
+    }
+
+    pub(super) fn finish_request(&self, reason: FinishReason) {
+        let total = match reason {
+            FinishReason::Abort => &self.cancelled,
+            FinishReason::Error => &self.failed,
+            _ => &self.completed,
+        };
+        total.fetch_add(1, Ordering::Relaxed);
+        self.finished[reason as usize].fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn with_device_pages(mut self, device_pages: u32) -> Self {
@@ -1128,6 +1216,13 @@ impl Metrics {
                 }
             }
         }
+        metric(
+            &mut text,
+            "speculative_draft_tokens",
+            "gauge",
+            "Maximum draft tokens per request in the selected speculative graphs, or zero when disabled.",
+            self.speculative_draft_tokens,
+        );
         text.push_str("# HELP flare_speculative_drafts_total Draft outcomes by one-based depth and proposal source; accepted counts are clipped at EOS/output budget.\n# TYPE flare_speculative_drafts_total counter\n");
         for (index, outcomes) in self.draft_sources.iter().enumerate() {
             let depth = index + 1;
@@ -1138,6 +1233,14 @@ impl Metrics {
                     "flare_speculative_drafts_total{{depth=\"{depth}\",source=\"mtp\",outcome=\"{outcome}\"}} {value}"
                 );
             }
+        }
+        text.push_str("# HELP flare_requests_finished_total Terminal text generations by finish reason.\n# TYPE flare_requests_finished_total counter\n");
+        for (reason, label) in FinishReason::LABELS {
+            let value = self.finished[reason as usize].load(Ordering::Relaxed);
+            let _ = writeln!(
+                text,
+                "flare_requests_finished_total{{finish_reason=\"{label}\"}} {value}"
+            );
         }
         for (name, help, value) in [
             (
@@ -1237,7 +1340,7 @@ impl Metrics {
             ),
             (
                 "preemptions_total",
-                "Requests that yielded their KV pages under pressure and were readmitted.",
+                "KV page preemptions initiated, including repeat preemptions of a request.",
                 &self.preemptions,
             ),
             (
@@ -1370,6 +1473,11 @@ impl Metrics {
                 "active_requests",
                 "Physical model slots with a live request.",
                 &self.active_requests,
+            ),
+            (
+                "swapped_requests",
+                "Requests waiting for readmission after KV page preemption.",
+                &self.swapped_requests,
             ),
             (
                 "free_request_slots",

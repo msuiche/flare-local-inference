@@ -184,6 +184,21 @@ offload, and async-transfer series. Key invariants:
 - **Terminal counters.** Every request increments at most one of
   `flare_requests_completed_total`, `flare_requests_cancelled_total`, or
   `flare_requests_failed_total`.
+  In Prometheus text, `flare_requests_finished_total{finish_reason}` counts
+  each text generation once at the same terminal transition. Successful reasons
+  are `stop` (EOS), `length` (output or capacity limit), `stop_sequence`
+  (a matched string or token sequence), `protocol_stop` (a framing guard), and
+  `tool_calls` (validated tool output). HTTP and Decisions successes count only
+  after output validation; direct native generations count at worker completion.
+  `abort` covers cancellation, including unread streams and tool limits that
+  cancel the worker, and `error` covers admission, execution, or output failure.
+  The labels never contain request text. Image generations contribute only to
+  the aggregate counters.
+- **Preemption (Prometheus text only).** `flare_swapped_requests` counts requests
+  waiting for readmission after KV page preemption, not physical copies to host
+  memory. It excludes first admissions, restore retries, and continuations parked
+  solely for grammar or reasoning transitions. `flare_preemptions_total` counts
+  preemption events, including repeat preemptions of the same request.
 - **Engram readiness and gathers.** `flare_replay_readiness_wait_nanoseconds_total`
   measures how long replay waited across ranks. The last rank to arrive and the
   last rank to become ready can differ, so this delay has no storage-tier label.
@@ -203,6 +218,11 @@ offload, and async-transfer series. Key invariants:
 - **First-response window (`first_response`).** `median_seconds` (null when
   empty), `samples`, `window_seconds` (60 s), `capacity` (4,096), `truncated`
   (HTTP admission to first offered answer or reasoning text).
+- **Configured draft length (Prometheus text only).** `flare_speculative_draft_tokens`
+  reports the maximum proposal depth of the selected speculative graphs before
+  any requests run, or zero with speculation disabled. The `depth` series of
+  `flare_speculative_drafts_total` cover completion storage capacity, which may
+  exceed the configured depth.
 - **Dashboard `DEPTH`.** `Δverification_drafts / Δverification_rounds` over the
   window (planned per-request draft lengths including zero-draft rounds,
   excluding prefill, resume sampling, padding, failed lanes, and non-progressing
