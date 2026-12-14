@@ -92,7 +92,7 @@ pub(super) fn prompt(
         if echo {
             texts.push(json!(shown));
             offsets.push(json!(*offset));
-            *offset += shown.chars().count();
+            *offset += decoded.chars().count();
         }
         let Some(value) = value else {
             if echo {
@@ -219,6 +219,56 @@ mod tests {
             assert_eq!(response["choices"][0]["text"], "�x");
             assert_eq!(response["choices"][0]["logprobs"]["tokens"], json!(["token_id:2", "token_id:8"]));
             assert_eq!(response["choices"][0]["logprobs"]["text_offset"], json!([0,1]));
+        }
+    }
+
+    #[test]
+    fn echoed_token_ids_keep_unicode_completion_offsets() {
+        let frontend = Arc::new(crate::server::output::tests::frontend(&[
+            "café", " au", " lait",
+        ]));
+        let echo = frontend.decode(&[0, 1], false).unwrap();
+        let scores = [
+            None,
+            Some(crate::execution::PromptLogprobs {
+                value: value(1),
+                rank: 2,
+            }),
+        ];
+        for streaming in [false, true] {
+            let mut encoder = encoder(Protocol::Completions, frontend.clone(), streaming);
+            encoder.set_prompt_logprobs(
+                Some(1),
+                frontend.clone(),
+                true,
+                vec![echo.chars().count()],
+            );
+            encoder
+                .apply(0, vec![Event::Content(echo.clone())])
+                .unwrap();
+            let mut frames = encoder.prompt_logprobs(0, 0, &[0, 1], &scores).unwrap();
+            let mut decoder = Decoder::<OutputPipeline>::new(&frontend, &[], None);
+            decoder.track_logprobs(&frontend, false);
+            let events = decoder.push_logprob(value(2)).unwrap();
+            frames.extend(encoder.apply(0, events).unwrap());
+
+            let responses = if streaming {
+                frames.into_iter().map(|frame| frame.data).collect()
+            } else {
+                vec![encoder.response()]
+            };
+            let entries = |key: &str| {
+                responses
+                    .iter()
+                    .filter_map(|data| data["choices"][0]["logprobs"][key].as_array())
+                    .flatten()
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                entries("tokens"),
+                ["token_id:0", "token_id:1", "token_id:2"]
+            );
+            assert_eq!(entries("text_offset"), [0, 4, 7]);
         }
     }
 
