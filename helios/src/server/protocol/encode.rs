@@ -174,6 +174,7 @@ pub(crate) struct Encoder {
     metadata: Value,
     responses_tools: Value,
     text_format: Option<Value>,
+    completed_items: usize,
     incomplete_item: Option<usize>,
     previous_response_id: Option<String>,
 }
@@ -237,6 +238,7 @@ impl Encoder {
             metadata,
             responses_tools,
             text_format: None,
+            completed_items: 0,
             incomplete_item: None,
             previous_response_id: None,
         }
@@ -405,6 +407,7 @@ impl Encoder {
         format!("item_{}_{index}", self.id)
     }
     fn item(&self, index: usize, complete: bool) -> Value {
+        let complete = complete || index < self.completed_items;
         let status = if self.incomplete_item == Some(index) {
             "incomplete"
         } else if complete {
@@ -589,6 +592,11 @@ impl Encoder {
                     "response.output_item.done",
                     json!({"output_index":i,"item":item}),
                 ));
+                // A later response.failed must retain completed items. Count them
+                // only after custom tool validation, not when the block closes.
+                if self.incomplete_item != Some(i) {
+                    self.completed_items = i + 1;
+                }
             }
             _ => {}
         }

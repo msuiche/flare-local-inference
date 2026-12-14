@@ -1411,6 +1411,45 @@ fn responses_stream_has_stable_ids_sequence_and_terminal_output() {
         .is_ok()
     );
 }
+
+#[test]
+fn responses_failure_preserves_completed_output_items() {
+    let mut enc = custom_tool_encoder(ToolChoice::Auto);
+    let _ = enc.start();
+    let call = |index, input: &str| {
+        [
+            Event::ToolBegin {
+                index,
+                name: "lookup".into(),
+                id: None,
+            },
+            Event::ToolArguments {
+                index,
+                text: json!({"input": input}).to_string(),
+            },
+            Event::ToolEnd { index },
+        ]
+    };
+    let mut first = vec![Event::Reasoning("Check the city".into())];
+    first.extend(call(0, "SELECT city"));
+    let frames = enc.apply(0, first).unwrap();
+    let done: Vec<_> = frames
+        .iter()
+        .filter(|frame| frame.event.as_deref() == Some("response.output_item.done"))
+        .map(|frame| &frame.data["item"])
+        .collect();
+    assert_eq!(done[0]["content"][0]["text"], "Check the city");
+    assert_eq!(done[1]["input"], "SELECT city");
+
+    let error = enc.apply(0, call(1, "SELECT *").into()).unwrap_err();
+    let failed = enc.failure(&error);
+    assert_eq!(failed.event.as_deref(), Some("response.failed"));
+    let output = &failed.data["response"]["output"];
+    assert_eq!(&output[0], done[0]);
+    assert_eq!(&output[1], done[1]);
+    assert_ne!(output[2]["status"], "completed");
+}
+
 #[test]
 fn thinking_markers_round_trip_and_foreign_opaque_history_is_rejected() {
     let mut encoder = encoder(Protocol::Messages);
