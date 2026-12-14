@@ -1439,24 +1439,20 @@ fn fit_images_to_diffusion_budget(
     let final_dims = if total_tokens(&target_dims).is_some_and(|t| t <= available_image_tokens) {
         target_dims
     } else {
-        let min_scale = target_dims
-            .iter()
-            .map(|&(w, h)| 1.0 / (w.min(h).max(1) as f64))
-            .fold(0.0f64, f64::max)
-            .min(1.0);
         let scale_all = |s: f64| -> Vec<(usize, usize)> {
             target_dims
                 .iter()
                 .map(|&(w, h)| scaled_preserving_aspect(w, h, s))
                 .collect()
         };
+        // Each image clamps its own scale so larger images can keep shrinking.
+        let mut lo = 0.0;
+        let mut hi = 1.0f64;
         let mut best: Option<Vec<(usize, usize)>> = None;
-        let min_dims = scale_all(min_scale);
+        let min_dims = scale_all(lo);
         if total_tokens(&min_dims).is_some_and(|t| t <= available_image_tokens) {
             best = Some(min_dims);
         }
-        let mut lo = min_scale;
-        let mut hi = 1.0f64;
         for _ in 0..32 {
             let mid = 0.5 * (lo + hi);
             let cand = scale_all(mid);
@@ -6262,6 +6258,40 @@ mod tests {
 
         serving.abort();
         runtime.close();
+    }
+
+    #[test]
+    fn edit_canvas_can_shrink_after_palette_reaches_its_minimum_size() {
+        use crate::frontend::images::{ImageLimits, ImageSettings, QwenImageSettings};
+
+        let processor = ImageProcessor::load(
+            ImageSettings::Qwen(QwenImageSettings {
+                min_pixels: 1024,
+                max_pixels: 65_536,
+                position_side: 48,
+                image_token_id: 200,
+                video_token_id: 201,
+            }),
+            ImageLimits {
+                patches_per_feature: 4,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let images = [
+            RgbImage::new(256, 256, pattern_rgb(256, 256, 1)).unwrap(),
+            RgbImage::new(2, 2, pattern_rgb(2, 2, 2)).unwrap(),
+        ];
+
+        // At half scale the palette is one pixel, but the canvas still needs 16 tokens.
+        let fitted = fit_images_to_diffusion_budget(&processor, &images, 256, 10, 128).unwrap();
+        let processed = processor.process(&fitted).unwrap();
+        assert_eq!(processed.geometry[0].tokens, 9);
+        assert_eq!(processed.geometry[1].tokens, 1);
+        assert!(matches!(
+            fit_images_to_diffusion_budget(&processor, &images, 256, 1, 128),
+            Err(Error::Admission(AdmissionError::Context(_)))
+        ));
     }
 
     #[test]
