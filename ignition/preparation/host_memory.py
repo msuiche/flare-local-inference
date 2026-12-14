@@ -10,6 +10,7 @@ import ctypes
 import gc
 import os
 import re
+import sys
 from pathlib import Path
 
 _WORKER_BYTES = 2 << 30
@@ -34,6 +35,24 @@ _SMALL_INTEGRATED_WORKER_BYTES = 1 << 30
 # its generated module and kernel launchers. On GB10, both GLM TP2 ranks grew 3.47-3.50 GB (62 MiB
 # per forward) from KV allocation through loading 56 forwards, warmup and capturing 80 graphs.
 COMPILED_FORWARD_BYTES = 80 << 20
+_MIN_FREE_KBYTES_DIAGNOSTIC_BYTES = 256 << 20
+
+
+def _min_free_reservation_bytes(path: Path = Path("/proc/sys/vm/min_free_kbytes")) -> int | None:
+    """Read the Linux kernel's free-memory reservation without making tuning depend on procfs."""
+    try:
+        value = path.read_text().strip()
+        if not value.isascii() or not value.isdecimal():
+            return None
+        kbytes = int(value)
+    except (OSError, ValueError):
+        return None
+    # The kernel exposes this sysctl as a signed int in KiB.
+    return kbytes * 1024 if kbytes < 1 << 31 else None
+
+
+def _format_mib(nbytes: int) -> str:
+    return str(nbytes / (1 << 20)).removesuffix(".0")
 
 
 @contextmanager
@@ -250,8 +269,18 @@ def tuning_limits(device, workers, *, pools=1, headroom_bytes=0, race_budget=Non
     headroom = max(os_headroom, headroom_bytes)
     usable = (available - headroom) // pools - growth
     if usable <= 0:
-        raise MemoryError(f"kernel tuning needs more than {(headroom + pools * growth) >> 20} MiB "
-                          f"available shared memory; found {available >> 20} MiB")
+        needed = headroom + pools * growth
+        needed_mib, available_mib = needed >> 20, available >> 20
+        hint = ""
+        if sys.platform.startswith("linux") and os.name != "nt":
+            reserved = _min_free_reservation_bytes()
+            if reserved is not None and reserved >= _MIN_FREE_KBYTES_DIAGNOSTIC_BYTES:
+                needed_mib, available_mib = _format_mib(needed), _format_mib(available)
+                hint = (f"; vm.min_free_kbytes is set to {_format_mib(reserved)} MiB. "
+                        "Check `sysctl vm.min_free_kbytes` and review whether the reservation "
+                        "can safely be reduced during preparation.")
+        raise MemoryError(f"kernel tuning needs more than {needed_mib} MiB "
+                          f"available shared memory; found {available_mib} MiB{hint}")
     race = max(1, usable // 4)
     if race_budget is not None:
         race = min(race, race_budget)

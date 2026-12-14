@@ -223,6 +223,74 @@ def test_discrete_small_workloads_keep_a_positive_race_budget_without_workers(mo
     assert host_memory.tuning_limits("cuda:0", 0, headroom_bytes=1 << 30) == (0, 1)
 
 
+def _patch_tuning_device(monkeypatch, *, integrated, available, total=128 << 30,
+                         platform="linux", os_name="posix"):
+    import torch
+
+    monkeypatch.setattr(host_memory, "os", SimpleNamespace(name=os_name))
+    monkeypatch.setattr(host_memory, "sys", SimpleNamespace(platform=platform))
+    monkeypatch.setattr(torch.cuda, "get_device_properties",
+                        lambda device: SimpleNamespace(is_integrated=integrated))
+    monkeypatch.setattr(host_memory, "device_memory_info", lambda device: (available, total))
+    monkeypatch.setattr(host_memory, "available_bytes", lambda: available)
+
+
+@pytest.mark.parametrize("kib,mib", [(262144, "256"), (262145, "256.0009765625"), (4194304, "4096")])
+def test_integrated_tuning_reports_elevated_kernel_reservation(monkeypatch, tmp_path, kib, mib):
+    path = tmp_path / "min_free_kbytes"
+    path.write_text(f"{kib}\n")
+    read = host_memory._min_free_reservation_bytes
+    monkeypatch.setattr(host_memory, "_min_free_reservation_bytes", lambda: read(path))
+    _patch_tuning_device(monkeypatch, integrated=True, available=(8 << 30) + (1 << 19))
+    with pytest.raises(MemoryError) as caught:
+        host_memory.tuning_limits("cuda:0", 8, pools=2)
+    message = str(caught.value)
+    assert "more than 10240 MiB available shared memory; found 8192.5 MiB" in message
+    assert f"vm.min_free_kbytes is set to {mib} MiB" in message
+    assert "sysctl vm.min_free_kbytes" in message
+
+
+@pytest.mark.parametrize("contents", [None, "directory", b"0", b"262143", b"", b"-1", b"1_000_000",
+                                      b"bad", b"\xff", b"9" * 100])
+def test_integrated_tuning_omits_unhelpful_reservations(monkeypatch, tmp_path, contents):
+    path = tmp_path / "min_free_kbytes"
+    if contents == "directory":
+        path.mkdir()
+    elif contents is not None:
+        path.write_bytes(contents)
+    read = host_memory._min_free_reservation_bytes
+    monkeypatch.setattr(host_memory, "_min_free_reservation_bytes", lambda: read(path))
+    _patch_tuning_device(monkeypatch, integrated=True, available=8 << 30)
+    with pytest.raises(MemoryError) as caught:
+        host_memory.tuning_limits("cuda:0", 8)
+    assert str(caught.value) == "kernel tuning needs more than 9216 MiB available shared memory; found 8192 MiB"
+
+
+def test_non_linux_integrated_tuning_skips_kernel_reservation_lookup(monkeypatch):
+    _patch_tuning_device(monkeypatch, integrated=True, available=8 << 30, platform="darwin")
+    monkeypatch.setattr(host_memory, "_min_free_reservation_bytes",
+                        lambda: pytest.fail("non-Linux tuning must not read procfs"))
+
+    with pytest.raises(MemoryError, match="^kernel tuning needs more than 9216 MiB"):
+        host_memory.tuning_limits("cuda:0", 8)
+
+
+def test_discrete_tuning_skips_kernel_reservation_lookup(monkeypatch):
+    _patch_tuning_device(monkeypatch, integrated=False, available=2 << 30, total=16 << 30)
+    monkeypatch.setattr(host_memory, "_min_free_reservation_bytes",
+                        lambda: pytest.fail("discrete tuning must not read procfs"))
+
+    assert host_memory.tuning_limits("cuda:0", 0) == (0, 256 << 20)
+
+
+def test_successful_integrated_tuning_skips_kernel_reservation_lookup(monkeypatch):
+    _patch_tuning_device(monkeypatch, integrated=True, available=40 << 30)
+    monkeypatch.setattr(host_memory, "_min_free_reservation_bytes",
+                        lambda: pytest.fail("successful tuning must not read procfs"))
+
+    assert host_memory.tuning_limits("cuda:0", 8) == (8, (31 << 30) // 4)
+
+
 @pytest.mark.parametrize("race_budget,expected_race", [(None, 512 << 20), (1 << 20, 1 << 20)])
 def test_discrete_tuning_keeps_one_worker_per_rank_with_low_host_ram(monkeypatch, race_budget, expected_race):
     import torch
@@ -299,6 +367,7 @@ def test_small_integrated_tuning_still_rejects_insufficient_memory_and_honors_ex
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(is_integrated=True))
     monkeypatch.setattr(host_memory, "device_memory_info", lambda device: (available, 8 << 30))
     monkeypatch.setattr(host_memory, "available_bytes", lambda: available)
+    monkeypatch.setattr(host_memory, "_min_free_reservation_bytes", lambda: None)
     assert host_memory.candidate_scratch_limit(0, headroom_bytes=headroom_mib << 20) == 0
     with pytest.raises(MemoryError, match="available shared memory"):
         host_memory.tuning_limits("cuda:0", 6, headroom_bytes=headroom_mib << 20)
@@ -307,6 +376,7 @@ def test_small_integrated_tuning_still_rejects_insufficient_memory_and_honors_ex
 def test_tuning_boundary_keeps_large_integrated_windows_and_16gib_discrete_unchanged(monkeypatch):
     import torch
 
+    monkeypatch.setattr(host_memory, "_min_free_reservation_bytes", lambda: None)
     # > 16 GiB Linux integrated (even 1 byte above) keeps the 8 GiB OS floor and 1 GiB tuning growth.
     monkeypatch.setattr(host_memory, "os", SimpleNamespace(name="posix"))
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(is_integrated=True))
