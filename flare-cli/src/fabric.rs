@@ -61,8 +61,8 @@ impl Topology {
     /// selects NIC hardware hairpinning for `ring` or `chain` (omitted or `false` preserves legacy
     /// host CPU proxy relaying; TCP core distribution always uses neighbor-relayed links in ring
     /// and chain modes so ConnectX-7 hardware hairpin filters need only forward RoCEv2 traffic).
-    /// Each edge uses the devices the RDMA transport routes between the same two ranks, planned
-    /// over every rank's endpoints: a cabled partner over its cable, other peers over the switch,
+    /// Each edge uses the RDMA route planner over every rank's IPv4 endpoints:
+    /// a cabled partner over its cable, other peers over the switch,
     /// and with `switch_only` every peer over subnets that every rank holds.
     pub fn plan_shape(
         records: &[Vec<u8>],
@@ -79,11 +79,16 @@ impl Topology {
         if !(2..=16).contains(&world) || ports.len() != world || ports.contains(&0) {
             return Err("fabric transfers need 2..16 ranks and their listener ports".into());
         }
-        let endpoints = records
+        let mut endpoints = records
             .iter()
             .map(|r| roce_fabric::decode(r))
             .collect::<flare_helios::Result<Vec<_>>>()
             .map_err(|e| e.to_string())?;
+        // RDMA can pair devices by index without an address. Such a pair cannot carry TCP
+        // and must not displace an addressed rail when counting links between ranks.
+        for devices in &mut endpoints {
+            devices.retain(|device| device.ipv4.is_some());
+        }
         let mut links = vec![vec![Vec::new(); world]; world];
         for from in 0..world {
             for to in from + 1..world {

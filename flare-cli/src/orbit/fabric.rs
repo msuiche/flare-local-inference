@@ -75,6 +75,41 @@ pub fn source_rank(grant: &Grant) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tcp_transfers_use_addressed_rails_when_another_endpoint_lacks_ipv4() {
+        let nodes = ["west", "east"].map(|name| Node {
+            name: name.into(),
+            fingerprint: String::new(),
+            public_key: name.into(),
+            address: format!("{name}:30000"),
+        });
+        let mut records = [
+            b"a - -\nb 192.0.2.1/24 -\n".to_vec(),
+            b"a 198.51.100.2/24 -\nb 192.0.2.2/24 -\n".to_vec(),
+        ];
+        let topology = plan(&nodes, &records, false, false, false, false).unwrap();
+        assert_eq!(topology.links[0][1].len(), 1);
+        assert_eq!(
+            topology.hop(0, 1, 0).unwrap(),
+            ([192, 0, 2, 1].into(), "192.0.2.2:30000".parse().unwrap())
+        );
+
+        records[0].extend_from_slice(b"c 198.51.100.1/24 -\n");
+        let dual = plan(&nodes, &records, false, false, false, false).unwrap();
+        assert_eq!(dual.links[0][1].len(), 2);
+        assert_eq!(
+            dual.hop(1, 0, 1).unwrap(),
+            (
+                [198, 51, 100, 2].into(),
+                "198.51.100.1:30000".parse().unwrap()
+            )
+        );
+
+        records[0] = b"a - -\n".to_vec();
+        assert!(plan(&nodes, &records, false, false, false, false).is_err());
+    }
+
     #[test]
     fn physical_ring_selects_only_neighbor_subnets_on_both_rails() {
         let nodes = (0..4)
