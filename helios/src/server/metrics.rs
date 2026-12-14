@@ -1386,12 +1386,12 @@ impl Metrics {
             ),
             (
                 "free_device_kv_pages",
-                "Free KV pages backed by device memory (VRAM) reusable after completed GPU fences.",
+                "Free KV pages in the device-VRAM tier [0..device_pages) reusable after completed GPU fences.",
                 &self.free_device_pages,
             ),
             (
                 "free_host_kv_pages",
-                "Free KV pages backed by host-backed CUDA VMM reusable after completed GPU fences.",
+                "Free KV pages in the host-extended tier [device_pages..total_pages) (unpinned planes in host VMM; pin_in_device planes remain in VRAM) reusable after completed GPU fences.",
                 &self.free_host_pages,
             ),
             (
@@ -1536,12 +1536,12 @@ impl Metrics {
             ),
             (
                 "device_kv_pages",
-                "Cluster-wide minimum device-VRAM KV page boundary in the per-rank KV pool (pages backed by VRAM on every rank).",
+                "Cluster-wide minimum device-VRAM KV page boundary in the per-rank KV pool (pages in [0..device_pages) with all planes in VRAM on every rank).",
                 self.device_pages,
             ),
             (
                 "host_kv_pages",
-                "KV pages above the cluster-wide device-VRAM boundary (backed by host VMM on at least one rank).",
+                "KV pages in the host-extended tier [device_pages..total_pages) (unpinned planes backed by host VMM on at least one rank; pin_in_device planes remain in VRAM).",
                 self.total_pages.saturating_sub(self.device_pages),
             ),
             (

@@ -6385,6 +6385,7 @@ mod payload_export_tests {
                     unit_bytes: 4096,
                     maximum: 4,
                     minimum: 1,
+                    pin_in_device: false,
                 }),
                 ..Default::default()
             });

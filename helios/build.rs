@@ -64,6 +64,7 @@ fn main() {
                 "#[serde(default)]",
             )
             .field_attribute(".flare.runtime.Sizing.minimum", "#[serde(default)]")
+            .field_attribute(".flare.runtime.Sizing.pin_in_device", "#[serde(default)]")
             .field_attribute(".flare.runtime.ToolParser.open", "#[serde(default)]")
             .field_attribute(".flare.runtime.ToolParser.close", "#[serde(default)]")
             .field_attribute(".flare.runtime.ModelContract.iteration_bounds", "#[serde(default)]")

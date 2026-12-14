@@ -656,20 +656,41 @@ impl Layout {
     }
 
     /// Assigns physical chunks past the granule-aligned boundary for `device_pages` on each
-    /// KV plane to host-backed CUDA VMM while keeping `[0, device_pages)` strictly in device
-    /// memory (VRAM). Any chunk straddling a plane's tier boundary is split at the granule
-    /// boundary so each `cuMemCreate` handle belongs to one physical memory location.
+    /// unpinned KV plane to host-backed CUDA VMM while keeping `[0, device_pages)` and every
+    /// plane marked `pin_in_device` strictly in device memory (VRAM). Any chunk straddling an
+    /// unpinned plane's tier boundary is split at the granule boundary so each `cuMemCreate`
+    /// handle belongs to one physical memory location.
+    #[cfg(test)]
     pub(super) fn split_host_tier(
         &mut self,
         geometry: &CacheGeometry,
         device_pages: u64,
     ) -> Result<()> {
+        let unpinned = vec![false; geometry.planes.len()];
+        self.split_host_tier_with_pins(geometry, device_pages, &unpinned)
+    }
+
+    pub(super) fn split_host_tier_with_pins(
+        &mut self,
+        geometry: &CacheGeometry,
+        device_pages: u64,
+        pinned_planes: &[bool],
+    ) -> Result<()> {
+        if pinned_planes.len() != geometry.planes.len() {
+            return Err(invalid("pinned plane mask length must match KV plane count"));
+        }
         let clamped_pages = device_pages.min(geometry.page_capacity);
         let device_ends: Vec<u64> = geometry
             .planes
             .iter()
-            .map(|plane| {
-                clamped_pages
+            .zip(pinned_planes)
+            .map(|(plane, &pinned)| {
+                let pages = if pinned {
+                    geometry.page_capacity
+                } else {
+                    clamped_pages
+                };
+                pages
                     .checked_mul(plane.unit_bytes)
                     .and_then(|bytes| bytes.div_ceil(self.alignment).checked_mul(self.alignment))
                     .ok_or_else(|| invalid("tiered cache boundary overflows address space"))
@@ -747,6 +768,22 @@ pub(super) fn local_handle_limit(os: &str, clustered: bool) -> Option<u64> {
     (os == "linux" && !clustered).then_some(RM_HANDLE_RANGE)
 }
 
+/// Per-plane device-pinning flags aligned with `geometry.planes` (sorted by allocation name).
+pub(super) fn pinned_kv_planes(core: &Core, geometry: &CacheGeometry) -> Result<Vec<bool>> {
+    geometry
+        .planes
+        .iter()
+        .map(|plane| {
+            core.allocations
+                .iter()
+                .find(|a| a.name == plane.name)
+                .and_then(|a| a.sizing.as_ref())
+                .map(|s| s.pin_in_device)
+                .ok_or_else(|| invalid("KV plane lacks runtime sizing metadata"))
+        })
+        .collect()
+}
+
 pub(super) fn compact_cache_layouts(
     ranks: &[NativeResources],
     geometry: &[CacheGeometry],
@@ -754,6 +791,7 @@ pub(super) fn compact_cache_layouts(
     execution: u64,
     limit: Option<u64>,
     device_pages: Option<u64>,
+    pinned_planes: &[Vec<bool>],
 ) -> Result<(u64, u64)> {
     let rank_readers: Vec<_> = ranks
         .iter()
@@ -773,6 +811,7 @@ pub(super) fn compact_cache_layouts(
         execution,
         limit,
         device_pages,
+        pinned_planes,
     )
 }
 
@@ -783,14 +822,18 @@ fn compact_cache_layouts_with_readers(
     execution: u64,
     limit: Option<u64>,
     device_pages: Option<u64>,
+    pinned_planes: &[Vec<bool>],
 ) -> Result<(u64, u64)> {
+    if pinned_planes.len() != geometry.len() {
+        return Err(invalid("pinned plane table must match rank geometry count"));
+    }
     // Multi-host agreement carries page and row capacities, not per-host VMM
     // charges. Its scheduler contract requires the same snapshot conflicts.
     let Some(limit) = limit else {
         if let Some(dp) = device_pages {
-            for (layout, g) in layouts.iter_mut().zip(geometry) {
+            for ((layout, g), pins) in layouts.iter_mut().zip(geometry).zip(pinned_planes) {
                 if dp < g.page_capacity {
-                    layout.split_host_tier(g, dp)?;
+                    layout.split_host_tier_with_pins(g, dp, pins)?;
                 }
             }
         }
@@ -800,9 +843,12 @@ fn compact_cache_layouts_with_readers(
     let mut counts = Vec::with_capacity(ranks.len());
     let mut split_reserve = 0u64;
     let mut fixed_total = 0u64;
-    for (((peer_readers, fixed_allocs), g), layout) in
-        ranks.iter().zip(geometry).zip(layouts.iter())
+    for (((peer_readers, fixed_allocs), g), (layout, pins)) in
+        ranks.iter().zip(geometry).zip(layouts.iter().zip(pinned_planes))
     {
+        if pins.len() != g.planes.len() {
+            return Err(invalid("pinned plane mask length must match KV plane count"));
+        }
         let readers = |address| peer_readers.get(&address).map_or(1, |r| r.len() as u64);
         let row = readers(g.row.address);
         let planes: Vec<_> = g.planes.iter().map(|p| readers(p.address)).collect();
@@ -819,7 +865,10 @@ fn compact_cache_layouts_with_readers(
             .and_then(|n| n.checked_add(cache))
             .ok_or_else(|| invalid("mapping handle count overflow"))?;
         if device_pages.is_some_and(|dp| dp < g.page_capacity) {
-            for &plane_readers in &planes {
+            for (&plane_readers, &pinned) in planes.iter().zip(pins.iter()) {
+                if pinned {
+                    continue;
+                }
                 split_reserve = split_reserve
                     .checked_add(1)
                     .and_then(|n| n.checked_add(plane_readers))
@@ -844,9 +893,9 @@ fn compact_cache_layouts_with_readers(
     )?;
     if let Some(dp) = device_pages {
         let mut split_any = false;
-        for (layout, g) in layouts.iter_mut().zip(geometry) {
+        for ((layout, g), pins) in layouts.iter_mut().zip(geometry).zip(pinned_planes) {
             if dp < g.page_capacity {
-                layout.split_host_tier(g, dp)?;
+                layout.split_host_tier_with_pins(g, dp, pins)?;
                 split_any = true;
             }
         }
@@ -1443,6 +1492,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let mut clustered = make();
+        let unpinned: Vec<Vec<bool>> = geometries.iter().map(|g| vec![false; g.planes.len()]).collect();
         assert_eq!(
             compact_cache_layouts_with_readers(
                 &rank_specs,
@@ -1451,6 +1501,7 @@ mod tests {
                 2,
                 local_handle_limit("linux", true),
                 None,
+                &unpinned,
             )
             .unwrap(),
             (0, 0)
@@ -1463,6 +1514,7 @@ mod tests {
             2,
             local_handle_limit("linux", false),
             None,
+            &unpinned,
         )
         .unwrap();
         assert!(before >= RM_HANDLE_RANGE);
@@ -1481,8 +1533,9 @@ mod tests {
             let limit = local_handle_limit(os, cluster);
             assert_eq!(limit, None);
             let mut layouts = [make()];
+            let unpinned = vec![vec![false; g.planes.len()]];
             assert_eq!(
-                compact_cache_layouts(&[], std::slice::from_ref(&g), &mut layouts, 2, limit, None)
+                compact_cache_layouts(&[], std::slice::from_ref(&g), &mut layouts, 2, limit, None, &unpinned)
                     .unwrap(),
                 (0, 0)
             );
@@ -2341,6 +2394,63 @@ mod tests {
     }
 
     #[test]
+    fn split_host_tier_with_pins_keeps_pinned_plane_in_device_and_spills_unpinned() {
+        let align = 2u64 << 20;
+        // Plane 0: small pinned plane (128 KiB/page). Plane 1: large unpinned plane (2 MiB/page).
+        let units = [128u64 << 10, 2u64 << 20];
+        let g = geometry(4u64 << 20, &units, 128, 8);
+        let mut layout = Layout::new(&g, 3, &[align, align], align).unwrap();
+        let (before_dev, before_host) = layout.tier_bytes();
+        assert_eq!(before_host, 0);
+
+        let pins = [true, false];
+        layout.split_host_tier_with_pins(&g, 16, &pins).unwrap();
+        layout.verify_physical_invariants(&g, 3);
+
+        let (after_dev, after_host) = layout.tier_bytes();
+        assert_eq!(after_dev + after_host, before_dev);
+        assert!(after_host > 0);
+        for chunk in &layout.chunks {
+            if chunk.plane == 0 {
+                assert_eq!(
+                    chunk.tier,
+                    ChunkTier::Device,
+                    "pinned plane 0 chunk at offset {} must remain Device",
+                    chunk.offset
+                );
+            } else {
+                let device_end = (16 * units[1]).div_ceil(align) * align;
+                match chunk.tier {
+                    ChunkTier::Device => assert!(chunk.offset + chunk.bytes <= device_end),
+                    ChunkTier::Host => assert!(chunk.offset >= device_end),
+                }
+            }
+        }
+        let plane_nbytes: Vec<(String, usize)> = g
+            .planes
+            .iter()
+            .map(|p| (p.name.clone(), (g.page_capacity * p.unit_bytes) as usize))
+            .collect();
+        let host_loc = Location { kind: 3, device: 0 };
+        let plan = layout.physical_plan(&g, &plane_nbytes, Some(host_loc));
+        let pinned_host_chunks = plan
+            .chunks
+            .iter()
+            .filter(|c| c.tier == ChunkTier::Host && c.mappings.iter().any(|m| m.0 == "plane-0"))
+            .count();
+        assert_eq!(pinned_host_chunks, 0);
+        let spilled_host_chunks = plan
+            .chunks
+            .iter()
+            .filter(|c| c.tier == ChunkTier::Host && c.mappings.iter().any(|m| m.0 == "plane-1"))
+            .count();
+        assert!(spilled_host_chunks > 0);
+
+        // Mismatched pin mask length fails cleanly.
+        assert!(layout.split_host_tier_with_pins(&g, 16, &[true]).is_err());
+    }
+
+    #[test]
     fn compact_cache_layouts_accounts_for_tier_split_handle_delta() {
         let align = 2u64 << 20;
         let units = vec![align / 8; 8];
@@ -2351,6 +2461,7 @@ mod tests {
         let pre_split_charge = base.handle_charge(1, &vec![1; units.len()]).unwrap();
         // 1. A limit barely above pre_split_charge cannot fit the post-split tier handles
         //    and must be rejected explicitly rather than silently exceeding RM_HANDLE_RANGE.
+        let unpinned = vec![vec![false; g.planes.len()]];
         let mut too_tight = vec![base.clone()];
         let err = compact_cache_layouts_with_readers(
             &[rank.clone()],
@@ -2359,6 +2470,7 @@ mod tests {
             3,
             Some(pre_split_charge + 1),
             Some(17),
+            &unpinned,
         )
         .expect_err("post-split handle charge exceeding limit must fail explicitly");
         assert!(err.to_string().contains("exceed local handle limit"));
@@ -2375,19 +2487,35 @@ mod tests {
         let pre_split_big = base_big.handle_charge(1, &vec![1; units.len()]).unwrap();
         assert!(uncompacted_split_charge > pre_split_big);
         let target_limit = uncompacted_split_charge;
+        let unpinned_big = vec![vec![false; g_big.planes.len()]];
         let mut layouts = vec![base_big];
         let (_, final_charge) = compact_cache_layouts_with_readers(
-            &[rank],
+            &[rank.clone()],
             std::slice::from_ref(&g_big),
             &mut layouts,
             3,
             Some(target_limit),
             Some(129),
+            &unpinned_big,
         )
         .unwrap();
         assert!(final_charge < target_limit, "{final_charge} >= {target_limit}");
         assert!(layouts[0].chunks.iter().any(|c| c.tier == ChunkTier::Host));
         layouts[0].verify_physical_invariants(&g_big, 3);
+
+        // Mismatched per-rank pinned plane table length must fail closed.
+        let mut bad_layouts = vec![base];
+        let mismatch = compact_cache_layouts_with_readers(
+            &[rank],
+            std::slice::from_ref(&g),
+            &mut bad_layouts,
+            3,
+            Some(target_limit),
+            Some(17),
+            &[],
+        )
+        .expect_err("mismatched pinned_planes length must fail closed");
+        assert!(mismatch.to_string().contains("pinned plane table must match rank geometry count"));
     }
 
     #[test]
@@ -2757,6 +2885,314 @@ mod tests {
                     total_bytes / (1024.0 * 1024.0),
                 );
             }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an assigned CUDA_VISIBLE_DEVICES GPU"]
+    fn cuda_tiered_vmm_cache_pins_selected_plane_in_device_and_migrates_pages() {
+        use super::super::{
+            driver::Driver,
+            format::{Allocation, Context},
+            wire::{Capacity, Sizing},
+        };
+        let driver = Driver::load().unwrap();
+        unsafe {
+            driver.check("cuInit", (driver.init)(0)).unwrap();
+            let mut device = 0;
+            driver
+                .check("cuDeviceGet", (driver.device)(&mut device, 0))
+                .unwrap();
+            let Some((_, host_granularity)) =
+                super::super::host::host_vmm_properties(&driver, device).unwrap()
+            else {
+                eprintln!("skipping: device {device} does not report host VMM support");
+                return;
+            };
+            let mut architecture = [0; 2];
+            for (value, attribute) in architecture.iter_mut().zip([75, 76]) {
+                driver
+                    .check(
+                        "cuDeviceGetAttribute",
+                        (driver.device_attribute)(value, attribute, device),
+                    )
+                    .unwrap();
+            }
+            let mut core = Core {
+                resources: Default::default(),
+                events: vec![],
+                architecture,
+                modules: vec![],
+                functions: vec![],
+                graphs: vec![],
+                reservations: vec![],
+                execution: None,
+                context: Context::default(),
+                allocations: vec![],
+                strided_initializers: vec![],
+                external_extents: vec![],
+            };
+            let mut owner = NativeResources::initialize(&core, 0).unwrap();
+            let properties = AllocationProperties {
+                kind: 1,
+                handles: 0,
+                location: Location { kind: 1, device },
+                windows: std::ptr::null_mut(),
+                flags: [0; 8],
+            };
+            let mut device_granularity = 0;
+            driver
+                .check(
+                    "cuMemGetAllocationGranularity",
+                    (driver.granularity)(&mut device_granularity, &properties, 0),
+                )
+                .unwrap();
+            let mut alignment = device_granularity as u64;
+            let host_granularity = host_granularity as u64;
+            if !alignment.is_multiple_of(host_granularity) {
+                let mut a = alignment;
+                let mut b = host_granularity;
+                while b != 0 {
+                    let t = a % b;
+                    a = b;
+                    b = t;
+                }
+                alignment = (alignment / a) * host_granularity;
+            }
+            // Plane 0 (index plane): pinned in device VRAM across all 128 pages.
+            // Planes 1 & 2 (latent KV): spillable to host VMM past device_pages=32.
+            let units = vec![alignment / 64, alignment / 8, alignment / 4];
+            let rows = 8u64;
+            let execution = 3u64;
+            let total_pages = 128u64;
+            let device_pages = 32u64;
+            let mut g = geometry(3 * alignment / 2, &units, total_pages, rows);
+            let pinned_flags = [true, false, false];
+            for (idx, plane) in std::iter::once(&mut g.row)
+                .chain(&mut g.planes)
+                .enumerate()
+            {
+                let is_row = idx == 0;
+                let count = if is_row { rows } else { total_pages };
+                let bytes = (count * plane.unit_bytes).div_ceil(alignment) * alignment;
+                driver
+                    .check(
+                        "cuMemAddressReserve",
+                        (driver.reserve)(&mut plane.address, bytes as usize, 0, 0, 0),
+                    )
+                    .unwrap();
+                owner.reservations.push((plane.address, bytes as usize));
+                core.allocations.push(Allocation {
+                    name: plane.name.clone(),
+                    nbytes: bytes as usize,
+                    alignment: alignment as usize,
+                    file: None,
+                    data_spans: vec![],
+                    sources: vec![],
+                    relocations: vec![],
+                    address: Some(plane.address),
+                    memory: Memory::Device,
+                    sizing: Some(Sizing {
+                        capacity: if is_row {
+                            Capacity::StateRows as i32
+                        } else {
+                            Capacity::KvPages as i32
+                        },
+                        unit_bytes: plane.unit_bytes,
+                        minimum: 0,
+                        maximum: count,
+                        pin_in_device: !is_row && pinned_flags[idx - 1],
+                    }),
+                });
+            }
+
+            let pins = pinned_kv_planes(&core, &g).unwrap();
+            assert_eq!(pins, vec![true, false, false]);
+            let alignments = vec![alignment; g.planes.len()];
+            let mut layout = Layout::new(&g, execution, &alignments, alignment).unwrap();
+            layout
+                .split_host_tier_with_pins(&g, device_pages, &pins)
+                .unwrap();
+            layout.verify_physical_invariants(&g, execution);
+
+            // Plane 0 must have zero Host-tier chunks; planes 1..2 must spill to Host.
+            assert!(
+                layout
+                    .chunks
+                    .iter()
+                    .filter(|c| c.tier == ChunkTier::Host)
+                    .all(|c| c.plane != 0),
+                "pinned KV plane 0 must never be mapped to ChunkTier::Host"
+            );
+            assert!(
+                layout
+                    .chunks
+                    .iter()
+                    .any(|c| c.tier == ChunkTier::Host && c.row_bytes > 0),
+                "expected parked snapshot rows to alias onto Host-backed spillable chunks"
+            );
+            let (device_bytes, host_bytes) = layout.tier_bytes();
+            assert!(host_bytes > 0);
+
+            owner.allocate_shared_cache(&core, &g, &layout).unwrap();
+
+            // Populate execution + parked snapshot rows and hot/cold pages across all 3 planes.
+            let mut expected_rows: Vec<Vec<u8>> = (0..rows)
+                .map(|row| {
+                    (0..g.row.unit_bytes as usize)
+                        .map(|i| {
+                            ((i ^ (i >> 8) ^ (i >> 16)) as u8)
+                                .wrapping_add((row as u8).wrapping_mul(41))
+                        })
+                        .collect()
+                })
+                .collect();
+            expected_rows[0] = vec![0u8; g.row.unit_bytes as usize];
+            for (row, bytes) in expected_rows.iter().enumerate().skip(1) {
+                driver
+                    .check(
+                        "cuMemcpyHtoD_v2",
+                        (driver.upload)(
+                            g.row.address + row as u64 * g.row.unit_bytes,
+                            bytes.as_ptr().cast(),
+                            bytes.len(),
+                        ),
+                    )
+                    .unwrap();
+            }
+
+            let cold_unaliased: Vec<u64> = (device_pages..total_pages)
+                .filter(|&p| !layout.aliases.iter().any(|r| r.contains(&(p as u32))))
+                .collect();
+            assert!(cold_unaliased.len() >= 16);
+            let promote_src = &cold_unaliased[0..8];
+            let demote_dst = &cold_unaliased[8..16];
+            let demote_src: Vec<u64> = (0..8).collect();
+            let promote_dst: Vec<u64> = (8..16).collect();
+            let untouched_hot: Vec<u64> = (16..24).collect();
+
+            let fill_pattern = |plane_idx: usize, page: u64, len: usize| -> Vec<u8> {
+                (0..len)
+                    .map(|i| {
+                        ((i ^ (i >> 7)) as u8)
+                            .wrapping_add((page as u8).wrapping_mul(23))
+                            .wrapping_add((plane_idx as u8).wrapping_mul(59))
+                    })
+                    .collect()
+            };
+
+            for (pidx, plane) in g.planes.iter().enumerate() {
+                for &page in demote_src
+                    .iter()
+                    .chain(untouched_hot.iter())
+                    .chain(promote_src.iter())
+                {
+                    let data = fill_pattern(pidx, page, plane.unit_bytes as usize);
+                    driver
+                        .check(
+                            "cuMemcpyHtoD_v2",
+                            (driver.upload)(
+                                plane.address + page * plane.unit_bytes,
+                                data.as_ptr().cast(),
+                                data.len(),
+                            ),
+                        )
+                        .unwrap();
+                }
+            }
+            driver
+                .check("cuCtxSynchronize", (driver.context_sync)())
+                .unwrap();
+
+            // Migrate pages across all 3 planes simultaneously (D2D VRAM on pinned plane 0 +
+            // H2D/D2H on spillable planes 1 & 2).
+            let stream = crate::cuda::Stream::open(owner.context as usize, device).unwrap();
+            let mut dsts = Vec::new();
+            let mut srcs = Vec::new();
+            let mut sizes = Vec::new();
+            for plane in &g.planes {
+                let sz = plane.unit_bytes as usize;
+                for (&dst_p, &src_p) in promote_dst.iter().zip(promote_src.iter()) {
+                    dsts.push(plane.address + dst_p * plane.unit_bytes);
+                    srcs.push(plane.address + src_p * plane.unit_bytes);
+                    sizes.push(sz);
+                }
+                for (&dst_p, &src_p) in demote_dst.iter().zip(demote_src.iter()) {
+                    dsts.push(plane.address + dst_p * plane.unit_bytes);
+                    srcs.push(plane.address + src_p * plane.unit_bytes);
+                    sizes.push(sz);
+                }
+            }
+            stream.copy_batch(&dsts, &srcs, &sizes).unwrap();
+            driver
+                .check("cuCtxSynchronize", (driver.context_sync)())
+                .unwrap();
+
+            // Verify bit-exact parity across pinned plane 0, spillable planes 1..2, and all rows.
+            for (pidx, plane) in g.planes.iter().enumerate() {
+                let sz = plane.unit_bytes as usize;
+                let mut buf = vec![0u8; sz];
+                for (&dst_p, &src_p) in promote_dst.iter().zip(promote_src.iter()) {
+                    driver
+                        .check(
+                            "cuMemcpyDtoH_v2",
+                            (driver.download)(
+                                buf.as_mut_ptr().cast(),
+                                plane.address + dst_p * plane.unit_bytes,
+                                sz,
+                            ),
+                        )
+                        .unwrap();
+                    assert_eq!(buf, fill_pattern(pidx, src_p, sz));
+                }
+                for (&dst_p, &src_p) in demote_dst.iter().zip(demote_src.iter()) {
+                    driver
+                        .check(
+                            "cuMemcpyDtoH_v2",
+                            (driver.download)(
+                                buf.as_mut_ptr().cast(),
+                                plane.address + dst_p * plane.unit_bytes,
+                                sz,
+                            ),
+                        )
+                        .unwrap();
+                    assert_eq!(buf, fill_pattern(pidx, src_p, sz));
+                }
+                for &page in &untouched_hot {
+                    driver
+                        .check(
+                            "cuMemcpyDtoH_v2",
+                            (driver.download)(
+                                buf.as_mut_ptr().cast(),
+                                plane.address + page * plane.unit_bytes,
+                                sz,
+                            ),
+                        )
+                        .unwrap();
+                    assert_eq!(buf, fill_pattern(pidx, page, sz));
+                }
+            }
+            for (row, expected) in expected_rows.iter().enumerate() {
+                let mut buf = vec![0u8; g.row.unit_bytes as usize];
+                driver
+                    .check(
+                        "cuMemcpyDtoH_v2",
+                        (driver.download)(
+                            buf.as_mut_ptr().cast(),
+                            g.row.address + row as u64 * g.row.unit_bytes,
+                            buf.len(),
+                        ),
+                    )
+                    .unwrap();
+                assert_eq!(&buf, expected, "row {row} corrupted on pinned mixed-tier cache");
+            }
+            eprintln!(
+                "SM{}{} mixed_pinned_vmm: device={} MiB host_numa={} MiB (plane0 pinned 100% Device, planes1..2 tiered)",
+                architecture[0],
+                architecture[1],
+                device_bytes >> 20,
+                host_bytes >> 20,
+            );
         }
     }
 

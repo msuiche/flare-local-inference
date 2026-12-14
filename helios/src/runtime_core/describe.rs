@@ -673,14 +673,18 @@ fn rank_json(rank: usize, bundle: &wire::BundleIndex, options: InspectionOptions
         .iter()
         .filter_map(|a| {
             let sizing = a.sizing.as_ref()?;
-            Some(json!({
+            let mut entry = json!({
                 "name": a.name,
                 "capacity": wire::Capacity::try_from(sizing.capacity).map_or("UNKNOWN", |c| c.as_str_name()),
                 "unit_bytes": sizing.unit_bytes,
                 "minimum": sizing.minimum,
                 "maximum": sizing.maximum,
                 "memory": Memory::try_from(a.memory).map_or("UNKNOWN", |m| m.as_str_name()),
-            }))
+            });
+            if sizing.pin_in_device {
+                entry["pin_in_device"] = json!(true);
+            }
+            Some(entry)
         })
         .collect();
     let execution = bundle.execution.as_ref();
@@ -784,10 +788,16 @@ fn allocation_json(a: &wire::Allocation, bundle: &wire::BundleIndex) -> Result<V
         .map(|s| -> Result<Value> {
             let capacity = wire::Capacity::try_from(s.capacity)
                 .map_err(|_| invalid("unknown allocation capacity"))?;
-            Ok(
-                json!({"capacity": capacity.as_str_name(), "unit_bytes": s.unit_bytes,
-            "minimum": s.minimum, "maximum": s.maximum}),
-            )
+            let mut entry = json!({
+                "capacity": capacity.as_str_name(),
+                "unit_bytes": s.unit_bytes,
+                "minimum": s.minimum,
+                "maximum": s.maximum,
+            });
+            if s.pin_in_device {
+                entry["pin_in_device"] = json!(true);
+            }
+            Ok(entry)
         })
         .transpose()?;
     Ok(json!({
@@ -1005,14 +1015,18 @@ fn payload_rank_json(
         .iter()
         .filter_map(|a| {
             let sizing = a.sizing.as_ref()?;
-            Some(json!({
+            let mut entry = json!({
                 "name": a.name,
                 "capacity": wire::Capacity::try_from(sizing.capacity).map_or("UNKNOWN", |c| c.as_str_name()),
                 "unit_bytes": sizing.unit_bytes,
                 "minimum": sizing.minimum,
                 "maximum": sizing.maximum,
                 "memory": core_memory_wire(a.memory).as_str_name(),
-            }))
+            });
+            if sizing.pin_in_device {
+                entry["pin_in_device"] = json!(true);
+            }
+            Some(entry)
         })
         .collect();
     let rebuild_weights = payload_rebuild_weights_json(body, options)?;
@@ -1140,12 +1154,16 @@ fn payload_allocation_json(
         .map(|s| -> Result<Value> {
             let capacity = wire::Capacity::try_from(s.capacity)
                 .map_err(|_| invalid("unknown allocation capacity"))?;
-            Ok(json!({
+            let mut entry = json!({
                 "capacity": capacity.as_str_name(),
                 "unit_bytes": s.unit_bytes,
                 "minimum": s.minimum,
                 "maximum": s.maximum,
-            }))
+            });
+            if s.pin_in_device {
+                entry["pin_in_device"] = json!(true);
+            }
+            Ok(entry)
         })
         .transpose()?;
     Ok(json!({
@@ -1358,6 +1376,7 @@ mod tests {
                         unit_bytes: 4096,
                         minimum: 0,
                         maximum: 1000,
+                        pin_in_device: false,
                     }),
                 ),
                 allocation("host", 1 << 10, Memory::MappedHost, None),
@@ -1417,6 +1436,39 @@ mod tests {
         assert_eq!(value["peer_bytes"], 1 << 8);
         assert_eq!(value["capacity_allocations"][0]["capacity"], "KV_PAGES");
         assert_eq!(value["capacity_allocations"][0]["unit_bytes"], 4096);
+        assert!(value["capacity_allocations"][0].get("pin_in_device").is_none());
+        let kv_mm = value["memory_map"]["allocations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == "kv")
+            .unwrap();
+        assert!(kv_mm["sizing"].get("pin_in_device").is_none());
+
+        // When pin_in_device is true, both capacity_allocations and memory_map.allocations[].sizing emit it.
+        let mut pinned_bundle = bundle.clone();
+        pinned_bundle.allocations[1]
+            .sizing
+            .as_mut()
+            .unwrap()
+            .pin_in_device = true;
+        let pinned_val = rank_json(
+            2,
+            &pinned_bundle,
+            InspectionOptions {
+                all: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(pinned_val["capacity_allocations"][0]["pin_in_device"], true);
+        let pinned_mm = pinned_val["memory_map"]["allocations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == "kv")
+            .unwrap();
+        assert_eq!(pinned_mm["sizing"]["pin_in_device"], true);
         assert_eq!(value["execution_graphs"][0]["packed_tokens"], 32);
         assert_eq!(value["execution_graphs"][0]["draft_source"], "NO_DRAFT");
         assert_eq!(value["abi_version"], 9);
@@ -1518,6 +1570,7 @@ mod tests {
                             unit_bytes: 2_752_512,
                             maximum: 24_576,
                             minimum: 0,
+                            pin_in_device: false,
                         }),
                     },
                     wire::Allocation {
@@ -1534,6 +1587,7 @@ mod tests {
                             unit_bytes: 1_048_576,
                             maximum: 1_024,
                             minimum: 0,
+                            pin_in_device: false,
                         }),
                     },
                 ],

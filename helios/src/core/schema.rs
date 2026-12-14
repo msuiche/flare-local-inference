@@ -785,6 +785,7 @@ fn allocation_extent(allocation: &wire::Allocation) -> Result<u64> {
                 || !allocation.relocations.is_empty()
                 || allocation.memory != runtime::Memory::Device as i32
                 || !matches!(sizing.capacity, 0 | 1 | 2)
+                || (sizing.pin_in_device && sizing.capacity != runtime::Capacity::KvPages as i32)
             {
                 return Err(invalid("invalid runtime-sized allocation"));
             }
@@ -2077,6 +2078,7 @@ mod tests {
                 unit_bytes: u64::MAX / 2,
                 maximum: 2,
                 minimum: 0,
+                pin_in_device: false,
             }),
             relocations: vec![],
         };
@@ -2087,8 +2089,17 @@ mod tests {
             unit_bytes: 300,
             maximum: 100,
             minimum: 10,
+            pin_in_device: false,
         });
         assert_eq!(allocation_extent(&ok).unwrap(), 32768);
+        ok.sizing.as_mut().unwrap().pin_in_device = true;
+        assert_eq!(allocation_extent(&ok).unwrap(), 32768);
+        for non_kv in [0, 2] {
+            ok.sizing.as_mut().unwrap().capacity = non_kv;
+            assert!(allocation_extent(&ok).is_err());
+        }
+        ok.sizing.as_mut().unwrap().capacity = 1;
+        ok.sizing.as_mut().unwrap().pin_in_device = false;
         ok.sizing.as_mut().unwrap().minimum = 101;
         assert!(allocation_extent(&ok).is_err());
     }
@@ -3282,6 +3293,7 @@ mod tests {
                 unit_bytes: 4096,
                 maximum: 4,
                 minimum: 1,
+                pin_in_device: false,
             }),
             relocations: vec![],
         });

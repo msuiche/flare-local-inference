@@ -512,7 +512,10 @@ sources and re-plan image work from the restored endpoint
 When host-backed CUDA VMM extends the KV pool beyond device VRAM
 (`device_pages < pages`, configured via `RequestScheduler::set_device_pages`),
 physical `PageId` slots `[0, device_pages)` reside in device VRAM on every rank
-and `[device_pages, pages)` reside in host-backed CUDA VMM on at least one rank.
+and `[device_pages, pages)` reside in host-backed CUDA VMM for unpinned
+`KV_PAGES` planes on at least one rank (planes marked `Sizing.pin_in_device =
+true` stay in device VRAM across all `[0, pages)` and still participate in
+page-table remapping via D2D copies during page migration).
 Active requests allocate lowest page IDs first (`BTreeSet::pop_first`), filling
 device VRAM before overflowing into host VMM.
 

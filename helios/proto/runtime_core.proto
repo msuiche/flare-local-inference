@@ -840,6 +840,9 @@ message Sizing {
   uint64 maximum = 3;
   // Minimum required units for runtime-sized allocations; zero means unspecified.
   uint64 minimum = 4;
+  // Keep all allocated units in device VRAM when host-VMM tiering splits KV planes.
+  // Valid only when capacity == KV_PAGES.
+  bool pin_in_device = 5;
 }
 message Module { string name = 1; string file = 2; repeated Global globals = 3; }
 message Global { string symbol = 1; string file = 2; uint64 nbytes = 3; repeated Relocation relocations = 4; }

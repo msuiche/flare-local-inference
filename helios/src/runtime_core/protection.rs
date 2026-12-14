@@ -5323,6 +5323,7 @@ mod payload_core_tests {
                         unit_bytes: 4096,
                         minimum: 0,
                         maximum: 4,
+                        pin_in_device: false,
                     }),
                     relocations: vec![],
                 },

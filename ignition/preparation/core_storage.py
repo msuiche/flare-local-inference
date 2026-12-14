@@ -614,7 +614,7 @@ class CoreStorage:
         self.host_regions.append(region)
         return region
 
-    def device_allocate(self, name, shape, dtype, *, group, maximum, units=None, minimum=0):
+    def device_allocate(self, name, shape, dtype, *, group, maximum, units=None, minimum=0, pin_in_device=False):
         """Map a prefix of a stable virtual range for runtime-sized storage."""
         import torch
         from .persistent import tensor_from_pointer
@@ -625,6 +625,10 @@ class CoreStorage:
             raise ValueError("dynamic storage exceeds its virtual extent")
         if type(minimum) is not int or not 0 <= minimum <= maximum:
             raise ValueError("dynamic storage minimum must be an integer in [0, maximum]")
+        if type(pin_in_device) is not bool:
+            raise ValueError("dynamic storage pin_in_device must be a bool")
+        if pin_in_device and group != "KV_PAGES":
+            raise ValueError("dynamic storage pin_in_device is valid only for KV_PAGES")
         extent = (maximum * unit_bytes + self.granularity - 1) // self.granularity * self.granularity
         nbytes = (units * unit_bytes + self.granularity - 1) // self.granularity * self.granularity
         address = self._device_cursor
@@ -633,6 +637,7 @@ class CoreStorage:
         region = DeviceRegion(self.cuda, address, nbytes, self.device)
         region.name, region.group = name, group
         region.unit_bytes, region.maximum, region.minimum, region.extent = unit_bytes, maximum, minimum, extent
+        region.pin_in_device = pin_in_device
         self.dynamic_regions.append(region)
         self._device_cursor += extent
         return tensor_from_pointer(address, shape=shape, dtype=dtype,

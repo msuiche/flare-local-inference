@@ -649,6 +649,7 @@ impl Core {
                     || !a.data_spans.is_empty()
                     || !a.relocations.is_empty()
                     || ![0, 1, 2].contains(&s.capacity)
+                    || (s.pin_in_device && s.capacity != 1)
                     || s.unit_bytes == 0
                     || s.maximum == 0
                     || s.minimum > s.maximum
@@ -1206,6 +1207,7 @@ mod tests {
             unit_bytes: 300,
             maximum: 100,
             minimum: 0,
+            pin_in_device: false,
         });
         assert_eq!(a.extent(), 30208);
         value.reservations.push(Reservation {
@@ -1362,12 +1364,21 @@ mod tests {
             unit_bytes: 4096,
             minimum: 4,
             maximum: 8,
+            pin_in_device: false,
         });
         value.reservations.push(Reservation {
             address: 0x2000_0000_0000,
             nbytes: 32768,
         });
         value.validate().unwrap();
+        value.allocations[0].sizing.as_mut().unwrap().pin_in_device = true;
+        assert!(value.validate().is_err());
+        value.allocations[0].sizing.as_mut().unwrap().capacity = 0;
+        assert!(value.validate().is_err());
+        value.allocations[0].sizing.as_mut().unwrap().capacity = 1;
+        value.validate().unwrap();
+        value.allocations[0].sizing.as_mut().unwrap().capacity = 2;
+        value.allocations[0].sizing.as_mut().unwrap().pin_in_device = false;
         value.allocations[0].sizing.as_mut().unwrap().minimum = 9;
         assert!(value.validate().is_err());
 

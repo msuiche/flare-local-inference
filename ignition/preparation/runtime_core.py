@@ -511,7 +511,8 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
     allocations.extend(Allocation(region.name, region.address, region.extent, alignment=storage.granularity,
         initialize="zero", preserve_address=True, sizing=dict(capacity=region.group,
         unit_bytes=region.unit_bytes, maximum=region.maximum,
-        minimum=getattr(region, "minimum", 0))) for region in dynamic)
+        minimum=getattr(region, "minimum", 0),
+        pin_in_device=bool(getattr(region, "pin_in_device", False)))) for region in dynamic)
     numeric_bounds = [*allocations, *(Allocation(f"recorded-{address}", address, size)
         for address, (size, kind) in images.allocations.items() if kind == "device")]
     numeric, parameter_layouts = live_metadata(

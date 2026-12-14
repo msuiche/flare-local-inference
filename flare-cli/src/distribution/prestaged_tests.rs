@@ -411,6 +411,7 @@ fn distribution_negotiates_cluster_wide_deployment_across_heterogeneous_peers() 
                             unit_bytes: 2 * MIB,
                             minimum: 16,
                             maximum: 1024,
+                            pin_in_device: false,
                         }),
                         ..Default::default()
                     });

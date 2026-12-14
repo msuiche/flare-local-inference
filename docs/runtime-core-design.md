@@ -540,19 +540,36 @@ least 8,192 cached tokens per active request.
 **Two-tier online KV cache (`--kv-cache-extend`).** On discrete GPUs whose
 CUDA driver supports host-backed VMM (preferring
 `CU_MEM_LOCATION_TYPE_HOST_NUMA` when `CU_DEVICE_ATTRIBUTE_HOST_NUMA_VMM == 1`,
-falling back to `CU_MEM_LOCATION_TYPE_HOST` where supported), a single
+falling back to `CU_MEM_LOCATION_TYPE_HOST` where supported), each unpinned
 `KV_PAGES` virtual reservation may be backed by device VRAM for page IDs
 `[0..device_pages)` and host VMM for page IDs `[device_pages..total_pages)`.
-When host VMM and free host RAM are available, `allocate_caches` protects a
-device VRAM L0 KV floor before sizing `Capacity::DEVICE_POOL` (clamped to half
-the surplus above `DEVICE_POOL`'s `Sizing.minimum` so pooled GPUs retain expert
-capacity; integrated or unsupported GPUs skip L0 reservation completely).
-`auto` and `ram` respect `--kv-cache-limit` ceilings and coordinate host RAM
-with unpinned `AsyncTransfer` pools; explicit token targets fail early if they
-exceed `--kv-cache-limit` or virtual capacity. Host-tier sizing accounts for
-peer-reader GPU page tables and VMM mapping metadata (`1/256` per local mapping)
-and capture-growth overhead, and `compact_cache_layouts` reserves the tier-split handle delta
-within Linux's 524,288 `RS_UNIQUE_HANDLE_RANGE` limit before mapping. Because
+A `KV_PAGES` allocation may optionally set `Sizing.pin_in_device = true`
+(valid only for `Capacity::KV_PAGES`, protobuf default `false`) to keep that
+plane 100% backed in device VRAM across `[0..total_pages)` while sibling
+unpinned KV planes spill to host VMM and host parked-snapshot aliases. When
+all KV planes are pinned (no spillable KV plane), host-RAM coordination and L0
+`DEVICE_POOL` reservation are skipped, `auto`/`ram` leave capacity unchanged
+after host-VMM validation, and explicit token targets beyond device capacity
+fail after `--kv-cache-limit`, prepared virtual extent, and host-VMM checks.
+When host VMM, spillable KV planes, and free host RAM are available,
+`allocate_caches` protects a device VRAM L0 KV floor before sizing
+`Capacity::DEVICE_POOL` (clamped to half the surplus above `DEVICE_POOL`'s
+`Sizing.minimum` so pooled GPUs retain expert capacity; integrated,
+unsupported, or all-pinned cores skip L0 reservation completely). For explicit
+`--kv-cache-extend <TOKENS>` targets on host-VMM-capable pooled cores,
+`allocate_caches` additionally reserves the unclamped pinned-target KV VRAM
+floor (`pinned_tokens_kv_floor`) ahead of `DEVICE_POOL` surplus growth while
+still preserving each pool's `Sizing.minimum`. `auto` and
+`ram` respect `--kv-cache-limit` ceilings and coordinate host RAM with
+unpinned `AsyncTransfer` pools; explicit token targets fail early if they
+exceed `--kv-cache-limit` or virtual capacity. Joint sizing
+(`converge_host_kv_plan`) solves `(device_pages, host_pages)` against pinned
+device KV VRAM (reporting `"pinned device KV VRAM"` when pinned backing caps
+growth), incoming host page-table fan-in across spillable KV owners and
+eligible continuation-row snapshot owners (`incoming_host_pt_budget`, `1/256`
+of mapped host KV plus alias-capped snapshot bytes), and capture-growth overhead, and `compact_cache_layouts` reserves the
+tier-split handle delta only for spillable planes within Linux's 524,288
+`RS_UNIQUE_HANDLE_RANGE` limit before mapping. Because
 the scheduler pops lowest free page IDs first, active requests fill device VRAM
 before spilling into host RAM, and parked `STATE_ROWS` snapshots alias onto the
 highest host page IDs. Across multi-host clusters,

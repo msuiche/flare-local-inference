@@ -6275,6 +6275,7 @@ mod tests {
                     unit_bytes: kv_unit_bytes,
                     alignment: 2 * MIB_U64,
                     maximum: 65536,
+                    pin_in_device: false,
                 }],
                 state_row_name: "state_pool".into(),
                 state_row_unit_bytes,
@@ -7045,6 +7046,7 @@ mod tests {
                         unit_bytes: 2 << 20,
                         minimum: 16,
                         maximum: 1024,
+                        pin_in_device: false,
                     }),
                     ..Default::default()
                 });
@@ -7963,6 +7965,7 @@ mod tests {
                         unit_bytes: 4 * MIB_U64,
                         minimum: 0,
                         maximum: 256,
+                        pin_in_device: false,
                     }),
                     ..Default::default()
                 },
@@ -7977,6 +7980,7 @@ mod tests {
                         unit_bytes: 64 * 1024,
                         minimum: 0,
                         maximum: 65_536,
+                        pin_in_device: false,
                     }),
                     ..Default::default()
                 },
@@ -7994,6 +7998,7 @@ mod tests {
                         unit_bytes: 2 * MIB_U64,
                         minimum: 169,
                         maximum: 32_768,
+                        pin_in_device: false,
                     }),
                     ..Default::default()
                 });

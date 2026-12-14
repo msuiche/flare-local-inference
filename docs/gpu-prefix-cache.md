@@ -98,8 +98,9 @@ snapshot storage owns the whole physical tail page and restore copies it into a
 private allocation, while aligned maintenance never writes a shared full page.
 On two-tier KV pools (`device_pages < pages`), an idle, unpinned, GPU-quiescent
 checkpoint may migrate physical `PageId` backing between device VRAM
-(`0..device_pages`) and host-backed CUDA VMM (`device_pages..pages`) via
-`PrefixCheckpointCache::remap_tail_pages` after synchronized plane copies,
+(`0..device_pages`) and host-backed CUDA VMM (`device_pages..pages`, with any
+`Sizing.pin_in_device` KV planes remaining VRAM-resident across all page IDs)
+via `PrefixCheckpointCache::remap_tail_pages` after synchronized plane copies,
 preserving logical page order and KV contents.
 
 The continuation state pool reserves row `0` for the null state. For runtime

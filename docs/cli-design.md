@@ -213,15 +213,19 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   ranks). Both accept `0`, size (`12G`), reserve (`-8G`), or fraction (`0.25`)
   and are ignored when undeclared. `--kv-cache-extend off|auto|ram|<TOKENS>`
   (for example `512k`, `2M`; default `off`, or `[memory] kv_cache_extend`)
-  extends online `KV_PAGES` beyond device VRAM via host-backed CUDA VMM (`[0,
-  device_pages)` in device VRAM and `[device_pages, total_pages)` in host RAM,
-  with parked continuation snapshots aliasing the host tail). On cores with
-  `Capacity::DEVICE_POOL`, non-`off` modes reserve a device VRAM L0 floor
-  (clamped to half the surplus above `DEVICE_POOL`'s minimum when host VMM and
-  free host RAM are available); `auto` uses up to half of remaining free host
-  RAM on discrete GPUs supporting host VMM, coordinates with unpinned
-  `AsyncTransfer` host pools, respects `--kv-cache-limit` ceilings, and is a
-  no-op on integrated or unsupported devices.
+  extends unpinned online `KV_PAGES` beyond device VRAM via host-backed CUDA
+  VMM (`[0, device_pages)` in device VRAM and `[device_pages, total_pages)` in
+  host RAM, with parked continuation snapshots aliasing the host tail; planes
+  declaring `Sizing.pin_in_device = true` stay VRAM-resident across `[0,
+  total_pages)` and can cap growth with `"pinned device KV VRAM"`). On cores
+  with `Capacity::DEVICE_POOL` and at least one spillable KV plane, non-`off`
+  modes reserve a device VRAM L0 floor (clamped to half the surplus above
+  `DEVICE_POOL`'s minimum when host VMM and free host RAM are available);
+  `auto` uses up to half of remaining free host RAM on discrete GPUs supporting
+  host VMM, coordinates with unpinned `AsyncTransfer` host pools, respects
+  `--kv-cache-limit` ceilings, and is a no-op on integrated, unsupported, or
+  all-pinned cores (explicit token targets fail cleanly when all KV planes are
+  pinned and target exceeds device capacity).
 - **Auxiliary embedding tables (PLE / Engram).** `--embedding-table-storage
   disk|ram` defaults to `disk`. `--embedding-table-workers 1|2|4|8` (disk-only;
   default `4` Windows, `1` elsewhere) shares 128 I/O slots and 8 MiB staging

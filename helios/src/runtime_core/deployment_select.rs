@@ -432,6 +432,7 @@ impl DeploymentCapabilities {
                                 unit_bytes: sizing.unit_bytes,
                                 alignment: alloc.alignment.max(1),
                                 maximum: sizing.maximum,
+                                pin_in_device: sizing.pin_in_device,
                             });
                         }
                         Ok(rwire::Capacity::StateRows) => {
@@ -1408,21 +1409,43 @@ struct RankMinimums {
     async_reserve: u64,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct KvTargetBytes {
+    pinned: u64,
+    total: u64,
+}
+
+fn kv_plane_bytes(plane: &KvPlaneBounds, pages: u64) -> Result<u64> {
+    let align = plane.alignment.max(1);
+    pages
+        .checked_mul(plane.unit_bytes)
+        .and_then(|n| n.checked_next_multiple_of(align))
+        .ok_or_else(|| invalid("KV cache target overflows address space"))
+}
+
 fn target_kv_bytes_for_tokens(
     rank: &RankMemoryProfile,
     page_tokens: u64,
     target_tokens: NonZeroU64,
-) -> Result<u64> {
+) -> Result<KvTargetBytes> {
     let target_pages = target_tokens.get().div_ceil(page_tokens.max(1));
-    rank.kv_planes.iter().try_fold(0u64, |acc, plane| {
-        let align = plane.alignment.max(1);
-        let need = target_pages
-            .checked_mul(plane.unit_bytes)
-            .and_then(|n| n.checked_next_multiple_of(align))
+    let mut pinned = 0u64;
+    let mut spillable = 0u64;
+    for plane in &rank.kv_planes {
+        let need = kv_plane_bytes(plane, target_pages)?;
+        let bucket = if plane.pin_in_device {
+            &mut pinned
+        } else {
+            &mut spillable
+        };
+        *bucket = bucket
+            .checked_add(need)
             .ok_or_else(|| invalid("KV cache target overflows address space"))?;
-        acc.checked_add(need)
-            .ok_or_else(|| invalid("KV cache target overflows address space"))
-    })
+    }
+    let total = pinned
+        .checked_add(spillable)
+        .ok_or_else(|| invalid("KV cache target overflows address space"))?;
+    Ok(KvTargetBytes { pinned, total })
 }
 
 impl RankMinimums {
@@ -1789,7 +1812,7 @@ fn check_deployment_feasibility(
             if let KvCacheExtend::Tokens(target_tokens) = options.kv_cache_extend
                 && !rank.kv_planes.is_empty()
             {
-                let target_kv_bytes = target_kv_bytes_for_tokens(
+                let target_kv = target_kv_bytes_for_tokens(
                     rank,
                     cap.logical_page_tokens.max(1),
                     target_tokens,
@@ -1798,13 +1821,13 @@ fn check_deployment_feasibility(
                     .saturating_sub(async_budget.device_reserve)
                     .saturating_sub(min_pools)
                     .saturating_sub(state_bytes);
-                if max_unified_for_kv < target_kv_bytes {
+                if max_unified_for_kv < target_kv.total {
                     return Ok(Feasibility::Infeasible {
                         scope: InfeasibilityScope::Host,
                         reason: format!(
                             "{host_prefix}rank {} --kv-cache-extend {target_tokens} needs {} KV backing > {} available unified memory",
                             rank.rank,
-                            format_gib(target_kv_bytes),
+                            format_gib(target_kv.total),
                             format_gib(max_unified_for_kv),
                         ),
                     });
@@ -2013,32 +2036,59 @@ fn check_deployment_feasibility(
             });
         }
         if let KvCacheExtend::Tokens(target_tokens) = options.kv_cache_extend
-            && host_ram.total > 0
             && !rank.kv_planes.is_empty()
         {
-            let target_kv_bytes = target_kv_bytes_for_tokens(
-                rank,
-                cap.logical_page_tokens.max(1),
-                target_tokens,
-            )?;
+            let page_tokens = cap.logical_page_tokens.max(1);
+            let target_pages = target_tokens.get().div_ceil(page_tokens);
+            let target_kv = target_kv_bytes_for_tokens(rank, page_tokens, target_tokens)?;
             let max_vram_for_kv = avail_after_fixed
                 .saturating_sub(mins.async_reserve)
                 .saturating_sub(mins.min_pools)
                 .saturating_sub(mins.state_bytes);
-            let host_per_rank = host_ram
-                .free
-                .saturating_sub(total_host_required)
-                / (discrete_ranks.max(1) as u64);
-            if max_vram_for_kv.saturating_add(host_per_rank) < target_kv_bytes {
+            let spillable_min_kv_bytes = if target_pages > mins.minimum_pages {
+                rank.kv_planes
+                    .iter()
+                    .filter(|plane| !plane.pin_in_device)
+                    .try_fold(0u64, |acc, plane| {
+                        acc.checked_add(kv_plane_bytes(plane, mins.minimum_pages)?)
+                            .ok_or_else(|| invalid("KV cache target overflows address space"))
+                    })?
+            } else {
+                0
+            };
+            let required_device_kv = target_kv
+                .pinned
+                .checked_add(spillable_min_kv_bytes)
+                .ok_or_else(|| invalid("KV cache target overflows address space"))?;
+            if required_device_kv > max_vram_for_kv {
                 return Ok(Feasibility::Infeasible {
-                    scope: InfeasibilityScope::Host,
+                    scope: InfeasibilityScope::Device,
                     reason: format!(
-                        "rank {} --kv-cache-extend {target_tokens} needs {} KV backing > {} combined VRAM + host RAM",
+                        "rank {} --kv-cache-extend {target_tokens} needs {} device KV backing ({} pinned device KV backing + {} minimum spillable KV) > {} available VRAM",
                         rank.rank,
-                        format_gib(target_kv_bytes),
-                        format_gib(max_vram_for_kv.saturating_add(host_per_rank)),
+                        format_gib(required_device_kv),
+                        format_gib(target_kv.pinned),
+                        format_gib(spillable_min_kv_bytes),
+                        format_gib(max_vram_for_kv),
                     ),
                 });
+            }
+            if host_ram.total > 0 {
+                let host_per_rank = host_ram
+                    .free
+                    .saturating_sub(total_host_required)
+                    / (discrete_ranks.max(1) as u64);
+                if max_vram_for_kv.saturating_add(host_per_rank) < target_kv.total {
+                    return Ok(Feasibility::Infeasible {
+                        scope: InfeasibilityScope::Host,
+                        reason: format!(
+                            "rank {} --kv-cache-extend {target_tokens} needs {} KV backing > {} combined VRAM + host RAM",
+                            rank.rank,
+                            format_gib(target_kv.total),
+                            format_gib(max_vram_for_kv.saturating_add(host_per_rank)),
+                        ),
+                    });
+                }
             }
         }
     }
@@ -2344,6 +2394,7 @@ mod tests {
                     unit_bytes: 64 * 1024,
                     alignment: 2 * MIB,
                     maximum: 65536,
+                    pin_in_device: false,
                 }],
                 state_row_name: "state_pool".into(),
                 state_row_unit_bytes: 4 * MIB,
@@ -2401,6 +2452,7 @@ mod tests {
                     unit_bytes: 64 * 1024,
                     alignment: 2 * MIB,
                     maximum: 65536,
+                    pin_in_device: false,
                 }],
                 state_row_name: "state_pool".into(),
                 state_row_unit_bytes: 4 * MIB,
@@ -3350,6 +3402,7 @@ mod tests {
                     unit_bytes: STATE_UNIT,
                     minimum: 0,
                     maximum: 256,
+                    pin_in_device: false,
                 }),
                 relocations: vec![],
             },
@@ -3369,6 +3422,7 @@ mod tests {
                 unit_bytes: STATE_UNIT,
                 minimum: 0,
                 maximum: 256,
+                pin_in_device: false,
             }),
         }];
         for idx in 0..PLANES {
@@ -3384,6 +3438,7 @@ mod tests {
                     unit_bytes: UNIT_BYTES,
                     minimum: 0,
                     maximum: 65_536,
+                    pin_in_device: false,
                 }),
                 relocations: vec![],
             });
@@ -3402,6 +3457,7 @@ mod tests {
                     unit_bytes: UNIT_BYTES,
                     minimum: 0,
                     maximum: 65_536,
+                    pin_in_device: false,
                 }),
             });
         }
@@ -3833,6 +3889,7 @@ mod tests {
                             unit_bytes: 4 * MIB,
                             minimum: 0,
                             maximum: 256,
+                            pin_in_device: false,
                         }),
                         relocations: vec![],
                     },
@@ -3847,6 +3904,7 @@ mod tests {
                             unit_bytes: 64 * 1024,
                             minimum: 0,
                             maximum: 65_536,
+                            pin_in_device: false,
                         }),
                         relocations: vec![],
                     },
@@ -4388,6 +4446,7 @@ mod tests {
                 unit_bytes: 4 * MIB,
                 minimum: 1,
                 maximum: 64,
+                pin_in_device: false,
             }),
             relocations: vec![],
         };
@@ -4456,6 +4515,7 @@ mod tests {
             unit_bytes: 16 * MIB,
             alignment: 2 * MIB,
             maximum: 8192,
+            pin_in_device: false,
         }];
         let unified_dev = DeviceCapability {
             architecture: [12, 1],
@@ -4549,6 +4609,7 @@ mod tests {
             unit_bytes: 2 * MIB,
             alignment: 2 * MIB,
             maximum: 4096,
+            pin_in_device: false,
         }];
         let sp_opts = LoadOptions {
             kv_cache_limit: KvCacheLimit::Tokens(NonZeroU64::new(524_288).unwrap()),
@@ -4729,5 +4790,137 @@ mod tests {
         );
         assert_eq!(full_engram.shared_prefetch_queue_bytes, expected_lane_prefetch);
         assert!(full_profiles.iter().all(|p| p.engram.staging_bytes == 0));
+    }
+    #[test]
+    fn check_feasibility_rejects_kv_extend_when_pinned_planes_exceed_vram() {
+        let mut cap = qwen38_resident(0);
+        cap.deployment_id = "sm120-pinned".into();
+        cap.architecture = [12, 0];
+        cap.page_tokens = 64;
+        cap.logical_page_tokens = 64;
+        cap.max_sequence_tokens = 1_048_576;
+        cap.max_active = 4;
+        cap.ranks[0].fixed_device_bytes = 2 * GIB;
+        cap.ranks[0].fixed_mapped_host_bytes = 0;
+        cap.ranks[0].state_row_unit_bytes = 64 * MIB;
+        cap.ranks[0].state_row_alignment = 2 * MIB;
+        cap.ranks[0].state_row_maximum = 64;
+        // 1 pinned plane (2 MiB/page) + 1 spillable plane (8 MiB/page).
+        // Target 262,144 tokens = 4,096 pages => pinned needs 8 GiB VRAM, total needs 40 GiB.
+        cap.ranks[0].kv_planes = vec![
+            KvPlaneBounds {
+                name: "kv_index".into(),
+                unit_bytes: 2 * MIB,
+                alignment: 2 * MIB,
+                maximum: 8192,
+                pin_in_device: true,
+            },
+            KvPlaneBounds {
+                name: "kv_latent".into(),
+                unit_bytes: 8 * MIB,
+                alignment: 2 * MIB,
+                maximum: 8192,
+                pin_in_device: false,
+            },
+        ];
+        let small_dev = DeviceCapability {
+            architecture: [12, 0],
+            integrated: false,
+            memory: MemorySnapshot {
+                free: 8 * GIB,
+                total: 8 * GIB,
+            },
+            multi_processor_count: Some(96),
+        };
+        let host = ram(200 * GIB, 256 * GIB);
+        let opts = LoadOptions {
+            kv_cache_limit: KvCacheLimit::Memory,
+            kv_cache_extend: KvCacheExtend::Tokens(NonZeroU64::new(262_144).unwrap()),
+            max_concurrency: Some(1),
+            ..LoadOptions::default()
+        };
+        let res = cap
+            .check_feasibility(&[small_dev], host, None, &opts)
+            .unwrap();
+        match res {
+            Feasibility::Infeasible { scope, reason } => {
+                assert_eq!(scope, InfeasibilityScope::Device);
+                assert!(
+                    reason.contains("pinned device KV backing"),
+                    "unexpected reason: {reason}"
+                );
+            }
+            Feasibility::Feasible => {
+                panic!("deployment whose pinned KV exceeds VRAM must be rejected")
+            }
+        }
+
+        // Same core on a 16 GiB GPU fits the 8 GiB pinned plane in VRAM and spills 32 GiB to RAM.
+        let big_dev = DeviceCapability {
+            architecture: [12, 0],
+            integrated: false,
+            memory: MemorySnapshot {
+                free: 16 * GIB,
+                total: 16 * GIB,
+            },
+            multi_processor_count: Some(96),
+        };
+        let ok = cap
+            .check_feasibility(&[big_dev], host, None, &opts)
+            .unwrap();
+        assert_eq!(ok, Feasibility::Feasible);
+
+        // Unreported host RAM (MemorySnapshot::default(), total == 0) must still reject
+        // pinned VRAM overflow without skipping the check.
+        let no_host_res = cap
+            .check_feasibility(&[small_dev], MemorySnapshot::default(), None, &opts)
+            .unwrap();
+        assert!(matches!(
+            no_host_res,
+            Feasibility::Infeasible {
+                scope: InfeasibilityScope::Device,
+                ..
+            }
+        ));
+
+        // Tight mixed case: pinned_kv_bytes (8 GiB) fits in max_vram_for_kv, but adding
+        // spillable minimum VRAM residency at minimum_pages exceeds max_vram_for_kv.
+        let mut tight_cap = cap.clone();
+        tight_cap.max_sequence_tokens = 32_768;
+        let tight_dev = DeviceCapability {
+            architecture: [12, 0],
+            integrated: false,
+            memory: MemorySnapshot {
+                free: 13 * GIB,
+                total: 13 * GIB,
+            },
+            multi_processor_count: Some(96),
+        };
+        let tight_res = tight_cap
+            .check_feasibility(&[tight_dev], host, None, &opts)
+            .unwrap();
+        assert!(matches!(
+            tight_res,
+            Feasibility::Infeasible {
+                scope: InfeasibilityScope::Device,
+                ..
+            }
+        ));
+
+        // All-pinned core exceeding VRAM must also be rejected even with 200 GiB free host RAM
+        // or unreported host RAM (total == 0).
+        cap.ranks[0].kv_planes[1].pin_in_device = true;
+        for h in [host, MemorySnapshot::default()] {
+            let all_pinned_res = cap
+                .check_feasibility(&[big_dev], h, None, &opts)
+                .unwrap();
+            assert!(matches!(
+                all_pinned_res,
+                Feasibility::Infeasible {
+                    scope: InfeasibilityScope::Device,
+                    ..
+                }
+            ));
+        }
     }
 }

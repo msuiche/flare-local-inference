@@ -61,6 +61,7 @@ pub struct KvPlaneBounds {
     pub unit_bytes: u64,
     pub alignment: u64,
     pub maximum: u64,
+    pub pin_in_device: bool,
 }
 
 /// Negotiated `[rows, pages]` cache capacities and per-rank `memory_capacity`
@@ -827,8 +828,20 @@ pub(super) fn online_l0_reserve_pages(input: OnlineL0Reserve) -> Result<u64> {
     Ok(minimum.max(context_pages.min(cap)))
 }
 
+/// Returns true when at least one `Capacity::KV_PAGES` allocation can spill past `device_pages`
+/// into host-backed CUDA VMM (i.e. is not marked `pin_in_device`).
+pub(super) fn has_spillable_kv_plane(cores: &[Core]) -> bool {
+    cores.iter().any(|core| {
+        core.allocations.iter().any(|a| {
+            a.sizing
+                .as_ref()
+                .is_some_and(|s| s.capacity == 1 && !s.pin_in_device)
+        })
+    })
+}
+
 /// Exact physical host-VMM bytes required for KV pages `[device_pages, total_pages)` across
-/// every `Capacity::KV_PAGES` allocation of `core`, matching `Layout::split_host_tier`.
+/// every unpinned `Capacity::KV_PAGES` allocation of `core`, matching `Layout::split_host_tier_with_pins`.
 pub(super) fn host_tier_kv_bytes(
     core: &Core,
     device_pages: u64,
@@ -842,7 +855,7 @@ pub(super) fn host_tier_kv_bytes(
         .filter_map(|a| {
             a.sizing
                 .as_ref()
-                .filter(|s| s.capacity == 1)
+                .filter(|s| s.capacity == 1 && !s.pin_in_device)
                 .map(|s| (a, s))
         })
         .try_fold(0u64, |total, (a, s)| {
@@ -852,6 +865,60 @@ pub(super) fn host_tier_kv_bytes(
             total
                 .checked_add(full_end.saturating_sub(device_end))
                 .ok_or_else(|| invalid("host-tiered KV cache size overflow"))
+        })
+}
+
+/// Exact physical device-VRAM bytes required for all `Capacity::KV_PAGES` allocations of `core`
+/// when pinned planes stay device-resident across `[0, total_pages)` and unpinned planes stay
+/// device-resident across `[0, device_pages)`.
+pub(super) fn device_tier_kv_bytes(
+    core: &Core,
+    device_pages: u64,
+    total_pages: u64,
+) -> Result<u64> {
+    let clamped = device_pages.min(total_pages);
+    core.allocations
+        .iter()
+        .filter_map(|a| {
+            a.sizing
+                .as_ref()
+                .filter(|s| s.capacity == 1)
+                .map(|s| (a, s))
+        })
+        .try_fold(0u64, |total, (a, s)| {
+            let units = if s.pin_in_device { total_pages } else { clamped };
+            let size = aligned_plane_bytes(units, s.unit_bytes, a.alignment as u64, s.maximum)?;
+            total
+                .checked_add(size)
+                .ok_or_else(|| invalid("device-tiered KV cache size overflow"))
+        })
+}
+
+/// Additional physical device-VRAM bytes required by `pin_in_device` KV planes across
+/// `[device_pages, total_pages)`.
+pub(super) fn pinned_device_extra_kv_bytes(
+    core: &Core,
+    device_pages: u64,
+    total_pages: u64,
+) -> Result<u64> {
+    if total_pages <= device_pages {
+        return Ok(0);
+    }
+    core.allocations
+        .iter()
+        .filter_map(|a| {
+            a.sizing
+                .as_ref()
+                .filter(|s| s.capacity == 1 && s.pin_in_device)
+                .map(|s| (a, s))
+        })
+        .try_fold(0u64, |total, (a, s)| {
+            let align = a.alignment as u64;
+            let device_end = aligned_plane_bytes(device_pages, s.unit_bytes, align, s.maximum)?;
+            let full_end = aligned_plane_bytes(total_pages, s.unit_bytes, align, s.maximum)?;
+            total
+                .checked_add(full_end.saturating_sub(device_end))
+                .ok_or_else(|| invalid("pinned device KV cache size overflow"))
         })
 }
 
@@ -923,26 +990,398 @@ pub(super) struct HostKvPlan {
     pub(super) limiting: Option<&'static str>,
 }
 
-/// Plan Online L1 host-backed CUDA VMM KV page extension beyond device capacity `device_pages`.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn plan_host_kv_extension(
+/// Per-cluster worst-case host-VMM page-table load onto any single importing GPU.
+///
+/// Each destination GPU entry stores `(kv_owners, row_alias_caps)` where:
+/// - `kv_owners` is the number of owner ranks whose spillable KV planes map onto that GPU.
+/// - `row_alias_caps` contains, for each owner rank whose `STATE_ROWS` allocation maps onto that
+///   GPU and owns at least one spillable `alias_plane`-eligible KV plane with
+///   `row.maximum > execution`, the maximum aliasable snapshot byte span
+///   `align(row.maximum * row.unit_bytes) - align(execution * row.unit_bytes)`.
+///
+/// For any per-rank host KV backing `peak_host_kv`, the GPU page-table VRAM overhead is bounded by
+/// `ceil(max_dev(kv_owners * peak_host_kv + sum(peak_host_kv.min(cap))) / 256)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct HostPtBudget {
+    per_dev_loads: Vec<(u64, Vec<u64>)>,
+}
+
+impl HostPtBudget {
+    pub(super) fn uniform(kv_readers: u64) -> Self {
+        Self {
+            per_dev_loads: vec![(kv_readers.max(1), Vec::new())],
+        }
+    }
+
+    pub(super) fn pt_bytes(&self, peak_host_kv: u64) -> u64 {
+        if peak_host_kv == 0 {
+            return 0;
+        }
+        let max_mapped = self
+            .per_dev_loads
+            .iter()
+            .map(|(kv_owners, row_caps)| {
+                let kv_bytes = peak_host_kv.saturating_mul(*kv_owners);
+                let row_bytes = row_caps
+                    .iter()
+                    .fold(0u64, |acc, &cap| acc.saturating_add(peak_host_kv.min(cap)));
+                kv_bytes.saturating_add(row_bytes)
+            })
+            .max()
+            .unwrap_or(peak_host_kv);
+        max_mapped.div_ceil(256)
+    }
+
+    fn max_slope(&self) -> u64 {
+        self.per_dev_loads
+            .iter()
+            .map(|(kv_owners, row_caps)| kv_owners.saturating_add(row_caps.len() as u64))
+            .max()
+            .unwrap_or(1)
+            .max(1)
+    }
+
+}
+
+/// Compute the per-GPU incoming host-VMM page-table budget across spillable KV planes and
+/// eligible continuation-row snapshot aliases.
+fn incoming_host_pt_budget(
+    ranks: &[NativeResources],
     cores: &[Core],
-    extend: KvCacheExtend,
-    device_pages: u64,
-    device_rows: u64,
     execution: u64,
-    page_tokens: u64,
-    virtual_pages: u64,
-    ceiling: Option<PageLimit>,
-    host_ram_available: u64,
-    local_ranks: usize,
-    kv_pt_readers: u64,
-    host_vmm_supported: bool,
+) -> HostPtBudget {
+    let rank_maps: Vec<(i32, &std::collections::HashMap<u64, Vec<(usize, i32)>>)> = ranks
+        .iter()
+        .map(|rank| (rank.device, &rank.peer_readers))
+        .collect();
+    incoming_host_pt_budget_from_maps(&rank_maps, cores, execution)
+}
+
+fn incoming_host_pt_budget_from_maps(
+    ranks: &[(i32, &std::collections::HashMap<u64, Vec<(usize, i32)>>)],
+    cores: &[Core],
+    execution: u64,
+) -> HostPtBudget {
+    let mut kv_owners_by_dev: std::collections::HashMap<i32, std::collections::HashSet<usize>> =
+        std::collections::HashMap::new();
+    let mut row_caps_by_dev: std::collections::HashMap<
+        i32,
+        std::collections::HashMap<usize, u64>,
+    > = std::collections::HashMap::new();
+    for (owner_idx, (&(owner_dev, peer_readers), core)) in
+        ranks.iter().zip(cores.iter()).enumerate()
+    {
+        let mut largest_kv = 0u64;
+        let mut page_bytes = 0u64;
+        for alloc in &core.allocations {
+            if let Some(sizing) = alloc.sizing.as_ref().filter(|s| s.capacity == 1) {
+                largest_kv = largest_kv.max(sizing.unit_bytes);
+                page_bytes = page_bytes.saturating_add(sizing.unit_bytes);
+            }
+        }
+        let largest_count = core
+            .allocations
+            .iter()
+            .filter(|a| {
+                a.sizing
+                    .as_ref()
+                    .is_some_and(|s| s.capacity == 1 && s.unit_bytes == largest_kv)
+            })
+            .count() as u64;
+
+        for alloc in &core.allocations {
+            let Some(sizing) = alloc.sizing.as_ref() else {
+                continue;
+            };
+            let mapped_devs = || -> Vec<i32> {
+                alloc
+                    .address
+                    .and_then(|addr| peer_readers.get(&addr))
+                    .map(|readers| readers.iter().map(|&(_, dev)| dev).collect())
+                    .filter(|v: &Vec<i32>| !v.is_empty())
+                    .unwrap_or_else(|| vec![owner_dev])
+            };
+            if sizing.capacity == 1 && !sizing.pin_in_device {
+                for dev in mapped_devs() {
+                    kv_owners_by_dev.entry(dev).or_default().insert(owner_idx);
+                }
+            } else if sizing.capacity == 0 && sizing.maximum > execution && largest_kv > 0 {
+                let row_align = (alloc.alignment as u64).max(1);
+                let row_bytes = sizing.unit_bytes;
+                let has_eligible_spillable = core.allocations.iter().any(|a| {
+                    a.sizing.as_ref().is_some_and(|s| {
+                        s.capacity == 1
+                            && !s.pin_in_device
+                            && super::cache_memory::alias_plane(
+                                s.unit_bytes,
+                                largest_kv,
+                                largest_count,
+                                row_bytes,
+                                page_bytes,
+                                row_align,
+                            )
+                    })
+                });
+                if !has_eligible_spillable {
+                    continue;
+                }
+                let fixed_bytes = execution
+                    .saturating_mul(row_bytes)
+                    .div_ceil(row_align)
+                    .saturating_mul(row_align);
+                let row_end = sizing
+                    .maximum
+                    .saturating_mul(row_bytes)
+                    .div_ceil(row_align)
+                    .saturating_mul(row_align);
+                let max_alias_bytes = row_end.saturating_sub(fixed_bytes);
+                if max_alias_bytes == 0 {
+                    continue;
+                }
+                for dev in mapped_devs() {
+                    let entry = row_caps_by_dev
+                        .entry(dev)
+                        .or_default()
+                        .entry(owner_idx)
+                        .or_insert(0);
+                    *entry = entry.saturating_add(max_alias_bytes);
+                }
+            }
+        }
+    }
+    let all_devs: std::collections::HashSet<i32> = kv_owners_by_dev
+        .keys()
+        .chain(row_caps_by_dev.keys())
+        .copied()
+        .collect();
+    if all_devs.is_empty() {
+        return HostPtBudget::uniform(1);
+    }
+    let per_dev_loads = all_devs
+        .into_iter()
+        .map(|dev| {
+            let kv = kv_owners_by_dev.get(&dev).map_or(0, |s| s.len() as u64);
+            let rows = row_caps_by_dev
+                .get(&dev)
+                .map(|m| m.values().copied().collect())
+                .unwrap_or_default();
+            (kv, rows)
+        })
+        .collect();
+    HostPtBudget { per_dev_loads }
+}
+
+/// Maximum spillable device page count `d in [minimum_pages, max_device_cap.min(total_pages)]`
+/// that fits every rank's VRAM budget when pinned KV planes remain device-resident across
+/// `[0, total_pages)` and unpinned KV planes spill `[d, total_pages)` to host-backed CUDA VMM.
+///
+/// Charges the cross-rank peak host page-table overhead conservatively to every rank (covering
+/// asymmetric per-rank pinning and peer imports) and budgets capture growth at `total_pages`.
+/// Uses greatest-fixed-point iteration starting from `hi_bound`: for any fixed page-table
+/// reserve `pt`, device VRAM demand is monotonically non-decreasing in `d`, and `pt(d)` is
+/// monotonically non-increasing in `d`, so the monotone operator `F(d)` descends to the exact
+/// greatest feasible `d` for any `pt_readers` value (including `pt_readers >= 256`) and any
+/// asymmetric per-rank pinning configuration.
+#[derive(Clone, Copy, Debug)]
+struct DevicePageSolveParams<'a> {
+    execution: u64,
+    minimum_pages: u64,
+    total_pages: u64,
+    max_device_cap: u64,
+    host_pt_budget: &'a HostPtBudget,
+}
+
+fn max_device_pages_for_total(
+    cores: &[Core],
+    available: &[u64],
+    params: DevicePageSolveParams<'_>,
+    capture_reserve: &impl Fn(usize, u64) -> Option<u64>,
+) -> Result<Option<u64>> {
+    let DevicePageSolveParams {
+        execution,
+        minimum_pages,
+        total_pages,
+        max_device_cap,
+        host_pt_budget,
+    } = params;
+    let hi_bound = max_device_cap.min(total_pages);
+    if minimum_pages > hi_bound {
+        return Ok(None);
+    }
+    let mut fixed_per_rank = Vec::with_capacity(cores.len());
+    for (rank, core) in cores.iter().enumerate() {
+        let Some(cap_bytes) = capture_reserve(rank, total_pages) else {
+            return Ok(None);
+        };
+        let row_bytes = row_backing_bytes(core, execution)?;
+        let base = row_bytes
+            .checked_add(cap_bytes)
+            .ok_or_else(|| invalid("cache footprint overflow"))?;
+        fixed_per_rank.push(base);
+    }
+    let peak_pt_bytes = |dev_pages: u64| -> Result<u64> {
+        let mut peak_host = 0u64;
+        for core in cores {
+            peak_host = peak_host.max(host_tier_kv_bytes(core, dev_pages, total_pages)?);
+        }
+        Ok(host_pt_budget.pt_bytes(peak_host))
+    };
+    let max_d_for_fixed_pt = |pt_bytes: u64, upper: u64| -> Result<Option<u64>> {
+        let mut best = upper;
+        for (rank, (core, &budget)) in cores.iter().zip(available).enumerate() {
+            let base = fixed_per_rank[rank]
+                .checked_add(pt_bytes)
+                .ok_or_else(|| invalid("cache footprint overflow"))?;
+            let fits = |d: u64| -> Result<bool> {
+                let dev_kv = device_tier_kv_bytes(core, d, total_pages)?;
+                let need = base
+                    .checked_add(dev_kv)
+                    .ok_or_else(|| invalid("cache footprint overflow"))?;
+                Ok(need <= budget)
+            };
+            if !fits(minimum_pages)? {
+                return Ok(None);
+            }
+            let mut lo = minimum_pages;
+            let mut hi = best;
+            while lo < hi {
+                let mid = lo + (hi - lo).div_ceil(2);
+                if fits(mid)? {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            best = best.min(lo);
+        }
+        Ok(Some(best))
+    };
+
+    let all_ranks_fit = |dev_pages: u64| -> Result<bool> {
+        let pt_bytes = peak_pt_bytes(dev_pages)?;
+        for (rank, (core, &budget)) in cores.iter().zip(available).enumerate() {
+            let dev_kv = device_tier_kv_bytes(core, dev_pages, total_pages)?;
+            let need = fixed_per_rank[rank]
+                .checked_add(pt_bytes)
+                .and_then(|n| n.checked_add(dev_kv))
+                .ok_or_else(|| invalid("cache footprint overflow"))?;
+            if need > budget {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+
+    // Check whether every rank has identical spillable KV plane geometry (all single-GPU and
+    // symmetric TP cores). For symmetric spillable geometry, `dev_kv(d) + host_kv(d)` is constant:
+    // - When `pt_readers <= 255`, `dev_kv(d) + ceil(host_kv(d) * pt_readers / 256)` is strictly
+    //   non-decreasing in `d` across every granule step, so binary search on `all_ranks_fit` is
+    //   exact in O(log d).
+    // - When `pt_readers >= 256`, `dev_kv(d) + pt(d)` is non-increasing in `d`, so `hi_bound`
+    //   achieves the minimum VRAM demand and infeasible targets are rejected in O(1).
+    let spill_sig = |core: &Core| -> Vec<(u64, u64, u64)> {
+        let mut v: Vec<(u64, u64, u64)> = core
+            .allocations
+            .iter()
+            .filter_map(|a| {
+                a.sizing
+                    .as_ref()
+                    .filter(|s| s.capacity == 1 && !s.pin_in_device)
+                    .map(|s| (s.unit_bytes, a.alignment as u64, s.maximum))
+            })
+            .collect();
+        v.sort_unstable();
+        v
+    };
+    let first_sig = spill_sig(&cores[0]);
+    let symmetric_spill = cores.iter().skip(1).all(|c| spill_sig(c) == first_sig);
+
+    if symmetric_spill && host_pt_budget.max_slope() <= 255 {
+        if !all_ranks_fit(minimum_pages)? {
+            return Ok(None);
+        }
+        let mut lo = minimum_pages;
+        let mut hi = hi_bound;
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            if all_ranks_fit(mid)? {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        return Ok(Some(lo));
+    }
+    // Asymmetric multi-rank spillable planes (or piecewise-linear high-slope row aliases):
+    // pure Tarski greatest-fixed-point descent.
+    // Because `F(d) = max_d_for_fixed_pt(peak_pt_bytes(d), d)` is monotone and never skips any
+    // feasible candidate in `(F(d), d]`, this never discards a larger feasible split even when
+    // peak host bytes shift between ranks or granule steps jump.
+    let mut d = hi_bound;
+    let max_steps = hi_bound.saturating_sub(minimum_pages);
+    for _ in 0..=max_steps {
+        let pt_bytes = peak_pt_bytes(d)?;
+        let Some(next_d) = max_d_for_fixed_pt(pt_bytes, d)? else {
+            return Ok(None);
+        };
+        if next_d >= d {
+            return Ok(Some(d));
+        }
+        d = next_d;
+    }
+    if all_ranks_fit(d)? {
+        Ok(Some(d))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Scalar geometry and budget inputs for [`converge_host_kv_plan`].
+#[derive(Clone, Debug)]
+pub(super) struct HostKvPlanRequest {
+    pub(super) extend: KvCacheExtend,
+    pub(super) initial_device_pages: u64,
+    pub(super) initial_rows: u64,
+    pub(super) active: u64,
+    pub(super) width: u64,
+    pub(super) page_tokens: u64,
+    pub(super) page_width: u64,
+    pub(super) virtual_pages: u64,
+    pub(super) ceiling: Option<PageLimit>,
+    pub(super) host_ram_available: u64,
+    pub(super) local_ranks: usize,
+    pub(super) host_pt_budget: HostPtBudget,
+    pub(super) host_vmm_supported: bool,
+}
+
+/// Jointly solve `(device_pages, host_pages)` for two-tier CUDA VMM KV caching, respecting both
+/// per-rank VRAM budgets (including `pin_in_device` KV planes across `[0, total_pages)` and GPU
+/// page-table overhead for host mappings) and host RAM limits.
+pub(super) fn converge_host_kv_plan(
+    cores: &[Core],
+    available: &[u64],
+    req: HostKvPlanRequest,
+    capture_reserve: impl Fn(usize, u64) -> Option<u64>,
 ) -> Result<HostKvPlan> {
+    let HostKvPlanRequest {
+        extend,
+        initial_device_pages,
+        initial_rows,
+        active,
+        width,
+        page_tokens,
+        page_width,
+        virtual_pages,
+        ceiling,
+        host_ram_available,
+        local_ranks,
+        host_pt_budget,
+        host_vmm_supported,
+    } = req;
     let unchanged = HostKvPlan {
-        device_pages,
+        device_pages: initial_device_pages,
         host_pages: 0,
-        total_rows: device_rows,
+        total_rows: initial_rows,
         host_bytes_per_rank: 0,
         device_page_table_bytes: 0,
         limiting: None,
@@ -950,85 +1389,132 @@ pub(super) fn plan_host_kv_extension(
     if extend == KvCacheExtend::Off || cores.is_empty() {
         return Ok(unchanged);
     }
+    let has_pinned = cores.iter().any(|c| {
+        c.allocations
+            .iter()
+            .any(|a| a.sizing.as_ref().is_some_and(|s| s.capacity == 1 && s.pin_in_device))
+    });
+    let has_spillable = has_spillable_kv_plane(cores);
+    let execution = execution_row_count(active, width)?;
+    let minimum_pages = minimum_kv_pages(active, page_tokens, ceiling)?;
     let max_pages = ceiling.map_or(virtual_pages, |limit| limit.maximum.min(virtual_pages));
     let ranks = local_ranks.max(1) as u64;
-    let pt_readers = kv_pt_readers.max(1);
-    let max_host_bytes_per_rank = |budget_total: u64| budget_total / ranks;
-    let fits_host_budget = |total_pages: u64, per_rank_budget: u64| -> Result<bool> {
-        for core in cores {
-            if host_tier_kv_bytes(core, device_pages, total_pages)? > per_rank_budget {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    };
-    let max_host_bytes = |total_pages: u64| -> Result<u64> {
+
+    let max_host_bytes = |dev_pages: u64, total_pages: u64| -> Result<u64> {
         let mut peak = 0u64;
         for core in cores {
-            peak = peak.max(host_tier_kv_bytes(core, device_pages, total_pages)?);
+            peak = peak.max(host_tier_kv_bytes(core, dev_pages, total_pages)?);
         }
         Ok(peak)
     };
 
-    let (target_total, limiting) = match extend {
-        KvCacheExtend::Off => unreachable!("handled by early return above"),
-        KvCacheExtend::Auto => {
-            if !host_vmm_supported || device_pages >= max_pages {
-                return Ok(unchanged);
-            }
-            let per_rank = max_host_bytes_per_rank(host_ram_available / 2);
-            let (mut low, mut high) = (device_pages, max_pages);
-            while low < high {
-                let mid = low + (high - low).div_ceil(2);
-                if fits_host_budget(mid, per_rank)? {
-                    low = mid;
-                } else {
-                    high = mid - 1;
-                }
-            }
-            let lim = if ceiling.is_some_and(|c| low == c.maximum) {
-                None
-            } else if low == virtual_pages {
-                Some("prepared extent")
-            } else if low > device_pages {
-                Some("host RAM (auto)")
-            } else {
-                None
-            };
-            (low, lim)
+    let solve_for_total = |total_pages: u64, per_rank_host_budget: u64| -> Result<Option<(u64, u64)>> {
+        let Some(dev_pages) = max_device_pages_for_total(
+            cores,
+            available,
+            DevicePageSolveParams {
+                execution,
+                minimum_pages,
+                total_pages,
+                max_device_cap: initial_device_pages,
+                host_pt_budget: &host_pt_budget,
+            },
+            &capture_reserve,
+        )?
+        else {
+            return Ok(None);
+        };
+        let host_bytes = max_host_bytes(dev_pages, total_pages)?;
+        if host_bytes > per_rank_host_budget {
+            return Ok(None);
         }
-        KvCacheExtend::Ram => {
-            if !host_vmm_supported {
+        Ok(Some((dev_pages, host_bytes)))
+    };
+
+    let (target_total, resolved_device, host_bytes_per_rank, limiting) = match extend {
+        KvCacheExtend::Off => unreachable!(),
+        KvCacheExtend::Auto | KvCacheExtend::Ram => {
+            if matches!(extend, KvCacheExtend::Ram) && !host_vmm_supported {
                 return Err(invalid(
                     "--kv-cache-extend ram requires discrete GPUs with host-backed CUDA VMM support",
                 ));
             }
-            if device_pages >= max_pages {
+            if !host_vmm_supported || !has_spillable || initial_device_pages >= max_pages {
                 return Ok(unchanged);
             }
-            let per_rank = max_host_bytes_per_rank(host_ram_available);
-            let (mut low, mut high) = (device_pages, max_pages);
-            while low < high {
-                let mid = low + (high - low).div_ceil(2);
-                if fits_host_budget(mid, per_rank)? {
-                    low = mid;
+            let budget_total = if matches!(extend, KvCacheExtend::Auto) {
+                host_ram_available / 2
+            } else {
+                host_ram_available
+            };
+            let per_rank = budget_total / ranks;
+            let mut lo = initial_device_pages;
+            let mut hi = max_pages;
+            let mut best: Option<(u64, u64, u64)> = None;
+            while lo < hi {
+                let mid = lo + (hi - lo).div_ceil(2);
+                if let Some((dev_pages, host_bytes)) = solve_for_total(mid, per_rank)? {
+                    best = Some((mid, dev_pages, host_bytes));
+                    lo = mid;
                 } else {
-                    high = mid - 1;
+                    hi = mid - 1;
                 }
             }
-            let lim = if ceiling.is_some_and(|c| low == c.maximum) {
-                None
-            } else if low == virtual_pages {
-                Some("prepared extent")
-            } else if low > device_pages {
-                Some("host RAM")
-            } else {
-                None
+            let Some((total, dev_pages, host_bytes)) = best else {
+                return Ok(unchanged);
             };
-            (low, lim)
+            let lim = if ceiling.is_some_and(|c| total == c.maximum) {
+                None
+            } else if total == virtual_pages {
+                Some("prepared extent")
+            } else if has_pinned && total < max_pages && {
+                let next_total = total + 1;
+                max_device_pages_for_total(
+                    cores,
+                    available,
+                    DevicePageSolveParams {
+                        execution,
+                        minimum_pages,
+                        total_pages: next_total,
+                        max_device_cap: initial_device_pages,
+                        host_pt_budget: &host_pt_budget,
+                    },
+                    &capture_reserve,
+                )?
+                .is_none()
+                    && {
+                        let pt_at_min =
+                            host_pt_budget.pt_bytes(max_host_bytes(minimum_pages, next_total)?);
+                        // Confirm pinned KV backing (not page-table or capture reserve alone)
+                        // caused the VRAM cutoff at `next_total`.
+                        let mut fits_without_pinned = true;
+                        for (rank_idx, core) in cores.iter().enumerate() {
+                            let Some(cap) = capture_reserve(rank_idx, next_total) else {
+                                fits_without_pinned = false;
+                                break;
+                            };
+                            let base_need = row_backing_bytes(core, execution)?
+                                .checked_add(bytes(core, 1, minimum_pages)?)
+                                .and_then(|v| v.checked_add(pt_at_min))
+                                .and_then(|v| v.checked_add(cap));
+                            if base_need.is_none_or(|need| need > available[rank_idx]) {
+                                fits_without_pinned = false;
+                                break;
+                            }
+                        }
+                        fits_without_pinned
+                    }
+            } {
+                Some("pinned device KV VRAM")
+            } else if matches!(extend, KvCacheExtend::Auto) {
+                Some("host RAM (auto)")
+            } else {
+                Some("host RAM")
+            };
+            (total, dev_pages, host_bytes, lim)
         }
         KvCacheExtend::Tokens(target_tokens) => {
-            let target_pages = target_tokens.get().div_ceil(page_tokens);
+            let target_pages = target_tokens.get().div_ceil(page_width);
             if let Some(limit) = ceiling
                 && target_pages > limit.maximum
             {
@@ -1037,57 +1523,104 @@ pub(super) fn plan_host_kv_extension(
                      --kv-cache-limit ({} pages, {} tokens); set --kv-cache-limit memory \
                      to extend beyond the KV limit",
                     limit.maximum,
-                    limit.maximum.saturating_mul(page_tokens),
+                    limit.maximum.saturating_mul(page_width),
                 )));
             }
-            if target_pages <= device_pages {
+            if target_pages <= initial_device_pages {
                 return Ok(unchanged);
             }
             if target_pages > virtual_pages {
                 return Err(invalid(format!(
                     "--kv-cache-extend {target_tokens} ({target_pages} pages) exceeds prepared \
                      KV virtual extent ({virtual_pages} pages, {} tokens)",
-                    virtual_pages.saturating_mul(page_tokens),
+                    virtual_pages.saturating_mul(page_width),
                 )));
             }
             if !host_vmm_supported {
                 return Err(invalid(format!(
                     "--kv-cache-extend {target_tokens} exceeds device KV capacity ({} tokens) \
                      and requires discrete GPUs with host-backed CUDA VMM support",
-                    device_pages.saturating_mul(page_tokens),
+                    initial_device_pages.saturating_mul(page_width),
                 )));
             }
-            let per_rank = max_host_bytes_per_rank(host_ram_available);
-            let need = max_host_bytes(target_pages)?;
-            if need > per_rank {
+            if !has_spillable {
+                return Err(invalid(format!(
+                    "--kv-cache-extend {target_tokens} exceeds device KV capacity ({} tokens) \
+                     and cannot spill to host VMM because all KV planes are pinned in device VRAM",
+                    initial_device_pages.saturating_mul(page_width),
+                )));
+            }
+            let Some(dev_pages) = max_device_pages_for_total(
+                cores,
+                available,
+                DevicePageSolveParams {
+                    execution,
+                    minimum_pages,
+                    total_pages: target_pages,
+                    max_device_cap: initial_device_pages,
+                    host_pt_budget: &host_pt_budget,
+                },
+                &capture_reserve,
+            )?
+            else {
+                let extra_pinned = cores
+                    .iter()
+                    .map(|c| pinned_device_extra_kv_bytes(c, minimum_pages, target_pages))
+                    .try_fold(0u64, |a, b| Ok::<_, crate::Error>(a.max(b?)))?;
+                let pt_bytes = host_pt_budget.pt_bytes(max_host_bytes(minimum_pages, target_pages)?);
+                let extra_capture = (0..cores.len()).fold(0u64, |acc, r| {
+                    let delta = match capture_reserve(r, target_pages) {
+                        Some(at_target) => {
+                            at_target.saturating_sub(capture_reserve(r, minimum_pages).unwrap_or(0))
+                        }
+                        None => u64::MAX,
+                    };
+                    acc.max(delta)
+                });
+                let total_extra = extra_pinned
+                    .saturating_add(pt_bytes)
+                    .saturating_add(if extra_capture == u64::MAX { 0 } else { extra_capture });
+                let capture_detail = if extra_capture == u64::MAX {
+                    " + capture reserve overflow".to_string()
+                } else if extra_capture > 0 {
+                    format!(" + {} MiB capture reserve", extra_capture.div_ceil(1 << 20))
+                } else {
+                    String::new()
+                };
+                return Err(invalid(format!(
+                    "--kv-cache-extend {target_tokens} requires {} MiB of additional device VRAM \
+                     ({} MiB pinned KV planes + {} MiB GPU page-table overhead{capture_detail}), leaving \
+                     insufficient VRAM for minimum device KV",
+                    total_extra.div_ceil(1 << 20),
+                    extra_pinned.div_ceil(1 << 20),
+                    pt_bytes.div_ceil(1 << 20),
+                )));
+            };
+            let per_rank = host_ram_available / ranks;
+            let host_bytes = max_host_bytes(dev_pages, target_pages)?;
+            if host_bytes > per_rank {
                 return Err(invalid(format!(
                     "--kv-cache-extend {target_tokens} requires {:.2} GiB host RAM per rank \
                      for {} host KV pages, but only {:.2} GiB per rank are available",
-                    need as f64 / (1u64 << 30) as f64,
-                    target_pages - device_pages,
+                    host_bytes as f64 / (1u64 << 30) as f64,
+                    target_pages - dev_pages,
                     per_rank as f64 / (1u64 << 30) as f64,
                 )));
             }
-            (target_pages, Some("kv-cache-extend"))
+            (target_pages, dev_pages, host_bytes, Some("kv-cache-extend"))
         }
     };
 
-    if target_total <= device_pages {
+    if target_total <= resolved_device {
         return Ok(unchanged);
     }
-    let host_bytes_per_rank = max_host_bytes(target_total)?;
     let total_cached = snapshot_rows_for_pages(cores, execution, target_total)?;
     Ok(HostKvPlan {
-        device_pages,
-        host_pages: target_total - device_pages,
-        total_rows: (execution + total_cached).max(device_rows),
+        device_pages: resolved_device,
+        host_pages: target_total - resolved_device,
+        total_rows: (execution + total_cached).max(initial_rows),
         host_bytes_per_rank,
-        // Reserve 1/256 (~4 MiB/GiB) per local importing GPU for host-backed CUDA VMM
-        // mappings, covering 4 KiB GPU PTEs (1/512) plus PDE levels and RM VMM handle
-        // metadata in device VRAM (~3.5 MiB/GiB measured on SM120 Blackwell).
-        device_page_table_bytes: host_bytes_per_rank
-            .saturating_mul(pt_readers)
-            .div_ceil(256),
+        device_page_table_bytes: host_pt_budget.pt_bytes(host_bytes_per_rank),
         limiting,
     })
 }
@@ -1510,6 +2043,148 @@ pub(super) fn size_device_pool_step(
     } else {
         Ok(chosen)
     }
+}
+
+/// Minimum per-rank device VRAM needed to satisfy `--kv-cache-extend <TOKENS>` without letting
+/// `Capacity::DEVICE_POOL` consume surplus VRAM above its mandatory floor.
+///
+/// Covers `STATE_ROWS` execution backing, pinned `KV_PAGES` across `[0, target_pages)`, spillable
+/// `KV_PAGES` across `[0, minimum_pages)`, peak GPU page-table overhead for spilled pages, and any
+/// graph-capture reserve at `target_pages`. Passed via `preferred_cache` (unclamped by the L0
+/// `surplus / 2` cap) so `DEVICE_POOL` still satisfies `min_pool` cleanly and
+/// `converge_host_kv_plan` retains canonical error handling when `min_pool + floor > available`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn pinned_tokens_kv_floor(
+    cores: &[Core],
+    extend: KvCacheExtend,
+    host_vmm_supported: bool,
+    execution_rows: u64,
+    minimum_pages: u64,
+    page_width: u64,
+    virtual_pages: u64,
+    ceiling: Option<PageLimit>,
+    host_pt_budget: &HostPtBudget,
+    capture_reserve: impl Fn(usize, u64) -> Option<u64>,
+) -> Result<Vec<u64>> {
+    let KvCacheExtend::Tokens(target_tokens) = extend else {
+        return Ok(vec![0; cores.len()]);
+    };
+    let has_pinned = cores.iter().any(|core| {
+        core.allocations.iter().any(|a| {
+            a.sizing
+                .as_ref()
+                .is_some_and(|s| s.capacity == 1 && s.pin_in_device)
+        })
+    });
+    let has_spillable = has_spillable_kv_plane(cores);
+    if virtual_pages == 0 || !host_vmm_supported || (!has_spillable && !has_pinned) {
+        return Ok(vec![0; cores.len()]);
+    }
+    let max_pages = ceiling.map_or(virtual_pages, |limit| limit.maximum.min(virtual_pages));
+    let target_pages = target_tokens
+        .get()
+        .div_ceil(page_width.max(1))
+        .max(minimum_pages)
+        .min(max_pages);
+    let peak_host = if has_spillable {
+        cores
+            .iter()
+            .map(|c| host_tier_kv_bytes(c, minimum_pages, target_pages))
+            .try_fold(0u64, |acc, b| Ok::<_, crate::Error>(acc.max(b?)))?
+    } else {
+        0
+    };
+    let pt_bytes = host_pt_budget.pt_bytes(peak_host);
+    let mut floor = Vec::with_capacity(cores.len());
+    for (rank_idx, core) in cores.iter().enumerate() {
+        let cap = capture_reserve(rank_idx, target_pages).unwrap_or(0);
+        let req = row_backing_bytes(core, execution_rows)?
+            .checked_add(device_tier_kv_bytes(core, minimum_pages, target_pages)?)
+            .and_then(|v| v.checked_add(pt_bytes))
+            .and_then(|v| v.checked_add(cap))
+            .ok_or_else(|| invalid("pinned KV cache target footprint overflow"))?;
+        floor.push(req);
+    }
+    Ok(floor)
+}
+
+pub(super) struct AutomaticConcurrencyFitRequest<'a> {
+    pub(super) execution_rows: u64,
+    pub(super) pages: u64,
+    pub(super) minimum_pages: u64,
+    pub(super) extend: KvCacheExtend,
+    pub(super) zero_kv: bool,
+    pub(super) host_vmm_supported: bool,
+    pub(super) page_width: u64,
+    pub(super) virtual_pages: u64,
+    pub(super) ceiling: Option<PageLimit>,
+    pub(super) host_ram_available: u64,
+    pub(super) local_ranks: usize,
+    pub(super) host_pt_budget: &'a HostPtBudget,
+}
+
+/// Evaluate whether an automatic-concurrency candidate fits in local VRAM (and host RAM when
+/// `--kv-cache-extend <TOKENS>` requires spilling beyond `pages`), accounting for `pin_in_device`
+/// KV planes so `size_caches` steps down concurrency before mapping device pools rather than
+/// hard-failing inside `converge_host_kv_plan`.
+pub(super) fn automatic_concurrency_candidate_fits(
+    cores: &[Core],
+    available: &[u64],
+    req: AutomaticConcurrencyFitRequest<'_>,
+    capture_reserve: impl Fn(usize, u64) -> Option<u64>,
+) -> Result<bool> {
+    let extend_pages = if !req.zero_kv
+        && req.host_vmm_supported
+        && let KvCacheExtend::Tokens(target_tokens) = req.extend
+    {
+        let requested = target_tokens.get().div_ceil(req.page_width.max(1));
+        let max_pages = req
+            .ceiling
+            .map_or(req.virtual_pages, |limit| limit.maximum.min(req.virtual_pages));
+        (requested > req.pages && requested <= max_pages).then_some(requested)
+    } else {
+        None
+    };
+    let has_spillable = has_spillable_kv_plane(cores);
+    let vram_pages = match extend_pages {
+        Some(ext) if !has_spillable => req.pages.max(ext),
+        _ => req.pages,
+    };
+    for (idx, (core, &budget)) in cores.iter().zip(available).enumerate() {
+        let required = row_backing_bytes(core, req.execution_rows)?
+            .checked_add(bytes(core, 1, vram_pages)?)
+            .and_then(|used| used.checked_add(capture_reserve(idx, vram_pages)?));
+        if !required.is_some_and(|used| used <= budget) {
+            return Ok(false);
+        }
+    }
+    if let Some(ext_pages) = extend_pages
+        && has_spillable
+    {
+        let Some(dev_pages) = max_device_pages_for_total(
+            cores,
+            available,
+            DevicePageSolveParams {
+                execution: req.execution_rows,
+                minimum_pages: req.minimum_pages,
+                total_pages: ext_pages,
+                max_device_cap: ext_pages,
+                host_pt_budget: req.host_pt_budget,
+            },
+            &capture_reserve,
+        )?
+        else {
+            return Ok(false);
+        };
+        let ranks = (req.local_ranks as u64).max(1);
+        let per_rank = req.host_ram_available / ranks;
+        for core in cores {
+            if host_tier_kv_bytes(core, dev_pages, ext_pages)? > per_rank {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Reserve the attainable portion of the shared KV target before growing device pools.
@@ -2391,10 +3066,11 @@ impl NativeModel {
             };
             // When `--pool-ram` is unset and online KV extension is active on host-VMM-capable
             // discrete GPUs, coordinate host RAM instead of letting `HOST_POOL` claim 100% of
-            // free host RAM before `plan_host_kv_extension` runs.
+            // free host RAM before `converge_host_kv_plan` runs.
             if discrete_ranks > 0
                 && options.pool_ram_limit.is_none()
                 && host_vmm_supported
+                && has_spillable_kv_plane(cores)
                 && options.kv_cache_extend != KvCacheExtend::Off
             {
                 let kv_share = match options.kv_cache_extend {
@@ -2484,7 +3160,7 @@ impl NativeModel {
         } else {
             0
         };
-        let l0_eligible = host_vmm_supported && host_ram_avail > 0 && host_ram_before_async > 0;
+        let l0_eligible = host_vmm_supported && has_spillable_kv_plane(cores) && host_ram_avail > 0 && host_ram_before_async > 0;
         let l0_reserve_pages = if zero_kv {
             0
         } else {
@@ -2513,6 +3189,10 @@ impl NativeModel {
         } else {
             Vec::new()
         };
+        let execution = 1 + active as u64 * width;
+        // Bound GPU page-table VRAM by the maximum number of owner ranks whose spillable KV
+        // planes and continuation-row aliases map into any single destination GPU.
+        let host_pt_budget = incoming_host_pt_budget(&self.ranks, cores, execution);
         // Size, agree cluster-wide, and map any `Capacity::DEVICE_POOL` allocations before
         // choosing the final KV page count. Reserve the KV target across local ranks and
         // preserve the mandatory footprint of every pool.
@@ -2550,19 +3230,19 @@ impl NativeModel {
                 }
                 per_pool_bounds.push((pool_align, bounds));
             }
+            let integrated_min = self
+                .ranks
+                .iter()
+                .zip(&min_pool_reserve)
+                .filter(|(rank, _)| rank.integrated)
+                .fold(0u64, |total, (_, &bytes)| total.saturating_add(bytes));
+            let pool_host_free = capture_host_free(integrated_min)?;
             let preferred_reserve = if let Some(tokens) = preferred_tokens {
                 let budgets: Vec<_> = available
                     .iter()
                     .zip(&min_pool_reserve)
                     .map(|(avail, pools)| avail.saturating_sub(*pools))
                     .collect();
-                let integrated_min = self
-                    .ranks
-                    .iter()
-                    .zip(&min_pool_reserve)
-                    .filter(|(rank, _)| rank.integrated)
-                    .fold(0u64, |total, (_, &bytes)| total.saturating_add(bytes));
-                let host_free = capture_host_free(integrated_min)?;
                 let logical_page_tokens = contract.cache.page_tokens as u64;
                 let maximum = tokens
                     .div_ceil(logical_page_tokens)
@@ -2584,13 +3264,33 @@ impl NativeModel {
                             minimum: minimum_pages,
                             maximum,
                         },
-                        |rank, pages| capture_cost(self.ranks[rank].integrated, pages, host_free),
+                        |rank, pages| {
+                            capture_cost(self.ranks[rank].integrated, pages, pool_host_free)
+                        },
                     )?
                 } else {
                     min_kv_reserve.clone()
                 }
             } else {
                 min_kv_reserve.clone()
+            };
+            let pinned_tokens_floor = if zero_kv {
+                vec![0; cores.len()]
+            } else {
+                pinned_tokens_kv_floor(
+                    cores,
+                    options.kv_cache_extend,
+                    host_vmm_supported,
+                    execution,
+                    minimum_pages,
+                    page_width,
+                    extent,
+                    ceiling,
+                    &host_pt_budget,
+                    |rank, pages| {
+                        capture_cost(self.ranks[rank].integrated, pages, pool_host_free)
+                    },
+                )?
             };
             let mut remaining_for_pools = available.clone();
             let mut local_pools = Vec::with_capacity(device_pool_names.len());
@@ -2620,7 +3320,9 @@ impl NativeModel {
                     let chosen = match size_device_pool_step(
                         remaining_for_pools[idx],
                         min_kv_reserve[idx],
-                        preferred_reserve[idx].max(kv_floor),
+                        preferred_reserve[idx]
+                            .max(kv_floor)
+                            .max(pinned_tokens_floor[idx]),
                         later_min_pools,
                         observations[idx].total,
                         min_pool,
@@ -2684,19 +3386,25 @@ impl NativeModel {
             } else {
                 target_pages.max(minimum_pages)
             };
-            let mut fits = true;
-            for (idx, (core, &budget)) in cores.iter().zip(&available).enumerate() {
-                let required = row_backing_bytes(core, execution_rows)?
-                    .checked_add(bytes(core, 1, pages)?)
-                    .and_then(|used| {
-                        used.checked_add(capture_cost(
-                            self.ranks[idx].integrated,
-                            pages,
-                            host_growth,
-                        )?)
-                    });
-                fits &= required.is_some_and(|used| used <= budget);
-            }
+            let mut fits = automatic_concurrency_candidate_fits(
+                cores,
+                &available,
+                AutomaticConcurrencyFitRequest {
+                    execution_rows,
+                    pages,
+                    minimum_pages,
+                    extend: options.kv_cache_extend,
+                    zero_kv,
+                    host_vmm_supported,
+                    page_width,
+                    virtual_pages: extent,
+                    ceiling,
+                    host_ram_available: host_ram_avail,
+                    local_ranks: self.ranks.len(),
+                    host_pt_budget: &host_pt_budget,
+                },
+                |idx, p| capture_cost(self.ranks[idx].integrated, p, host_growth),
+            )?;
             if probe {
                 return Ok(CacheSizing::CandidateFits(fits));
             }
@@ -2736,7 +3444,7 @@ impl NativeModel {
         let capture_reserve = |rank: usize, pages: u64| -> Option<u64> {
             capture_cost(self.ranks[rank].integrated, pages, host_growth)
         };
-        let (mut local_rows, mut local_device_pages, _) = capacities(
+        let (mut local_rows, local_device_pages, _) = capacities(
             cores,
             &available,
             active as u64,
@@ -2745,111 +3453,27 @@ impl NativeModel {
             ceiling,
             capture_reserve,
         )?;
-        let execution = 1 + active as u64 * width;
-        let kv_pt_readers: u64 = self
-            .ranks
-            .iter()
-            .zip(cores.iter())
-            .flat_map(|(rank, core)| {
-                core.allocations
-                    .iter()
-                    .filter(|a| a.sizing.as_ref().is_some_and(|s| s.capacity == 1))
-                    .filter_map(|a| {
-                        a.address.map(|addr| {
-                            rank.peer_readers
-                                .get(&addr)
-                                .map_or(1u64, |readers| readers.len() as u64)
-                        })
-                    })
-            })
-            .max()
-            .unwrap_or(1);
         let host_kv_plan = if !zero_kv && options.kv_cache_extend != KvCacheExtend::Off {
-            let initial_rows = local_rows;
-            let initial_device_pages = local_device_pages;
-            let mut plan = plan_host_kv_extension(
+            converge_host_kv_plan(
                 cores,
-                options.kv_cache_extend,
-                local_device_pages,
-                local_rows,
-                execution,
-                page_width,
-                extent,
-                ceiling,
-                host_ram_avail,
-                self.ranks.len(),
-                kv_pt_readers,
-                host_vmm_supported,
-            )?;
-            // Converge VRAM page-table reservation (including `capture_growth` and second-order
-            // host-tier growth when `Tokens` mode shifts pages from device to host).
-            for _ in 0..3 {
-                if plan.host_pages == 0 || plan.device_page_table_bytes == 0 {
-                    break;
-                }
-                let pt_bytes = plan.device_page_table_bytes;
-                let needs_pt_trim = cores.iter().zip(&available).enumerate().any(|(rank, (core, &budget))| {
-                    let cap_bytes = capture_reserve(rank, local_device_pages).unwrap_or(u64::MAX);
-                    row_backing_bytes(core, execution)
-                        .and_then(|r| {
-                            r.checked_add(bytes(core, 1, local_device_pages)?)
-                                .and_then(|n| n.checked_add(cap_bytes))
-                                .and_then(|n| n.checked_add(pt_bytes))
-                                .ok_or_else(|| invalid("cache footprint overflow"))
-                        })
-                        .is_ok_and(|need| need > budget)
-                });
-                if !needs_pt_trim {
-                    break;
-                }
-                let adjusted: Vec<u64> = available
-                    .iter()
-                    .map(|&budget| budget.saturating_sub(pt_bytes))
-                    .collect();
-                if let Ok((adj_rows, adj_device, _)) = capacities(
-                    cores,
-                    &adjusted,
-                    active as u64,
+                &available,
+                HostKvPlanRequest {
+                    extend: options.kv_cache_extend,
+                    initial_device_pages: local_device_pages,
+                    initial_rows: local_rows,
+                    active: active as u64,
                     width,
                     page_tokens,
+                    page_width,
+                    virtual_pages: extent,
                     ceiling,
-                    capture_reserve,
-                ) {
-                    local_rows = adj_rows;
-                    local_device_pages = adj_device;
-                    plan = plan_host_kv_extension(
-                        cores,
-                        options.kv_cache_extend,
-                        local_device_pages,
-                        local_rows,
-                        execution,
-                        page_width,
-                        extent,
-                        ceiling,
-                        host_ram_avail,
-                        self.ranks.len(),
-                        kv_pt_readers,
-                        host_vmm_supported,
-                    )?;
-                } else if let KvCacheExtend::Tokens(target_tokens) = options.kv_cache_extend {
-                    return Err(invalid(format!(
-                        "--kv-cache-extend {target_tokens} requires {} MiB of GPU page-table \
-                         VRAM for host-backed KV mappings, leaving insufficient VRAM for minimum device KV",
-                        pt_bytes.div_ceil(1 << 20),
-                    )));
-                } else {
-                    plan = HostKvPlan {
-                        device_pages: initial_device_pages,
-                        host_pages: 0,
-                        total_rows: initial_rows,
-                        host_bytes_per_rank: 0,
-                        device_page_table_bytes: 0,
-                        limiting: None,
-                    };
-                    break;
-                }
-            }
-            plan
+                    host_ram_available: host_ram_avail,
+                    local_ranks: self.ranks.len(),
+                    host_pt_budget,
+                    host_vmm_supported,
+                },
+                capture_reserve,
+            )?
         } else {
             HostKvPlan {
                 device_pages: local_device_pages,
@@ -3119,6 +3743,11 @@ impl NativeModel {
                 )
             })
             .collect::<Result<Vec<_>>>()?;
+        let pinned_planes = cores
+            .iter()
+            .zip(&geometry)
+            .map(|(core, g)| super::cache_memory::pinned_kv_planes(core, g))
+            .collect::<Result<Vec<_>>>()?;
         let (original, planned) = super::cache_memory::compact_cache_layouts(
             &self.ranks,
             &geometry,
@@ -3126,6 +3755,7 @@ impl NativeModel {
             execution,
             super::cache_memory::local_handle_limit(std::env::consts::OS, self.cluster().is_some()),
             (local_device_pages < pages).then_some(local_device_pages),
+            &pinned_planes,
         )?;
         if original != planned {
             progress.phase("Place cache backing", None).finish(format!(
@@ -3829,6 +4459,7 @@ mod tests {
                     unit_bytes,
                     minimum: 0,
                     maximum,
+                    pin_in_device: false,
                 }),
             })
             .collect(),
@@ -3995,6 +4626,7 @@ mod tests {
                 unit_bytes: 4096,
                 minimum: 0,
                 maximum: 100000,
+                pin_in_device: false,
             }),
         });
         p.allocations.push(Allocation {
@@ -4058,6 +4690,7 @@ mod tests {
                 unit_bytes: 4096,
                 minimum: 0,
                 maximum: 16,
+                pin_in_device: false,
             }),
         });
         assert!(cache_geometry(&options, 64, 8, 16, None).is_err());
@@ -4335,6 +4968,7 @@ mod tests {
                 unit_bytes: 2_764_800,
                 minimum: 0,
                 maximum: 24576,
+                pin_in_device: false,
             }),
         });
         let geom = cache_geometry(&p, 64, 16, 1024, None).unwrap();
@@ -4886,6 +5520,7 @@ SwapTotal:              0 kB
                 unit_bytes: 2_764_800,
                 minimum: 128,
                 maximum: 24576,
+                pin_in_device: false,
             }),
         });
         assert_eq!(min_device_pool_bytes(&p).unwrap(), 338 << 20);
@@ -4904,6 +5539,7 @@ SwapTotal:              0 kB
                 unit_bytes: 4096,
                 minimum: 1,
                 maximum: 1024,
+                pin_in_device: false,
             }),
         });
         assert_eq!(min_device_pool_bytes(&p).unwrap(), 340 << 20);
@@ -5001,7 +5637,7 @@ SwapTotal:              0 kB
     }
 
     #[test]
-    fn plan_host_kv_extension_covers_auto_ram_tokens_ceiling_and_peer_readers() {
+    fn converge_host_kv_plan_covers_auto_ram_tokens_ceiling_and_peer_readers() {
         // 1 MiB per KV page across 1 plane (2 MiB VMM alignment), 4 MiB per row, 1024 virtual pages.
         let align = 2usize << 20;
         let mut p = core(4 << 20, 1 << 20, 1024);
@@ -5016,65 +5652,47 @@ SwapTotal:              0 kB
             }
         }
         let cores = [p];
-        let execution = 5u64;
+        let avail = [16u64 << 30];
+        let active = 1u64;
+        let width = 4u64; // execution = 1 + 1 * 4 = 5
         let page_tokens = 128u64;
         let device_pages = 128u64;
         let device_rows = 12u64;
         let host_ram = 512u64 << 20; // 512 MiB available host RAM
+        let run = |extend, page_t, page_w, ceiling, ram, ranks, readers, vmm| {
+            converge_host_kv_plan(
+                &cores,
+                &avail,
+                HostKvPlanRequest {
+                    extend,
+                    initial_device_pages: device_pages,
+                    initial_rows: device_rows,
+                    active,
+                    width,
+                    page_tokens: page_t,
+                    page_width: page_w,
+                    virtual_pages: 1024,
+                    ceiling,
+                    host_ram_available: ram,
+                    local_ranks: ranks,
+                    host_pt_budget: HostPtBudget::uniform(readers),
+                    host_vmm_supported: vmm,
+                },
+                |_, _| Some(0),
+            )
+        };
 
         // Off leaves everything unchanged.
-        let off = plan_host_kv_extension(
-            &cores,
-            KvCacheExtend::Off,
-            device_pages,
-            device_rows,
-            execution,
-            page_tokens,
-            1024,
-            None,
-            host_ram,
-            1,
-            1,
-            true,
-        )
-        .unwrap();
+        let off = run(KvCacheExtend::Off, page_tokens, page_tokens, None, host_ram, 1, 1, true).unwrap();
         assert_eq!(off.host_pages, 0);
         assert_eq!(off.total_rows, device_rows);
 
         // Auto on unsupported/integrated GPU is a clean no-op.
-        let auto_unsup = plan_host_kv_extension(
-            &cores,
-            KvCacheExtend::Auto,
-            device_pages,
-            device_rows,
-            execution,
-            page_tokens,
-            1024,
-            None,
-            host_ram,
-            1,
-            1,
-            false,
-        )
-        .unwrap();
+        let auto_unsup = run(KvCacheExtend::Auto, page_tokens, page_tokens, None, host_ram, 1, 1, false).unwrap();
         assert_eq!(auto_unsup.host_pages, 0);
 
         // Auto on discrete GPU uses up to 50% of available host RAM (256 MiB = 256 extra pages).
-        let auto = plan_host_kv_extension(
-            &cores,
-            KvCacheExtend::Auto,
-            device_pages,
-            device_rows,
-            execution,
-            page_tokens,
-            1024,
-            None,
-            host_ram,
-            1,
-            1,
-            true,
-        )
-        .unwrap();
+        let auto = run(KvCacheExtend::Auto, page_tokens, page_tokens, None, host_ram, 1, 1, true).unwrap();
         assert_eq!(auto.device_pages, device_pages);
         assert_eq!(auto.host_pages, 256);
         assert_eq!(auto.host_bytes_per_rank, 256 << 20);
@@ -5082,84 +5700,25 @@ SwapTotal:              0 kB
         assert!(auto.total_rows > device_rows);
 
         // Multi-rank peer readers scale GPU page-table overhead linearly with importing GPUs.
-        let auto_tp4 = plan_host_kv_extension(
-            &cores,
-            KvCacheExtend::Auto,
-            device_pages,
-            device_rows,
-            execution,
-            page_tokens,
-            1024,
-            None,
-            host_ram * 4,
-            4,
-            4,
-            true,
-        )
-        .unwrap();
+        let auto_tp4 = run(KvCacheExtend::Auto, page_tokens, page_tokens, None, host_ram * 4, 4, 4, true).unwrap();
         assert_eq!(
             auto_tp4.device_page_table_bytes,
             (256u64 << 20).saturating_mul(4).div_ceil(256)
         );
 
         // Explicit --kv-cache-limit ceiling bounds Auto/Ram and rejects conflicting Tokens targets.
-        let ceiling_128 = Some(PageLimit {
-            minimum: 64,
-            maximum: 128,
-        });
-        let auto_capped_by_vram = plan_host_kv_extension(
-            &cores,
-            KvCacheExtend::Auto,
-            device_pages,
-            device_rows,
-            execution,
-            page_tokens,
-            1024,
-            ceiling_128,
-            host_ram,
-            1,
-            1,
-            true,
-        )
-        .unwrap();
+        let ceiling_128 = Some(PageLimit { minimum: 64, maximum: 128 });
+        let auto_capped_by_vram = run(KvCacheExtend::Auto, page_tokens, page_tokens, ceiling_128, host_ram, 1, 1, true).unwrap();
         assert_eq!(auto_capped_by_vram.host_pages, 0);
 
-        let ceiling_200 = Some(PageLimit {
-            minimum: 64,
-            maximum: 200,
-        });
-        let auto_capped_partial = plan_host_kv_extension(
-            &cores,
-            KvCacheExtend::Auto,
-            device_pages,
-            device_rows,
-            execution,
-            page_tokens,
-            1024,
-            ceiling_200,
-            host_ram,
-            1,
-            1,
-            true,
-        )
-        .unwrap();
+        let ceiling_200 = Some(PageLimit { minimum: 64, maximum: 200 });
+        let auto_capped_partial = run(KvCacheExtend::Auto, page_tokens, page_tokens, ceiling_200, host_ram, 1, 1, true).unwrap();
         assert_eq!(auto_capped_partial.host_pages, 72);
 
-        let tok_conflict = plan_host_kv_extension(
-            &cores,
+        let tok_conflict = run(
             KvCacheExtend::Tokens(NonZeroU64::new(65_536).unwrap()),
-            device_pages,
-            device_rows,
-            execution,
-            page_tokens,
-            1024,
-            ceiling_200,
-            host_ram,
-            1,
-            1,
-            true,
-        )
-        .unwrap_err();
+            page_tokens, page_tokens, ceiling_200, host_ram, 1, 1, true,
+        ).unwrap_err();
         assert!(tok_conflict.to_string().contains("--kv-cache-limit"), "{tok_conflict}");
 
         // Sequence-parallel sharding (physical=64, logical=128): --kv-cache-limit 65536 and
@@ -5170,133 +5729,49 @@ SwapTotal:              0 kB
             1,
             128,
             0,
-        )
-        .unwrap();
-        let sp_plan = plan_host_kv_extension(
-            &cores,
+        ).unwrap();
+        let sp_plan = run(
             KvCacheExtend::Tokens(NonZeroU64::new(65_536).unwrap()),
-            device_pages,
-            device_rows,
-            execution,
-            128,
-            1024,
-            sp_ceiling,
-            host_ram,
-            1,
-            1,
-            true,
-        )
-        .unwrap();
+            64, 128, sp_ceiling, host_ram, 1, 1, true,
+        ).unwrap();
         assert_eq!(sp_plan.device_pages + sp_plan.host_pages, 512);
         assert_eq!(sp_plan.host_pages, 384);
 
         // Ram uses full available host RAM (512 MiB = 512 extra pages).
-        let ram = plan_host_kv_extension(
-            &cores,
-            KvCacheExtend::Ram,
-            device_pages,
-            device_rows,
-            execution,
-            page_tokens,
-            1024,
-            None,
-            host_ram,
-            1,
-            1,
-            true,
-        )
-        .unwrap();
+        let ram = run(KvCacheExtend::Ram, page_tokens, page_tokens, None, host_ram, 1, 1, true).unwrap();
         assert_eq!(ram.host_pages, 512);
         assert_eq!(ram.host_bytes_per_rank, 512 << 20);
 
         // Ram fails cleanly on unsupported/integrated devices.
-        assert!(plan_host_kv_extension(
-            &cores,
-            KvCacheExtend::Ram,
-            device_pages,
-            device_rows,
-            execution,
-            page_tokens,
-            1024,
-            None,
-            host_ram,
-            1,
-            1,
-            false,
-        )
-        .is_err());
+        assert!(run(KvCacheExtend::Ram, page_tokens, page_tokens, None, host_ram, 1, 1, false).is_err());
 
         // Tokens target satisfied by device VRAM + host RAM (512 pages = 65,536 tokens).
-        let tok_ok = plan_host_kv_extension(
-            &cores,
+        let tok_ok = run(
             KvCacheExtend::Tokens(NonZeroU64::new(65_536).unwrap()),
-            device_pages,
-            device_rows,
-            execution,
-            page_tokens,
-            1024,
-            None,
-            host_ram,
-            1,
-            1,
-            true,
-        )
-        .unwrap();
+            page_tokens, page_tokens, None, host_ram, 1, 1, true,
+        ).unwrap();
         assert_eq!(tok_ok.device_pages, 128);
         assert_eq!(tok_ok.host_pages, 384);
         assert_eq!(tok_ok.limiting, Some("kv-cache-extend"));
 
         // Tokens target already satisfied by device VRAM requires 0 host pages even without host VMM.
-        let tok_device = plan_host_kv_extension(
-            &cores,
+        let tok_device = run(
             KvCacheExtend::Tokens(NonZeroU64::new(16_384).unwrap()),
-            device_pages,
-            device_rows,
-            execution,
-            page_tokens,
-            1024,
-            None,
-            0,
-            1,
-            1,
-            false,
-        )
-        .unwrap();
+            page_tokens, page_tokens, None, 0, 1, 1, false,
+        ).unwrap();
         assert_eq!(tok_device.host_pages, 0);
 
         // Tokens target exceeding host RAM fails clearly.
-        assert!(plan_host_kv_extension(
-            &cores,
+        assert!(run(
             KvCacheExtend::Tokens(NonZeroU64::new(100_000).unwrap()),
-            device_pages,
-            device_rows,
-            execution,
-            page_tokens,
-            1024,
-            None,
-            host_ram,
-            1,
-            1,
-            true,
-        )
-        .is_err());
+            page_tokens, page_tokens, None, host_ram, 1, 1, true,
+        ).is_err());
 
         // Tokens target exceeding prepared virtual extent fails clearly.
-        assert!(plan_host_kv_extension(
-            &cores,
+        assert!(run(
             KvCacheExtend::Tokens(NonZeroU64::new(200_000).unwrap()),
-            device_pages,
-            device_rows,
-            execution,
-            page_tokens,
-            1024,
-            None,
-            4 << 30,
-            1,
-            1,
-            true,
-        )
-        .is_err());
+            page_tokens, page_tokens, None, 4 << 30, 1, 1, true,
+        ).is_err());
     }
 
     #[test]
@@ -5394,6 +5869,1214 @@ SwapTotal:              0 kB
                 |_, _| Some(0),
             )
             .is_err()
+        );
+    }
+
+    fn split_plane_core(
+        align: usize,
+        row_unit: u64,
+        row_max: u64,
+        planes: &[(&str, u64, u64, bool)],
+    ) -> Core {
+        let mut allocations = vec![Allocation {
+            name: "state".into(),
+            nbytes: 0,
+            alignment: align,
+            file: None,
+            data_spans: vec![],
+            sources: vec![],
+            relocations: vec![],
+            address: Some(0x1_0000_0000),
+            memory: Memory::Device,
+            sizing: Some(Sizing {
+                capacity: 0,
+                unit_bytes: row_unit,
+                minimum: 0,
+                maximum: row_max,
+                pin_in_device: false,
+            }),
+        }];
+        let mut cursor = 0x2_0000_0000u64;
+        for &(name, unit, maximum, pin) in planes {
+            allocations.push(Allocation {
+                name: name.into(),
+                nbytes: 0,
+                alignment: align,
+                file: None,
+                data_spans: vec![],
+                sources: vec![],
+                relocations: vec![],
+                address: Some(cursor),
+                memory: Memory::Device,
+                sizing: Some(Sizing {
+                    capacity: 1,
+                    unit_bytes: unit,
+                    minimum: 0,
+                    maximum,
+                    pin_in_device: pin,
+                }),
+            });
+            cursor += 0x10_0000_0000;
+        }
+        Core {
+            architecture: [12, 0],
+            allocations,
+            modules: vec![],
+            functions: vec![],
+            graphs: vec![],
+            reservations: vec![],
+            execution: None,
+            context: Context::default(),
+            resources: Default::default(),
+            events: vec![],
+            strided_initializers: vec![],
+            external_extents: vec![],
+        }
+    }
+
+    #[test]
+    fn per_plane_device_pin_unlocks_tenx_capacity_with_exact_conservation() {
+        // Realistic sparse-attention geometry: 128 KiB/page pinned index plane + 2 MiB/page
+        // spillable KV payload plane (16:1 ratio), 2 MiB VMM granule, 16 GiB VRAM budget,
+        // 256 GiB host RAM.
+        let align = 2usize << 20;
+        let max_pages = 131_072u64;
+        let core = split_plane_core(
+            align,
+            2 << 20,
+            4096,
+            &[
+                ("index_plane", 128 << 10, max_pages, true),
+                ("kv_plane", 2 << 20, max_pages, false),
+            ],
+        );
+        let cores = [core];
+        let vram_budget = 16u64 << 30;
+        let host_ram = 256u64 << 30;
+        let active = 1u64;
+        let width = 1u64;
+        let page_tokens = 64u64;
+        let execution = execution_row_count(active, width).unwrap();
+
+        let (init_rows, init_dev_pages, _) = capacities(
+            &cores,
+            &[vram_budget],
+            active,
+            width,
+            page_tokens,
+            None,
+            |_, _| Some(0),
+        )
+        .unwrap();
+
+        // Extend with Ram mode: pinned index plane stays 100% in VRAM, KV plane spills to Host VMM.
+        let plan = converge_host_kv_plan(
+            &cores,
+            &[vram_budget],
+            HostKvPlanRequest {
+                extend: KvCacheExtend::Ram,
+                initial_device_pages: init_dev_pages,
+                initial_rows: init_rows,
+                active: active,
+                width: width,
+                page_tokens: page_tokens,
+                page_width: page_tokens,
+                virtual_pages: max_pages,
+                ceiling: None,
+                host_ram_available: host_ram,
+                local_ranks: 1,
+                host_pt_budget: HostPtBudget::uniform(1),
+                host_vmm_supported: true,
+            },
+            |_, _| Some(0),
+        )
+        .unwrap();
+
+        let total_pages = plan.device_pages + plan.host_pages;
+        assert!(
+            total_pages >= init_dev_pages * 10,
+            "expected >=10x effective page capacity: init={init_dev_pages}, total={total_pages}"
+        );
+        assert!(plan.device_pages >= minimum_kv_pages(active, page_tokens, None).unwrap());
+        assert!(plan.device_pages < init_dev_pages);
+
+        // Verify exact byte conservation and VRAM + host RAM budget compliance.
+        let dev_kv = device_tier_kv_bytes(&cores[0], plan.device_pages, total_pages).unwrap();
+        let host_kv = host_tier_kv_bytes(&cores[0], plan.device_pages, total_pages).unwrap();
+        let full_kv = bytes(&cores[0], 1, total_pages).unwrap();
+        assert_eq!(dev_kv + host_kv, full_kv);
+        assert_eq!(host_kv, plan.host_bytes_per_rank);
+        let row_bytes = row_backing_bytes(&cores[0], execution).unwrap();
+        assert!(
+            row_bytes + dev_kv + plan.device_page_table_bytes <= vram_budget,
+            "exceeded VRAM budget: need={} > budget={vram_budget}",
+            row_bytes + dev_kv + plan.device_page_table_bytes
+        );
+        assert!(host_kv <= host_ram);
+
+        // Verify Layout::split_host_tier_with_pins matches tier byte accounting identically.
+        let geom = cache_geometry(&cores[0], page_tokens, plan.total_rows, total_pages, None).unwrap();
+        let pins = super::super::cache_memory::pinned_kv_planes(&cores[0], &geom).unwrap();
+        assert_eq!(pins, vec![true, false]);
+        let mut layout = super::super::cache_memory::Layout::new(
+            &geom,
+            execution,
+            &[align as u64, align as u64],
+            align as u64,
+        )
+        .unwrap();
+        layout
+            .split_host_tier_with_pins(&geom, plan.device_pages, &pins)
+            .unwrap();
+        let (layout_dev, layout_host) = layout.tier_bytes();
+        assert_eq!(layout_dev, row_bytes + dev_kv);
+        assert_eq!(layout_host, host_kv);
+    }
+
+    #[test]
+    fn converge_host_kv_plan_handles_heavy_pin_ratio_and_all_pinned_guards() {
+        let align = 2usize << 20;
+        let max_pages = 4096u64;
+        // 90% pinned plane + 10% spillable plane: exact binary search converges without oscillation.
+        let heavy_pin = split_plane_core(
+            align,
+            2 << 20,
+            512,
+            &[
+                ("heavy_pin", 900 << 10, max_pages, true),
+                ("small_spill", 100 << 10, max_pages, false),
+            ],
+        );
+        let budget = 512u64 << 20;
+        let (init_rows, init_dev, _) =
+            capacities(&[heavy_pin], &[budget], 1, 1, 64, None, |_, _| Some(0)).unwrap();
+        let core_ref = split_plane_core(
+            align,
+            2 << 20,
+            512,
+            &[
+                ("heavy_pin", 900 << 10, max_pages, true),
+                ("small_spill", 100 << 10, max_pages, false),
+            ],
+        );
+        let plan = converge_host_kv_plan(
+            &[core_ref],
+            &[budget],
+            HostKvPlanRequest {
+                extend: KvCacheExtend::Ram,
+                initial_device_pages: init_dev,
+                initial_rows: init_rows,
+                active: 1,
+                width: 1,
+                page_tokens: 64,
+                page_width: 64,
+                virtual_pages: max_pages,
+                ceiling: None,
+                host_ram_available: 16 << 30,
+                local_ranks: 1,
+                host_pt_budget: HostPtBudget::uniform(1),
+                host_vmm_supported: true,
+            },
+            |_, _| Some(0),
+        )
+        .unwrap();
+        let total = plan.device_pages + plan.host_pages;
+        assert!(total > init_dev);
+        assert_eq!(plan.limiting, Some("pinned device KV VRAM"));
+        let check_core = split_plane_core(
+            align,
+            2 << 20,
+            512,
+            &[
+                ("heavy_pin", 900 << 10, max_pages, true),
+                ("small_spill", 100 << 10, max_pages, false),
+            ],
+        );
+        let exec = execution_row_count(1, 1).unwrap();
+        let dev_need = row_backing_bytes(&check_core, exec).unwrap()
+            + device_tier_kv_bytes(&check_core, plan.device_pages, total).unwrap()
+            + plan.device_page_table_bytes;
+        assert!(dev_need <= budget);
+
+        // Tokens request exceeding pinned-plane VRAM headroom must fail explicitly.
+        let err = converge_host_kv_plan(
+            &[check_core],
+            &[budget],
+            HostKvPlanRequest {
+                extend: KvCacheExtend::Tokens(NonZeroU64::new(max_pages * 64).unwrap()),
+                initial_device_pages: init_dev,
+                initial_rows: init_rows,
+                active: 1,
+                width: 1,
+                page_tokens: 64,
+                page_width: 64,
+                virtual_pages: max_pages,
+                ceiling: None,
+                host_ram_available: 16 << 30,
+                local_ranks: 1,
+                host_pt_budget: HostPtBudget::uniform(1),
+                host_vmm_supported: true,
+            },
+            |_, _| Some(0),
+        )
+        .expect_err("tokens target exceeding pinned VRAM headroom must fail");
+        assert!(err.to_string().contains("pinned KV planes"));
+
+        // All-planes-pinned core: Auto/Ram are no-ops; Tokens beyond device VRAM fails cleanly.
+        let all_pinned = split_plane_core(
+            align,
+            2 << 20,
+            512,
+            &[
+                ("p0", 512 << 10, max_pages, true),
+                ("p1", 512 << 10, max_pages, true),
+            ],
+        );
+        let auto_noop = converge_host_kv_plan(
+            std::slice::from_ref(&all_pinned),
+            &[budget],
+            HostKvPlanRequest {
+                extend: KvCacheExtend::Auto,
+                initial_device_pages: 256,
+                initial_rows: 64,
+                active: 1,
+                width: 1,
+                page_tokens: 64,
+                page_width: 64,
+                virtual_pages: max_pages,
+                ceiling: None,
+                host_ram_available: 16 << 30,
+                local_ranks: 1,
+                host_pt_budget: HostPtBudget::uniform(1),
+                host_vmm_supported: true,
+            },
+            |_, _| Some(0),
+        )
+        .unwrap();
+        assert_eq!(auto_noop.host_pages, 0);
+        assert_eq!(auto_noop.device_pages, 256);
+
+        let tok_err = converge_host_kv_plan(
+            std::slice::from_ref(&all_pinned),
+            &[budget],
+            HostKvPlanRequest {
+                extend: KvCacheExtend::Tokens(NonZeroU64::new(65_536).unwrap()),
+                initial_device_pages: 256,
+                initial_rows: 64,
+                active: 1,
+                width: 1,
+                page_tokens: 64,
+                page_width: 64,
+                virtual_pages: max_pages,
+                ceiling: None,
+                host_ram_available: 16 << 30,
+                local_ranks: 1,
+                host_pt_budget: HostPtBudget::uniform(1),
+                host_vmm_supported: true,
+            },
+            |_, _| Some(0),
+        )
+        .expect_err("all-pinned core cannot spill past device VRAM");
+        assert!(tok_err.to_string().contains("all KV planes are pinned in device VRAM"));
+
+        // Nit 1: operator-facing VRAM error message has no embedded multiline whitespace gaps.
+        assert!(!err.to_string().contains("  "), "unexpected double space in VRAM error: {err}");
+
+        // SF3: all-pinned core still validates !host_vmm_supported, --kv-cache-limit, and
+        // virtual_pages BEFORE returning the all-pinned host-VMM message.
+        let ram_unsup = converge_host_kv_plan(
+            std::slice::from_ref(&all_pinned),
+            &[budget],
+            HostKvPlanRequest {
+                extend: KvCacheExtend::Ram,
+                initial_device_pages: 256,
+                initial_rows: 64,
+                active: 1,
+                width: 1,
+                page_tokens: 64,
+                page_width: 64,
+                virtual_pages: max_pages,
+                ceiling: None,
+                host_ram_available: 16 << 30,
+                local_ranks: 1,
+                host_pt_budget: HostPtBudget::uniform(1),
+                host_vmm_supported: false,
+            },
+            |_, _| Some(0),
+        )
+        .expect_err("all-pinned --kv-cache-extend ram without host VMM must reject");
+        assert!(ram_unsup.to_string().contains("host-backed CUDA VMM support"));
+
+        let over_limit = converge_host_kv_plan(
+            std::slice::from_ref(&all_pinned),
+            &[budget],
+            HostKvPlanRequest {
+                extend: KvCacheExtend::Tokens(NonZeroU64::new(65_536).unwrap()),
+                initial_device_pages: 256,
+                initial_rows: 64,
+                active: 1,
+                width: 1,
+                page_tokens: 64,
+                page_width: 64,
+                virtual_pages: max_pages,
+                ceiling: Some(PageLimit {
+                    minimum: 1,
+                    maximum: 512,
+                }),
+                host_ram_available: 16 << 30,
+                local_ranks: 1,
+                host_pt_budget: HostPtBudget::uniform(1),
+                host_vmm_supported: true,
+            },
+            |_, _| Some(0),
+        )
+        .expect_err("all-pinned target above --kv-cache-limit must report limit error");
+        assert!(over_limit.to_string().contains("--kv-cache-limit"));
+
+        let over_virtual = converge_host_kv_plan(
+            std::slice::from_ref(&all_pinned),
+            &[budget],
+            HostKvPlanRequest {
+                extend: KvCacheExtend::Tokens(NonZeroU64::new((max_pages + 1) * 64).unwrap()),
+                initial_device_pages: 256,
+                initial_rows: 64,
+                active: 1,
+                width: 1,
+                page_tokens: 64,
+                page_width: 64,
+                virtual_pages: max_pages,
+                ceiling: None,
+                host_ram_available: 16 << 30,
+                local_ranks: 1,
+                host_pt_budget: HostPtBudget::uniform(1),
+                host_vmm_supported: true,
+            },
+            |_, _| Some(0),
+        )
+        .expect_err("all-pinned target above prepared virtual_pages must report virtual extent error");
+        assert!(over_virtual.to_string().contains("prepared KV virtual extent"));
+
+        let tok_unsup = converge_host_kv_plan(
+            std::slice::from_ref(&all_pinned),
+            &[budget],
+            HostKvPlanRequest {
+                extend: KvCacheExtend::Tokens(NonZeroU64::new(65_536).unwrap()),
+                initial_device_pages: 256,
+                initial_rows: 64,
+                active: 1,
+                width: 1,
+                page_tokens: 64,
+                page_width: 64,
+                virtual_pages: max_pages,
+                ceiling: None,
+                host_ram_available: 16 << 30,
+                local_ranks: 1,
+                host_pt_budget: HostPtBudget::uniform(1),
+                host_vmm_supported: false,
+            },
+            |_, _| Some(0),
+        )
+        .expect_err("all-pinned Tokens without host VMM must report host VMM support error");
+        assert!(tok_unsup.to_string().contains("host-backed CUDA VMM support"));
+
+        // Nit 1: host-RAM shortfall message also has no embedded double spaces.
+        let spill_core = split_plane_core(
+            align,
+            2 << 20,
+            512,
+            &[
+                ("p0", 128 << 10, max_pages, true),
+                ("p1", 896 << 10, max_pages, false),
+            ],
+        );
+        let ram_short = converge_host_kv_plan(
+            std::slice::from_ref(&spill_core),
+            &[budget],
+            HostKvPlanRequest {
+                extend: KvCacheExtend::Tokens(NonZeroU64::new(1024 * 64).unwrap()),
+                initial_device_pages: 256,
+                initial_rows: 64,
+                active: 1,
+                width: 1,
+                page_tokens: 64,
+                page_width: 64,
+                virtual_pages: max_pages,
+                ceiling: None,
+                host_ram_available: 16 << 20,
+                local_ranks: 1,
+                host_pt_budget: HostPtBudget::uniform(1),
+                host_vmm_supported: true,
+            },
+            |_, _| Some(0),
+        )
+        .expect_err("insufficient host RAM must fail");
+        assert!(ram_short.to_string().contains("host RAM per rank for"));
+        assert!(!ram_short.to_string().contains("  "), "unexpected double space in host RAM error: {ram_short}");
+    }
+
+    #[test]
+    fn converge_host_kv_plan_charges_asymmetric_peer_pt_capture_growth_and_high_readers() {
+        let align = 2usize << 20;
+        let max_pages = 8192u64;
+        // Rank 0 owns a large spillable plane; Rank 1 pins all its planes and has tight VRAM.
+        // Rank 1 must still reserve GPU page-table VRAM for Rank 0's host-backed KV mappings.
+        let rank0 = split_plane_core(
+            align,
+            2 << 20,
+            512,
+            &[
+                ("index", 128 << 10, max_pages, true),
+                ("kv", 2 << 20, max_pages, false),
+            ],
+        );
+        let rank1 = split_plane_core(
+            align,
+            2 << 20,
+            512,
+            &[
+                ("index", 128 << 10, max_pages, true),
+                ("kv", 128 << 10, max_pages, true),
+            ],
+        );
+        let cores = [rank0, rank1];
+        let exec = execution_row_count(1, 1).unwrap();
+        let rank0_budget = 1u64 << 30;
+        // Tight VRAM on rank 1: fits 512 pages of its pinned planes + rows + small headroom.
+        let rank1_budget = row_backing_bytes(&cores[1], exec).unwrap()
+            + bytes(&cores[1], 1, 1024).unwrap()
+            + (16 << 20);
+        let available = [rank0_budget, rank1_budget];
+        let (init_rows, init_dev, _) =
+            capacities(&cores, &available, 1, 1, 64, None, |_, _| Some(0)).unwrap();
+
+        // Non-zero capture reserve that scales with total pages (not device pages).
+        let capture = |_rank: usize, pages: u64| Some(pages.min(2048).saturating_mul(8 << 10));
+        let plan = converge_host_kv_plan(
+            &cores,
+            &available,
+            HostKvPlanRequest {
+                extend: KvCacheExtend::Ram,
+                initial_device_pages: init_dev,
+                initial_rows: init_rows,
+                active: 1,
+                width: 1,
+                page_tokens: 64,
+                page_width: 64,
+                virtual_pages: max_pages,
+                ceiling: None,
+                host_ram_available: 64 << 30,
+                local_ranks: 2,
+                host_pt_budget: HostPtBudget::uniform(4),
+                host_vmm_supported: true,
+            },
+            capture,
+        )
+        .unwrap();
+        let total = plan.device_pages + plan.host_pages;
+        assert!(total > init_dev);
+        for (rank, (core, &budget)) in cores.iter().zip(&available).enumerate() {
+            let need = row_backing_bytes(core, exec).unwrap()
+                + device_tier_kv_bytes(core, plan.device_pages, total).unwrap()
+                + capture(rank, total).unwrap()
+                + plan.device_page_table_bytes;
+            assert!(
+                need <= budget,
+                "rank {rank} exceeded budget with cross-rank PT + capture: {need} > {budget}"
+            );
+        }
+
+        // High reader count (pt_readers > 256): fixed-point solver remains valid and never violates VRAM.
+        let single = [split_plane_core(
+            align,
+            2 << 20,
+            512,
+            &[
+                ("index", 128 << 10, max_pages, true),
+                ("kv", 2 << 20, max_pages, false),
+            ],
+        )];
+        let budget = 1u64 << 30;
+        let (s_rows, s_dev, _) =
+            capacities(&single, &[budget], 1, 1, 64, None, |_, _| Some(0)).unwrap();
+        let high_pt_plan = converge_host_kv_plan(
+            &single,
+            &[budget],
+            HostKvPlanRequest {
+                extend: KvCacheExtend::Ram,
+                initial_device_pages: s_dev,
+                initial_rows: s_rows,
+                active: 1,
+                width: 1,
+                page_tokens: 64,
+                page_width: 64,
+                virtual_pages: max_pages,
+                ceiling: None,
+                host_ram_available: 64 << 30,
+                local_ranks: 1,
+                host_pt_budget: HostPtBudget::uniform(300),
+                host_vmm_supported: true,
+            },
+            |_, _| Some(0),
+        )
+        .unwrap();
+        let high_total = high_pt_plan.device_pages + high_pt_plan.host_pages;
+        let high_need = row_backing_bytes(&single[0], exec).unwrap()
+            + device_tier_kv_bytes(&single[0], high_pt_plan.device_pages, high_total).unwrap()
+            + high_pt_plan.device_page_table_bytes;
+        assert!(high_need <= budget);
+
+        // Exact Tokens acceptance with high reader multiplier (pt_readers = 240):
+        // With 2 MiB/page spillable KV, budget = 10,000 pages (+ fixed rows), target = 10,100 pages,
+        // host budget = 1,600 pages: d = 8,500 + ceil(1,600 * 240 / 256) = 8,500 + 1,500 = 10,000 fits exactly.
+        let exact_core = [split_plane_core(
+            align,
+            2 << 20,
+            512,
+            &[("kv", 2 << 20, 16_384, false)],
+        )];
+        let page_bytes = 2u64 << 20;
+        let row_bytes = row_backing_bytes(&exact_core[0], exec).unwrap();
+        let exact_budget = row_bytes + 10_000 * page_bytes;
+        let (e_rows, e_dev, _) = capacities(
+            &exact_core,
+            &[exact_budget],
+            1,
+            1,
+            1,
+            Some(PageLimit { minimum: 1, maximum: 16_384 }),
+            |_, _| Some(0),
+        )
+        .unwrap();
+        assert_eq!(e_dev, 10_000);
+        let exact_tok = converge_host_kv_plan(
+            &exact_core,
+            &[exact_budget],
+            HostKvPlanRequest {
+                extend: KvCacheExtend::Tokens(NonZeroU64::new(10_100).unwrap()),
+                initial_device_pages: e_dev,
+                initial_rows: e_rows,
+                active: 1,
+                width: 1,
+                page_tokens: 1,
+                page_width: 1,
+                virtual_pages: 16_384,
+                ceiling: Some(PageLimit { minimum: 1, maximum: 16_384 }),
+                host_ram_available: 1_600 * page_bytes,
+                local_ranks: 1,
+                host_pt_budget: HostPtBudget::uniform(240),
+                host_vmm_supported: true,
+            },
+            |_, _| Some(0),
+        )
+        .unwrap();
+        assert_eq!(exact_tok.device_pages, 8_500);
+        assert_eq!(exact_tok.host_pages, 1_600);
+        assert_eq!(exact_tok.device_page_table_bytes, 1_500 * page_bytes);
+
+        // Exact O(log d) acceleration regression at pt_readers = 255:
+        // budget = 40,000 pages (+ fixed rows), target = 40,128 pages, host = 32,768 pages ->
+        // exact split is 7,360 device + 32,768 host + ceil(32,768 * 255 / 256) = 32,640 PT pages.
+        let extreme_core = [split_plane_core(
+            align,
+            2 << 20,
+            512,
+            &[("kv", 2 << 20, 65_536, false)],
+        )];
+        let extreme_budget = row_backing_bytes(&extreme_core[0], exec).unwrap() + 40_000 * page_bytes;
+        let (x_rows, x_dev, _) = capacities(
+            &extreme_core,
+            &[extreme_budget],
+            1,
+            1,
+            1,
+            Some(PageLimit { minimum: 1, maximum: 65_536 }),
+            |_, _| Some(0),
+        )
+        .unwrap();
+        assert_eq!(x_dev, 40_000);
+        let extreme_tok = converge_host_kv_plan(
+            &extreme_core,
+            &[extreme_budget],
+            HostKvPlanRequest {
+                extend: KvCacheExtend::Tokens(NonZeroU64::new(40_128).unwrap()),
+                initial_device_pages: x_dev,
+                initial_rows: x_rows,
+                active: 1,
+                width: 1,
+                page_tokens: 1,
+                page_width: 1,
+                virtual_pages: 65_536,
+                ceiling: Some(PageLimit { minimum: 1, maximum: 65_536 }),
+                host_ram_available: 32_768 * page_bytes,
+                local_ranks: 1,
+                host_pt_budget: HostPtBudget::uniform(255),
+                host_vmm_supported: true,
+            },
+            |_, _| Some(0),
+        )
+        .unwrap();
+        assert_eq!(extreme_tok.device_pages, 7_360);
+        assert_eq!(extreme_tok.host_pages, 32_768);
+        assert_eq!(extreme_tok.device_page_table_bytes, 32_640 * page_bytes);
+
+        // Impossible target at pt_readers = 256 (one page above device capacity) fails promptly in O(1).
+        let impossible_256 = converge_host_kv_plan(
+            &extreme_core,
+            &[extreme_budget],
+            HostKvPlanRequest {
+                extend: KvCacheExtend::Tokens(NonZeroU64::new(40_001).unwrap()),
+                initial_device_pages: x_dev,
+                initial_rows: x_rows,
+                active: 1,
+                width: 1,
+                page_tokens: 1,
+                page_width: 1,
+                virtual_pages: 65_536,
+                ceiling: Some(PageLimit { minimum: 1, maximum: 65_536 }),
+                host_ram_available: 32_768 * page_bytes,
+                local_ranks: 1,
+                host_pt_budget: HostPtBudget::uniform(256),
+                host_vmm_supported: true,
+            },
+            |_, _| Some(0),
+        );
+        assert!(impossible_256.is_err());
+
+        // Asymmetric multi-rank variant of the exact pt_readers = 255 split: rank 1 has a smaller
+        // spillable plane and ample VRAM, exercising the pure Tarski fixed-point loop to exact
+        // convergence without an artificial iteration cap.
+        let asym_extreme = [
+            split_plane_core(align, 2 << 20, 512, &[("kv", 2 << 20, 65_536, false)]),
+            split_plane_core(align, 2 << 20, 512, &[("kv", 1 << 20, 65_536, false)]),
+        ];
+        let asym_budgets = [extreme_budget, 256u64 << 30];
+        let asym_tok = converge_host_kv_plan(
+            &asym_extreme,
+            &asym_budgets,
+            HostKvPlanRequest {
+                extend: KvCacheExtend::Tokens(NonZeroU64::new(40_128).unwrap()),
+                initial_device_pages: x_dev,
+                initial_rows: x_rows,
+                active: 1,
+                width: 1,
+                page_tokens: 1,
+                page_width: 1,
+                virtual_pages: 65_536,
+                ceiling: Some(PageLimit { minimum: 1, maximum: 65_536 }),
+                host_ram_available: 2 * 32_768 * page_bytes,
+                local_ranks: 2,
+                host_pt_budget: HostPtBudget::uniform(255),
+                host_vmm_supported: true,
+            },
+            |_, _| Some(0),
+        )
+        .unwrap();
+        assert_eq!(asym_tok.device_pages, 7_360);
+        assert_eq!(asym_tok.host_pages, 32_768);
+        assert_eq!(asym_tok.device_page_table_bytes, 32_640 * page_bytes);
+
+        // Fan-in peer import test: 4 owners (ranks 0..4) map their spillable KV plane onto
+        // themselves and GPU 4, while GPU 4 has pin_in_device = true on its only KV plane (zero
+        // host-VMM chunks, so GPU 4's STATE_ROWS cannot alias host memory) -> incoming host-PT
+        // load on GPU 4 is strictly 4x host_kv (NOT 5x).
+        let fan_cores: Vec<Core> = (0..5)
+            .map(|r| {
+                split_plane_core(
+                    align,
+                    2 << 20,
+                    512,
+                    &[("kv", 2 << 20, 4096, r == 4)],
+                )
+            })
+            .collect();
+        let fan_maps: Vec<std::collections::HashMap<u64, Vec<(usize, i32)>>> = (0..5)
+            .map(|r| {
+                let mut m = std::collections::HashMap::new();
+                if r < 4 {
+                    let kv_addr = fan_cores[r].allocations[1].address.unwrap();
+                    m.insert(kv_addr, vec![(r, r as i32), (4, 4)]);
+                }
+                m
+            })
+            .collect();
+        let map_refs: Vec<(i32, &std::collections::HashMap<u64, Vec<(usize, i32)>>)> = fan_maps
+            .iter()
+            .enumerate()
+            .map(|(r, m)| (r as i32, m))
+            .collect();
+        let fan_budget = incoming_host_pt_budget_from_maps(&map_refs, &fan_cores, 5);
+        assert_eq!(fan_budget.pt_bytes(10 << 30), (40u64 << 30).div_ceil(256));
+
+        // Zero-snapshot core (row.maximum <= execution): STATE_ROWS emits 0 row-alias chunks,
+        // so GPU page-table overhead stays at 1/256 (never doubled to 2/256).
+        let zero_snap_core = split_plane_core(align, 2 << 20, 5, &[("kv", 2 << 20, 4096, false)]);
+        let empty_map = std::collections::HashMap::new();
+        let zero_snap_budget =
+            incoming_host_pt_budget_from_maps(&[(0, &empty_map)], &[zero_snap_core], 5);
+        assert_eq!(zero_snap_budget.pt_bytes(10 << 30), (10u64 << 30).div_ceil(256));
+
+        // Snapshot-capable core: row-alias contribution is capped by max snapshot alias bytes
+        // (align(row.maximum * unit) - align(execution * unit)), not a second full host_kv.
+        let snap_core = split_plane_core(align, 2 << 20, 15, &[("kv", 2 << 20, 4096, false)]);
+        let snap_budget = incoming_host_pt_budget_from_maps(&[(0, &empty_map)], &[snap_core], 5);
+        // Max snapshot alias bytes = (15 - 5) * 2 MiB = 20 MiB; at 10 GiB host_kv, mapped = 10 GiB + 20 MiB.
+        assert_eq!(
+            snap_budget.pt_bytes(10 << 30),
+            ((10u64 << 30) + (20u64 << 20)).div_ceil(256)
+        );
+        // At tiny host_kv (8 MiB < 20 MiB), row alias is bounded by host_kv (8 MiB + 8 MiB = 16 MiB).
+        assert_eq!(snap_budget.pt_bytes(8 << 20), (16u64 << 20).div_ceil(256));
+    }
+
+    #[test]
+    fn pinned_tokens_kv_floor_preserves_pinned_vram_over_device_pool_surplus() {
+        // Concrete pooled + pinned scenario:
+        // 24 GiB post-weights VRAM, DEVICE_POOL (0..64 GiB), page_tokens = page_width = 64,
+        // active = 1, width = 1 (execution = 2 rows, 2 MiB/row -> 4 MiB), minimum_pages = 128,
+        // kv_index = 1 MiB/page (pin_in_device = true), kv_latent = 2 MiB/page (unpinned),
+        // --kv-cache-extend 524288 (8192 pages).
+        let align = 2usize << 20;
+        let max_pages = 16_384u64;
+        let target_tokens = NonZeroU64::new(524_288).unwrap();
+        let target_pages = 8_192u64;
+        let minimum_pages = 128u64;
+        let execution = 2u64;
+        let vram = 24u64 << 30;
+        let core_mixed = split_plane_core(
+            align,
+            2 << 20,
+            64,
+            &[
+                ("kv_index", 1 << 20, max_pages, true),
+                ("kv_latent", 2 << 20, max_pages, false),
+            ],
+        );
+        let cores = [core_mixed];
+        let pt_budget = HostPtBudget::uniform(1);
+        let floor = pinned_tokens_kv_floor(
+            &cores,
+            KvCacheExtend::Tokens(target_tokens),
+            true,
+            execution,
+            minimum_pages,
+            64,
+            max_pages,
+            None,
+            &pt_budget,
+            |_, _| Some(0),
+        )
+        .unwrap();
+
+        let expected_pinned_dev =
+            device_tier_kv_bytes(&cores[0], minimum_pages, target_pages).unwrap();
+        let expected_host = host_tier_kv_bytes(&cores[0], minimum_pages, target_pages).unwrap();
+        let expected_floor = row_backing_bytes(&cores[0], execution).unwrap()
+            + expected_pinned_dev
+            + pt_budget.pt_bytes(expected_host);
+        assert_eq!(floor, vec![expected_floor]);
+        assert!(expected_floor > (8u64 << 30));
+
+        // Pin-blind L0/preferred reserve at 131,072 tokens (2048 pages) would be ~6 GiB, which
+        // previously let DEVICE_POOL take ~18 GiB and starved converge_host_kv_plan.
+        let min_kv_reserve = row_backing_bytes(&cores[0], execution).unwrap()
+            + bytes(&cores[0], 1, minimum_pages).unwrap();
+        let pin_blind_preferred = row_backing_bytes(&cores[0], execution).unwrap()
+            + bytes(&cores[0], 1, 2048).unwrap();
+        assert!(pin_blind_preferred < expected_floor);
+
+        // Passing floor[0] via preferred_cache (unclamped by surplus / 2) makes DEVICE_POOL yield
+        // surplus VRAM so converge_host_kv_plan succeeds cleanly at all 8192 target pages.
+        let chosen_pool = size_device_pool_step(
+            vram,
+            min_kv_reserve,
+            pin_blind_preferred.max(floor[0]),
+            0,
+            32u64 << 30,
+            0,
+            64u64 << 30,
+            align as u64,
+            None,
+        )
+        .unwrap();
+        let post_pool_avail = vram - chosen_pool;
+        assert!(post_pool_avail >= floor[0]);
+
+        let (init_rows, init_dev, _) =
+            capacities(&cores, &[post_pool_avail], 1, 1, 64, None, |_, _| Some(0)).unwrap();
+        let plan = converge_host_kv_plan(
+            &cores,
+            &[post_pool_avail],
+            HostKvPlanRequest {
+                extend: KvCacheExtend::Tokens(target_tokens),
+                initial_device_pages: init_dev,
+                initial_rows: init_rows,
+                active: 1,
+                width: 1,
+                page_tokens: 64,
+                page_width: 64,
+                virtual_pages: max_pages,
+                ceiling: None,
+                host_ram_available: 64u64 << 30,
+                local_ranks: 1,
+                host_pt_budget: pt_budget.clone(),
+                host_vmm_supported: true,
+            },
+            |_, _| Some(0),
+        )
+        .unwrap();
+        assert_eq!(plan.device_pages + plan.host_pages, target_pages);
+        assert!(plan.device_pages >= minimum_pages);
+
+        // When min_pool + pinned_tokens_floor > vram (while min_pool + min_kv_reserve <= vram),
+        // size_device_pool_step still satisfies min_pool cleanly and converge_host_kv_plan emits
+        // the canonical pinned-VRAM error.
+        let high_min_pool = 18u64 << 30;
+        let chosen_min = size_device_pool_step(
+            vram,
+            min_kv_reserve,
+            pin_blind_preferred.max(floor[0]),
+            0,
+            32u64 << 30,
+            high_min_pool,
+            64u64 << 30,
+            align as u64,
+            None,
+        )
+        .unwrap();
+        assert_eq!(chosen_min, high_min_pool);
+        let tight_avail = vram - chosen_min;
+        let (tight_rows, tight_dev, _) =
+            capacities(&cores, &[tight_avail], 1, 1, 64, None, |_, _| Some(0)).unwrap();
+        let err = converge_host_kv_plan(
+            &cores,
+            &[tight_avail],
+            HostKvPlanRequest {
+                extend: KvCacheExtend::Tokens(target_tokens),
+                initial_device_pages: tight_dev,
+                initial_rows: tight_rows,
+                active: 1,
+                width: 1,
+                page_tokens: 64,
+                page_width: 64,
+                virtual_pages: max_pages,
+                ceiling: None,
+                host_ram_available: 64u64 << 30,
+                local_ranks: 1,
+                host_pt_budget: pt_budget.clone(),
+                host_vmm_supported: true,
+            },
+            |_, _| Some(0),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("pinned KV planes"),
+            "unexpected error: {err}"
+        );
+
+        // All-pinned pooled core with Tokens target reserves full target_pages in VRAM so
+        // capacities() meets target_pages and converge_host_kv_plan succeeds with 0 host pages.
+        let core_all_pinned = split_plane_core(
+            align,
+            2 << 20,
+            64,
+            &[("kv_all_pin", 1 << 20, max_pages, true)],
+        );
+        let all_pin_floor = pinned_tokens_kv_floor(
+            &[core_all_pinned],
+            KvCacheExtend::Tokens(target_tokens),
+            true,
+            execution,
+            minimum_pages,
+            64,
+            max_pages,
+            None,
+            &pt_budget,
+            |_, _| Some(0),
+        )
+        .unwrap();
+        assert_eq!(all_pin_floor, vec![(4u64 << 20) + (8u64 << 30)]);
+
+        // Off / Auto / Ram leave pinned_tokens_kv_floor at 0 (no behavior change).
+        let auto_floor = pinned_tokens_kv_floor(
+            &cores,
+            KvCacheExtend::Auto,
+            true,
+            execution,
+            minimum_pages,
+            64,
+            max_pages,
+            None,
+            &pt_budget,
+            |_, _| Some(0),
+        )
+        .unwrap();
+        assert_eq!(auto_floor, vec![0]);
+    }
+
+    #[test]
+    fn automatic_concurrency_gate_steps_down_for_pinned_extend_tokens() {
+        let align = 2usize << 20;
+        let max_pages = 8192u64;
+        // Scenario: max_active=4, page_width=64, state_row=64 MiB, kv_index=2 MiB/page pinned,
+        // kv_latent=8 MiB/page spillable, available=12 GiB, host_ram=200 GiB,
+        // --kv-cache-extend 262144 (4096 pages = 8 GiB pinned).
+        let core = split_plane_core(
+            align,
+            64 << 20,
+            64,
+            &[
+                ("kv_index", 2 << 20, max_pages, true),
+                ("kv_latent", 8 << 20, max_pages, false),
+            ],
+        );
+        let cores = [core];
+        let available = [12u64 << 30];
+        let target_tokens = NonZeroU64::new(262_144).unwrap();
+        let pt_budget = HostPtBudget::uniform(0);
+
+        // At slots=4 (execution_rows=5, minimum_pages=512), pin-blind bytes(1, 512) + rows = 5.31 GiB
+        // <= 12 GiB, but pinned(4096)=8 GiB + spillable(512)=4 GiB + rows=0.31 GiB = 12.31 GiB > 12 GiB.
+        // The automatic gate must return false so size_caches steps down before mapping pools.
+        let fits_4 = automatic_concurrency_candidate_fits(
+            &cores,
+            &available,
+            AutomaticConcurrencyFitRequest {
+                execution_rows: 5,
+                pages: 512,
+                minimum_pages: 512,
+                extend: KvCacheExtend::Tokens(target_tokens),
+                zero_kv: false,
+                host_vmm_supported: true,
+                page_width: 64,
+                virtual_pages: max_pages,
+                ceiling: None,
+                host_ram_available: 200u64 << 30,
+                local_ranks: 1,
+                host_pt_budget: &pt_budget,
+            },
+            |_, _| Some(0),
+        )
+        .unwrap();
+        assert!(!fits_4, "slots=4 must decline so automatic concurrency steps down");
+
+        // At slots=3 (execution_rows=4, minimum_pages=384), pinned(4096)=8 GiB + spillable(384)=3 GiB
+        // + rows=0.25 GiB = 11.25 GiB <= 12 GiB, so slots=3 fits cleanly.
+        let fits_3 = automatic_concurrency_candidate_fits(
+            &cores,
+            &available,
+            AutomaticConcurrencyFitRequest {
+                execution_rows: 4,
+                pages: 384,
+                minimum_pages: 384,
+                extend: KvCacheExtend::Tokens(target_tokens),
+                zero_kv: false,
+                host_vmm_supported: true,
+                page_width: 64,
+                virtual_pages: max_pages,
+                ceiling: None,
+                host_ram_available: 200u64 << 30,
+                local_ranks: 1,
+                host_pt_budget: &pt_budget,
+            },
+            |_, _| Some(0),
+        )
+        .unwrap();
+        assert!(fits_3, "slots=3 must fit in 12 GiB VRAM + 200 GiB host RAM");
+
+        // Insufficient host RAM for the spilled host tier must also return false.
+        let fits_low_host = automatic_concurrency_candidate_fits(
+            &cores,
+            &available,
+            AutomaticConcurrencyFitRequest {
+                execution_rows: 4,
+                pages: 384,
+                minimum_pages: 384,
+                extend: KvCacheExtend::Tokens(target_tokens),
+                zero_kv: false,
+                host_vmm_supported: true,
+                page_width: 64,
+                virtual_pages: max_pages,
+                ceiling: None,
+                host_ram_available: 4u64 << 30,
+                local_ranks: 1,
+                host_pt_budget: &pt_budget,
+            },
+            |_, _| Some(0),
+        )
+        .unwrap();
+        assert!(!fits_low_host, "insufficient host RAM must decline candidate");
+    }
+
+    #[test]
+    fn automatic_concurrency_gate_steps_down_for_all_pinned_extend_tokens() {
+        let align = 2usize << 20;
+        let max_pages = 8192u64;
+        // All-pinned core: state_row=256 MiB, kv_all=2 MiB/page pinned, available=9 GiB,
+        // --kv-cache-extend 262144 (4096 pages = 8 GiB).
+        // slots=4 (execution_rows=5 -> 1.25 GiB rows + 8 GiB KV = 9.25 GiB > 9 GiB) must decline;
+        // slots=1 (execution_rows=2 -> 0.50 GiB rows + 8 GiB KV = 8.50 GiB <= 9 GiB) must fit.
+        let core = split_plane_core(
+            align,
+            256 << 20,
+            64,
+            &[("kv_all_pinned", 2 << 20, max_pages, true)],
+        );
+        let cores = [core];
+        let available = [9u64 << 30];
+        let target_tokens = NonZeroU64::new(262_144).unwrap();
+        let pt_budget = HostPtBudget::uniform(0);
+
+        let fits_4 = automatic_concurrency_candidate_fits(
+            &cores,
+            &available,
+            AutomaticConcurrencyFitRequest {
+                execution_rows: 5,
+                pages: 512,
+                minimum_pages: 512,
+                extend: KvCacheExtend::Tokens(target_tokens),
+                zero_kv: false,
+                host_vmm_supported: true,
+                page_width: 64,
+                virtual_pages: max_pages,
+                ceiling: None,
+                host_ram_available: 64u64 << 30,
+                local_ranks: 1,
+                host_pt_budget: &pt_budget,
+            },
+            |_, _| Some(0),
+        )
+        .unwrap();
+        assert!(!fits_4, "all-pinned slots=4 exceeding VRAM at extend_pages must decline");
+
+        let fits_1 = automatic_concurrency_candidate_fits(
+            &cores,
+            &available,
+            AutomaticConcurrencyFitRequest {
+                execution_rows: 2,
+                pages: 128,
+                minimum_pages: 128,
+                extend: KvCacheExtend::Tokens(target_tokens),
+                zero_kv: false,
+                host_vmm_supported: true,
+                page_width: 64,
+                virtual_pages: max_pages,
+                ceiling: None,
+                host_ram_available: 64u64 << 30,
+                local_ranks: 1,
+                host_pt_budget: &pt_budget,
+            },
+            |_, _| Some(0),
+        )
+        .unwrap();
+        assert!(fits_1, "all-pinned slots=1 fitting VRAM at extend_pages must accept");
+    }
+
+    #[test]
+    fn converge_host_kv_plan_does_not_blame_pinned_vram_when_capture_reserve_causes_cutoff() {
+        let align = 2usize << 20;
+        let max_pages = 4096u64;
+        // Tiny pinned plane (4 KiB/page -> 2 MiB granule up to 512 pages, 0 extra bytes at 300)
+        // plus spillable plane (1 MiB/page), where capture_reserve cuts off growth at 300 pages.
+        let core_ref = split_plane_core(
+            align,
+            2 << 20,
+            64,
+            &[
+                ("tiny_pin", 4 << 10, max_pages, true),
+                ("spill", 1 << 20, max_pages, false),
+            ],
+        );
+        let budget = 256u64 << 20;
+        let (init_rows, init_dev, _) =
+            capacities(&[core_ref], &[budget], 1, 1, 64, None, |_, _| Some(0)).unwrap();
+        let core_ref = split_plane_core(
+            align,
+            2 << 20,
+            64,
+            &[
+                ("tiny_pin", 4 << 10, max_pages, true),
+                ("spill", 1 << 20, max_pages, false),
+            ],
+        );
+        let plan = converge_host_kv_plan(
+            &[core_ref],
+            &[budget],
+            HostKvPlanRequest {
+                extend: KvCacheExtend::Ram,
+                initial_device_pages: init_dev,
+                initial_rows: init_rows,
+                active: 1,
+                width: 1,
+                page_tokens: 64,
+                page_width: 64,
+                virtual_pages: max_pages,
+                ceiling: None,
+                host_ram_available: 16 << 30,
+                local_ranks: 1,
+                host_pt_budget: HostPtBudget::uniform(1),
+                host_vmm_supported: true,
+            },
+            |_, pages| if pages <= 300 { Some(0) } else { None },
+        )
+        .unwrap();
+        assert_eq!(plan.device_pages + plan.host_pages, 300);
+        assert_ne!(plan.limiting, Some("pinned device KV VRAM"));
+    }
+
+    #[test]
+    fn converge_host_kv_plan_reports_capture_reserve_overflow_when_minimum_is_nonzero() {
+        let align = 2usize << 20;
+        let max_pages = 4096u64;
+        let core_ref = split_plane_core(
+            align,
+            2 << 20,
+            64,
+            &[
+                ("tiny_pin", 4 << 10, max_pages, true),
+                ("spill", 1 << 20, max_pages, false),
+            ],
+        );
+        let budget = 256u64 << 20;
+        let (init_rows, init_dev, _) =
+            capacities(&[core_ref], &[budget], 1, 1, 64, None, |_, _| Some(1 << 20)).unwrap();
+        let core_ref = split_plane_core(
+            align,
+            2 << 20,
+            64,
+            &[
+                ("tiny_pin", 4 << 10, max_pages, true),
+                ("spill", 1 << 20, max_pages, false),
+            ],
+        );
+        let err = converge_host_kv_plan(
+            &[core_ref],
+            &[budget],
+            HostKvPlanRequest {
+                extend: KvCacheExtend::Tokens(std::num::NonZeroU64::new(512 * 64).unwrap()),
+                initial_device_pages: init_dev,
+                initial_rows: init_rows,
+                active: 1,
+                width: 1,
+                page_tokens: 64,
+                page_width: 64,
+                virtual_pages: max_pages,
+                ceiling: None,
+                host_ram_available: 16 << 30,
+                local_ranks: 1,
+                host_pt_budget: HostPtBudget::uniform(1),
+                host_vmm_supported: true,
+            },
+            |_, pages| if pages <= 300 { Some(1 << 20) } else { None },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("+ capture reserve overflow"),
+            "expected capture reserve overflow detail, got: {err}"
+        );
+        assert!(
+            !err.contains("17592186044416 MiB"),
+            "unexpected u64::MAX subtraction artifact in error: {err}"
         );
     }
 }
