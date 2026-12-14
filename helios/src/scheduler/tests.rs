@@ -4053,6 +4053,26 @@ fn invalid_inbound_requests_reserve_nothing_and_planned_admission_matches_admit(
 }
 
 #[test]
+fn prefix_cache_reset_counts_only_evicted_checkpoints_across_resets() {
+    let mut scheduler = scheduler(1, 8, 4);
+    let pinned = seed_checkpoint(&mut scheduler, 1);
+    scheduler.pin_checkpoint(pinned).unwrap();
+    publish_distinct_prompt(&mut scheduler, 100, 4);
+    publish_distinct_prompt(&mut scheduler, 200, 7);
+
+    let report = scheduler.reset_prefix_cache().unwrap();
+    assert_eq!(report.evicted_checkpoints, 2);
+    assert_eq!(report.remaining_checkpoints, 1);
+    assert_eq!(scheduler.stats().snapshot_evictions, 2);
+
+    scheduler.reset_prefix_cache().unwrap();
+    assert_eq!(scheduler.stats().snapshot_evictions, 2);
+    scheduler.unpin_checkpoint(pinned).unwrap();
+    scheduler.reset_prefix_cache().unwrap();
+    assert_eq!(scheduler.stats().snapshot_evictions, 3);
+}
+
+#[test]
 fn pinned_checkpoints_survive_eviction_pressure_until_unpinned() {
     let mut scheduler = host_scheduler(1, 4, 2);
     let checkpoint = seed_checkpoint(&mut scheduler, 1);
