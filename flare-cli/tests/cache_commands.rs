@@ -500,6 +500,37 @@ fn inspect_aliases_accept_versions_and_core_paths() {
 }
 
 #[test]
+fn gc_reports_removing_transient_downloads_even_when_nothing_else_is_removed() {
+    let scratch = tempfile::tempdir().unwrap();
+    let fixture = install(scratch.path(), 1, b"weights", "one");
+    let transport = flare::download_cache::root(&fixture.cache);
+    let blobs = transport.join("blobs").join("a".repeat(64));
+    std::fs::create_dir_all(&blobs).unwrap();
+    std::fs::write(transport.join("version"), b"flare-hub-transport 1\n").unwrap();
+
+    let gc = || {
+        let output = flare(&[
+            "models",
+            "gc",
+            "--downloads",
+            "--plain",
+            "--core-cache",
+            fixture.cache.to_str().unwrap(),
+        ]);
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    for name in [".sha256-aaa.part.corrupt-1-0", ".sha256-bbb.adopt-1-0"] {
+        let file = blobs.join(name);
+        std::fs::write(&file, b"download").unwrap();
+        let text = gc();
+        assert!(!file.exists(), "{text}");
+        assert!(!text.contains("Nothing to reclaim."), "{text}");
+    }
+    assert!(gc().contains("Nothing to reclaim."));
+}
+
+#[test]
 fn gc_prune_removes_non_latest_versions_per_build_and_collects_their_objects() {
     let scratch = tempfile::tempdir().unwrap();
     let shared = b"shared payload bytes across latest builds";

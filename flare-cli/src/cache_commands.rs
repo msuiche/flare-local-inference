@@ -602,6 +602,8 @@ fn collect(root: &Root, gc: CacheGc, plain: bool) -> Result<(), Box<dyn std::err
             && reclaimed.as_ref().is_none_or(|reclaimed| {
                 reclaimed.complete_files == 0
                     && reclaimed.partial_files == 0
+                    && reclaimed.quarantined_files == 0
+                    && reclaimed.adopted_files == 0
                     && reclaimed.repository_refs == 0
                     && reclaimed.snapshot_files == 0
                     && reclaimed.legacy_trees == 0
