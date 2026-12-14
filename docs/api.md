@@ -547,6 +547,21 @@ empty summary; opaque encrypted-only histories are rejected. Plaintext
   stay fixed; `temperature > 0`; integer `top_k` with `-1`/`0` disabled; `seed`
   request-controlled; per-recipe defaults in
   [`local-inference-lab/hyperflare-recipes`](https://github.com/local-inference-lab/hyperflare-recipes)).
+  `GET /v1/models` lists the loaded core's `flare.sampling_defaults` and
+  `flare.sampling_ranges`. Clamping keeps the request at HTTP 200, and the
+  response carries neither the effective values nor a clamp notice: a client
+  that sends `temperature: 0` to a core fixed at `1.0` or declared as
+  `[0.7, 1.0]` is served at `1.0` or `0.7` with no response signal. Operators
+  observe clamps through the Prometheus exposition of `GET /metrics`:
+  `flare_sampling_parameter_clamped_total{parameter="temperature"}` has one
+  series per parameter (`temperature`, `top_p`, `top_k`, `min_p`,
+  `repetition_penalty`, `presence_penalty`, `frequency_penalty`) and counts
+  requests whose explicit finite value changed at the core's precision due to
+  clamping, once per parameter per admitted generation request regardless
+  of its choice count. Omitted or `null` fields, values inside the declared
+  bound, requests that generate nothing (token counts, `generate: false`
+  warmups, zero-limit completions), and requests rejected during validation
+  or admission leave it unchanged.
   Optional top-level `core_parameters` maps declared FP32 names (`flare.core_parameters`)
   to finite FP32 values (400 on undeclared/non-numeric/boolean/non-finite/
   `> f32::MAX`/nonzero underflow to zero), clamps to declared `range`,

@@ -13,6 +13,10 @@ use crate::{
 use base64::Engine;
 use serde_json::{Map, Value};
 
+pub(super) mod clamps;
+
+use clamps::{SamplingClamps, SamplingParameter};
+
 pub struct PreparedRequest {
     pub prompt: Prompt,
     pub stream: bool,
@@ -70,6 +74,7 @@ pub(super) struct PreparedInference {
     pub rendered_prompt: String,
     pub echo: String,
     pub prefix: Option<crate::frontend::RenderedPrefix>,
+    pub sampling_clamps: SamplingClamps,
 }
 
 pub(super) fn prepare_inference(
@@ -394,7 +399,8 @@ pub(super) fn prepare_validated_inference_with_prefix(
         message_boundaries.sort_unstable();
         message_boundaries.dedup();
     }
-    let mut sampling = sampling_parameters(object, &config.sampling_defaults, &config.sampling_ranges)?;
+    let (mut sampling, clamped) =
+        sampling_parameters_clamped(object, &config.sampling_defaults, &config.sampling_ranges)?;
     sampling.seed = sampling.seed.wrapping_add(index as u64);
     let core_parameters = config
         .contract
@@ -415,7 +421,9 @@ pub(super) fn prepare_validated_inference_with_prefix(
     {
         return Err("structured output cannot continue an existing assistant message".into());
     }
-    let mut max_new_tokens = if count_only || (raw.is_some() && opts.output_limit == Some(0)) {
+    // Token counts, warmups, and zero-limit completions resolve sampling values but never sample.
+    let no_output = count_only || (raw.is_some() && opts.output_limit == Some(0));
+    let mut max_new_tokens = if no_output {
         if tokens.len() > config.limits.max_sequence_tokens {
             return Err(Error::admission(
                 AdmissionError::Context,
@@ -519,6 +527,11 @@ pub(super) fn prepare_validated_inference_with_prefix(
     let preserve_message_anchor = output
         .as_ref()
         .is_some_and(|o| o.content.start == crate::output::tagged::OutputStart::Reasoning);
+    let sampling_clamps = if no_output {
+        SamplingClamps::default()
+    } else {
+        clamped
+    };
     Ok(PreparedInference {
         prompt: Prompt {
             tokens,
@@ -548,6 +561,7 @@ pub(super) fn prepare_validated_inference_with_prefix(
         rendered_prompt: rendered.text,
         echo,
         prefix,
+        sampling_clamps,
     })
 }
 
@@ -750,42 +764,72 @@ fn requests_continuation(value: Option<&Value>) -> bool {
     })
 }
 
+/// `sampling_parameters_clamped` without clamp reporting, for callers that only need the
+/// effective values.
+#[cfg(test)]
 pub(super) fn sampling_parameters(
     object: &Map<String, Value>,
     defaults: &SamplingParameters,
     ranges: &SamplingRanges,
 ) -> Result<SamplingParameters> {
+    Ok(sampling_parameters_clamped(object, defaults, ranges)?.0)
+}
+
+/// Resolves a request's effective sampling parameters and reports which explicit finite
+/// values lay outside the core's declared bound.
+fn sampling_parameters_clamped(
+    object: &Map<String, Value>,
+    defaults: &SamplingParameters,
+    ranges: &SamplingRanges,
+) -> Result<(SamplingParameters, SamplingClamps)> {
     ranges.validate(defaults)?;
     let top_k = ranges
         .top_k
         .unwrap_or_else(|| SamplingRange::fixed(defaults.top_k));
+    let mut clamps = SamplingClamps::default();
     let sampling = SamplingParameters {
         seed: integer(object, "seed", defaults.seed)?,
         temperature: sampling_number(
             object,
-            "temperature",
+            SamplingParameter::Temperature,
             defaults.temperature,
             ranges.temperature,
+            &mut clamps,
         )?,
-        top_p: sampling_number(object, "top_p", defaults.top_p, ranges.top_p)?,
-        min_p: sampling_number(object, "min_p", defaults.min_p, ranges.min_p)?,
+        top_p: sampling_number(
+            object,
+            SamplingParameter::TopP,
+            defaults.top_p,
+            ranges.top_p,
+            &mut clamps,
+        )?,
+        min_p: sampling_number(
+            object,
+            SamplingParameter::MinP,
+            defaults.min_p,
+            ranges.min_p,
+            &mut clamps,
+        )?,
         repetition_penalty: sampling_number(
             object,
-            "repetition_penalty",
+            SamplingParameter::RepetitionPenalty,
             defaults.repetition_penalty,
             ranges.repetition_penalty,
+            &mut clamps,
         )?,
         presence_penalty: sampling_number(
             object,
-            "presence_penalty",
+            SamplingParameter::PresencePenalty,
             defaults.presence_penalty,
             ranges.presence_penalty,
+            &mut clamps,
         )?,
         frequency_penalty: sampling_number(
             object,
-            "frequency_penalty",
+            SamplingParameter::FrequencyPenalty,
             defaults.frequency_penalty,
             ranges.frequency_penalty,
+            &mut clamps,
         )?,
         top_k: object
             .get("top_k")
@@ -795,35 +839,50 @@ pub(super) fn sampling_parameters(
                     .as_i64()
                     .map(i128::from)
                     .or_else(|| value.as_u64().map(i128::from))
-                    .map(|v| v.clamp(i128::from(top_k.min), i128::from(top_k.max)) as i32)
+                    .map(|v| {
+                        if !(i128::from(top_k.min)..=i128::from(top_k.max)).contains(&v) {
+                            clamps.insert(SamplingParameter::TopK);
+                        }
+                        v.clamp(i128::from(top_k.min), i128::from(top_k.max)) as i32
+                    })
                     .ok_or("top_k must be an integer")
             })
             .transpose()?
             .unwrap_or(defaults.top_k),
     };
     sampling.validate()?;
-    Ok(sampling)
+    Ok((sampling, clamps))
 }
 
 fn sampling_number(
     object: &Map<String, Value>,
-    name: &str,
+    parameter: SamplingParameter,
     default: f32,
     range: Option<SamplingRange<f32>>,
+    clamps: &mut SamplingClamps,
 ) -> Result<f32> {
     let range = range.unwrap_or_else(|| SamplingRange::fixed(default));
+    let (min, max) = (f64::from(range.min), f64::from(range.max));
     object
-        .get(name)
+        .get(parameter.name())
         .filter(|value| !value.is_null())
         .map(|value| {
             value
                 .as_f64()
                 .filter(|v| v.is_finite())
-                .map(|v| v.clamp(f64::from(range.min), f64::from(range.max)) as f32)
+                .map(|v| {
+                    let effective = v.clamp(min, max) as f32;
+                    // JSON decimals can differ from their FP32 bound on widening.
+                    // Count policy changes, not ordinary FP32 representation loss.
+                    if effective != v as f32 {
+                        clamps.insert(parameter);
+                    }
+                    effective
+                })
                 .ok_or_else(|| {
                     Error::admission(
                         AdmissionError::Invalid,
-                        format!("{name} must be a finite number"),
+                        format!("{} must be a finite number", parameter.name()),
                     )
                 })
         })
@@ -1388,3 +1447,7 @@ mod recipient_tests;
 #[cfg(test)]
 #[path = "request/tml_tests.rs"]
 mod tml_tests;
+
+#[cfg(test)]
+#[path = "request/clamp_tests.rs"]
+mod clamp_tests;

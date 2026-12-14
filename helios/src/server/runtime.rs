@@ -234,6 +234,7 @@ pub struct Generation {
     // releases them. GPU request slots and cache pages have a separate lifetime.
     _capacity: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
     admission: oneshot::Receiver<Result<()>>,
+    admission_resolved: bool,
     /// Completes before stop matching or decoding can hide the first token,
     /// carrying the request's finalized reused prompt token count.
     first_token: Option<oneshot::Receiver<Result<u64>>>,
@@ -258,11 +259,22 @@ pub(super) async fn await_admission(generations: &mut [Generation]) -> Result<()
             {
                 return Poll::Ready(Err(error));
             }
-            match Pin::new(&mut generation.admission).poll(cx) {
-                Poll::Ready(Ok(Ok(()))) => admitted = true,
-                Poll::Ready(Ok(Err(error))) => return Poll::Ready(Err(error)),
-                Poll::Ready(Err(_)) => return Poll::Ready(Err(generation.failure())),
-                Poll::Pending => {}
+            if !generation.admission_resolved {
+                match Pin::new(&mut generation.admission).poll(cx) {
+                    Poll::Ready(Ok(Ok(()))) => {
+                        generation.admission_resolved = true;
+                        admitted = true;
+                    }
+                    Poll::Ready(Ok(Err(error))) => {
+                        generation.admission_resolved = true;
+                        return Poll::Ready(Err(error));
+                    }
+                    Poll::Ready(Err(_)) => {
+                        generation.admission_resolved = true;
+                        return Poll::Ready(Err(generation.failure()));
+                    }
+                    Poll::Pending => {}
+                }
             }
         }
         if admitted {
@@ -290,11 +302,53 @@ impl Generation {
         self.cancel();
     }
 
-    pub(super) async fn wait_for_first_token(&mut self) -> Result<u64> {
-        match self.first_token.take() {
-            Some(receiver) => receiver.await.unwrap_or_else(|_| Err(self.failure())),
-            None => Ok(0),
+    /// Polls worker admission without consuming output events and without
+    /// re-polling a resolved oneshot receiver.
+    pub(super) fn poll_admitted(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<bool> {
+        use std::{future::Future, pin::Pin, task::Poll};
+        if self.admission_resolved {
+            return Poll::Ready(false);
         }
+        match Pin::new(&mut self.admission).poll(cx) {
+            Poll::Ready(result) => {
+                self.admission_resolved = true;
+                Poll::Ready(matches!(result, Ok(Ok(()))))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    pub(super) async fn wait_for_first_token_with_admission<F>(
+        &mut self,
+        mut on_admitted: F,
+    ) -> Result<u64>
+    where
+        F: FnMut(),
+    {
+        use std::{future::Future, pin::Pin, task::Poll};
+        let mut receiver = self.first_token.take();
+        std::future::poll_fn(|cx| {
+            if matches!(self.poll_admitted(cx), Poll::Ready(true)) {
+                on_admitted();
+            }
+            match receiver.as_mut() {
+                Some(rx) => match Pin::new(rx).poll(cx) {
+                    Poll::Ready(result) => {
+                        receiver = None;
+                        if matches!(self.poll_admitted(cx), Poll::Ready(true)) {
+                            on_admitted();
+                        }
+                        Poll::Ready(result.unwrap_or_else(|_| Err(self.failure())))
+                    }
+                    Poll::Pending => Poll::Pending,
+                },
+                None => Poll::Ready(Ok(0)),
+            }
+        })
+        .await
     }
 
     pub(super) fn has_pending_first_token(&self) -> bool {
@@ -2162,6 +2216,7 @@ impl ModelRuntime {
                 events: receiver,
                 _capacity: Some(capacity.clone()),
                 admission: admitted,
+                admission_resolved: false,
                 first_token: Some(first_token_ready),
                 cancelled,
                 failure,
@@ -6933,6 +6988,7 @@ mod tests {
                 events: receiver,
                 _capacity: None,
                 admission: admitted,
+                admission_resolved: false,
                 first_token: Some(first_token_ready),
                 cancelled,
                 failure,

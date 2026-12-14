@@ -276,6 +276,7 @@ impl Fixture {
                 events: receiver,
                 _capacity: None,
                 admission: admitted,
+                admission_resolved: false,
                 first_token: Some(first_token_ready),
                 cancelled,
                 failure,
@@ -18311,4 +18312,249 @@ async fn restore_sleep_paused_admission_preserves_flag_while_sleep_transitioning
     assert!(!harness.state.sleep_paused_admission.load(Ordering::Acquire));
 
     harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn http_sampling_clamps_record_only_after_admission_and_once_per_request() {
+    use super::super::http;
+    use axum::{Extension, extract::State, http::StatusCode};
+
+    let clamp_counts = |state: &Arc<super::super::HttpState>| -> Vec<u64> {
+        let (model, _) = state.text_runtime().unwrap();
+        let rendered = model.metrics().render();
+        [
+            "temperature",
+            "top_p",
+            "top_k",
+            "min_p",
+            "repetition_penalty",
+            "presence_penalty",
+            "frequency_penalty",
+        ]
+        .into_iter()
+        .map(|name| {
+            let prefix = format!(
+                "flare_sampling_parameter_clamped_total{{parameter=\"{name}\"}} "
+            );
+            rendered
+                .lines()
+                .find_map(|line| line.strip_prefix(&prefix))
+                .unwrap_or_else(|| panic!("missing metric {prefix} in:\n{rendered}"))
+                .parse::<u64>()
+                .unwrap()
+        })
+        .collect()
+    };
+
+    // 1. Post-preparation generate_for_output rejection (worker unavailable -> HTTP 503)
+    // must NOT increment flare_sampling_parameter_clamped_total.
+    {
+        let (sender, receiver) = mpsc::sync_channel(4);
+        let state = http_state_for(Fixture::new(), sender, None, &[]);
+        drop(receiver);
+        let ingress = Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap());
+        let body = serde_json::json!({
+            "model": "qwen-worker-phases",
+            "prompt": "a",
+            "max_tokens": 2,
+            "stream": false,
+            "temperature": 0.0,
+            "top_k": 1,
+        });
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/completions")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let resp = http::generate(State(state.clone()), Extension(ingress), req).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(clamp_counts(&state), vec![0; 7]);
+    }
+
+    // 2. Post-preparation await_admission rejection (non-streaming capacity -> HTTP 503)
+    // must NOT increment flare_sampling_parameter_clamped_total.
+    {
+        let (response, incoming, state) = http_generation_request_observed(
+            "/v1/completions",
+            serde_json::json!({
+                "model": "qwen-worker-phases",
+                "prompt": "a",
+                "max_tokens": 2,
+                "stream": false,
+                "temperature": 0.0,
+                "top_k": 1,
+            }),
+            &[],
+        )
+        .await;
+        incoming[0].reject_admission(Error::admission(AdmissionError::Capacity, "full"));
+        let resp = response.await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(clamp_counts(&state), vec![0; 7]);
+    }
+
+    // 3. Admitted multi-choice request (n = 2) records each clamped parameter ONCE,
+    // and zero-limit completions (max_tokens: 0) leave counters unchanged.
+    {
+        let (response, incoming, state) = http_generation_request_observed(
+            "/v1/completions",
+            serde_json::json!({
+                "model": "qwen-worker-phases",
+                "prompt": "a",
+                "max_tokens": 2,
+                "n": 2,
+                "stream": false,
+                "temperature": 0.0,
+                "top_k": 1,
+            }),
+            &[],
+        )
+        .await;
+        for req in &incoming {
+            req.notify_admission(Ok(()));
+            req.observe_token(1, 0);
+            req.emit_token(1);
+            req.emit(GenerationEvent::Finished {
+                prompt_tokens: req.prompt.tokens.len(),
+                generated_tokens: 1,
+                reused_prompt_tokens: 0,
+                reason: "length",
+                stop_sequence: None,
+                termination: crate::output::Termination::OutputLimit,
+            });
+        }
+        let resp = response.await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(clamp_counts(&state), vec![1, 0, 1, 0, 0, 0, 0]);
+
+        // Follow-up zero-limit completion on the same server leaves counters untouched.
+        let ingress = Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap());
+        let zero_body = serde_json::json!({
+            "model": "qwen-worker-phases",
+            "prompt": "a",
+            "max_tokens": 0,
+            "stream": false,
+            "temperature": 0.0,
+            "top_k": 1,
+        });
+        let zero_req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/completions")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(zero_body.to_string()))
+            .unwrap();
+        let zero_resp = http::generate(State(state.clone()), Extension(ingress), zero_req).await;
+        assert_eq!(zero_resp.status(), StatusCode::OK);
+        assert_eq!(clamp_counts(&state), vec![1, 0, 1, 0, 0, 0, 0]);
+    }
+
+    // 4. Streaming SSE (Completions and Chat) post-enqueue reject_admission must NOT
+    // increment flare_sampling_parameter_clamped_total even though HTTP 200 headers
+    // were sent before worker admission.
+    for (path, body) in [
+        (
+            "/v1/completions",
+            serde_json::json!({
+                "model": "qwen-worker-phases",
+                "prompt": "a",
+                "max_tokens": 2,
+                "stream": true,
+                "temperature": 0.0,
+                "top_k": 1,
+            }),
+        ),
+        (
+            "/v1/chat/completions",
+            serde_json::json!({
+                "model": "qwen-worker-phases",
+                "messages": [{"role": "user", "content": "a"}],
+                "max_tokens": 2,
+                "stream": true,
+                "temperature": 0.0,
+                "top_k": 1,
+            }),
+        ),
+    ] {
+        let (response, incoming, state) =
+            http_generation_request_observed(path, body, &[]).await;
+        let resp = tokio::time::timeout(std::time::Duration::from_secs(5), response)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(clamp_counts(&state), vec![0; 7]);
+        incoming[0].reject_admission(Error::admission(AdmissionError::Capacity, "full"));
+        let _ = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+        assert_eq!(clamp_counts(&state), vec![0; 7], "path={path}");
+    }
+
+    // 5. Streaming SSE pre-admission client disconnect leaves counters at zero.
+    {
+        let (response, _incoming, state) = http_generation_request_observed(
+            "/v1/completions",
+            serde_json::json!({
+                "model": "qwen-worker-phases",
+                "prompt": "a",
+                "max_tokens": 2,
+                "stream": true,
+                "temperature": 0.0,
+                "top_k": 1,
+            }),
+            &[],
+        )
+        .await;
+        let resp = response.await.unwrap();
+        drop(resp);
+        assert_eq!(clamp_counts(&state), vec![0; 7]);
+    }
+
+    // 6. Admitted streaming SSE (multi-choice Completions n=2 and Chat) records
+    // each clamped parameter ONCE upon admission.
+    for (path, body) in [
+        (
+            "/v1/completions",
+            serde_json::json!({
+                "model": "qwen-worker-phases",
+                "prompt": "a",
+                "max_tokens": 2,
+                "n": 2,
+                "stream": true,
+                "temperature": 0.0,
+                "top_k": 1,
+            }),
+        ),
+        (
+            "/v1/chat/completions",
+            serde_json::json!({
+                "model": "qwen-worker-phases",
+                "messages": [{"role": "user", "content": "a"}],
+                "max_tokens": 2,
+                "stream": true,
+                "temperature": 0.0,
+                "top_k": 1,
+            }),
+        ),
+    ] {
+        let (response, incoming, state) =
+            http_generation_request_observed(path, body, &[]).await;
+        let resp = response.await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(clamp_counts(&state), vec![0; 7]);
+        for req in &incoming {
+            req.notify_admission(Ok(()));
+            req.observe_token(1, 0);
+            req.emit_token(1);
+            req.emit(GenerationEvent::Finished {
+                prompt_tokens: req.prompt.tokens.len(),
+                generated_tokens: 1,
+                reused_prompt_tokens: 0,
+                reason: "length",
+                stop_sequence: None,
+                termination: crate::output::Termination::OutputLimit,
+            });
+        }
+        let _ = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+        assert_eq!(clamp_counts(&state), vec![1, 0, 1, 0, 0, 0, 0], "path={path}");
+    }
 }

@@ -501,6 +501,10 @@ pub(super) async fn start_generation(
     let mut zero = vec![];
     let mut echo_chars = vec![];
     let warmup_only = protocol == Protocol::Responses && !decoded.generate;
+    let sampling_clamps = prepared
+        .first()
+        .map(|p| p.sampling_clamps)
+        .unwrap_or_default();
     for (i, p) in prepared.into_iter().enumerate() {
         configs.push(p.output);
         if decoded.request.options.prompt_logprobs.is_some() {
@@ -563,19 +567,25 @@ pub(super) async fn start_generation(
             };
         }
     };
-    if !decoded.stream
-        && let Err(e) = runtime::await_admission(&mut generation).await
-    {
-        if state.log_to_stderr {
-            log_failure(&id, "admission", &e);
+    let mut pending_clamps = if !decoded.stream {
+        if let Err(e) = runtime::await_admission(&mut generation).await {
+            if state.log_to_stderr {
+                log_failure(&id, "admission", &e);
+            }
+            let (status, body) = failure_body(&state, protocol, e);
+            return StartGenerationResult::Error {
+                status,
+                body,
+                request_id: Some(id),
+            };
         }
-        let (status, body) = failure_body(&state, protocol, e);
-        return StartGenerationResult::Error {
-            status,
-            body,
-            request_id: Some(id),
-        };
-    }
+        if !sampling_clamps.is_empty() {
+            model.metrics().sampling_clamps.record(sampling_clamps);
+        }
+        request::clamps::SamplingClamps::default()
+    } else {
+        sampling_clamps
+    };
     let enqueue_ns = generation.first().and_then(|g| g.enqueue_ns);
     let mut iter = generation.into_iter();
     let mut generations: Vec<Option<Generation>> = (0..size)
@@ -651,7 +661,15 @@ pub(super) async fn start_generation(
             // Chat has one choice and rejects streamed prompt logprobs, so no
             // output queue needs draining before the first raw token is ready.
             if let Some(generation) = generations[0].as_mut() {
-                match generation.wait_for_first_token().await {
+                let first_token = generation
+                    .wait_for_first_token_with_admission(|| {
+                        if !pending_clamps.is_empty() {
+                            state.runtime.metrics().sampling_clamps.record(pending_clamps);
+                            pending_clamps = request::clamps::SamplingClamps::default();
+                        }
+                    })
+                    .await;
+                match first_token {
                     Ok(reused_prompt_tokens) => {
                         encoder.report_cached_tokens(0, reused_prompt_tokens);
                         pending_cached.clear();
@@ -726,11 +744,26 @@ pub(super) async fn start_generation(
         let mut cursor = 0;
         while generations.iter().any(Option::is_some) {
             let (index, event) = std::future::poll_fn(|cx| {
+                if !pending_clamps.is_empty() {
+                    for generation in generations.iter_mut().flatten() {
+                        if matches!(generation.poll_admitted(cx), Poll::Ready(true)) {
+                            state.runtime.metrics().sampling_clamps.record(pending_clamps);
+                            pending_clamps = request::clamps::SamplingClamps::default();
+                            break;
+                        }
+                    }
+                }
                 for offset in 0..size {
                     let i = (cursor + offset) % size;
                     if let Some(generation) = &mut generations[i] {
                         match generation.events.poll_recv(cx) {
                             Poll::Ready(Some(event)) => {
+                                if !pending_clamps.is_empty()
+                                    && matches!(generation.poll_admitted(cx), Poll::Ready(true))
+                                {
+                                    state.runtime.metrics().sampling_clamps.record(pending_clamps);
+                                    pending_clamps = request::clamps::SamplingClamps::default();
+                                }
                                 cursor = (i + 1) % size;
                                 return Poll::Ready((i, event));
                             }

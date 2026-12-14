@@ -329,6 +329,7 @@ pub(super) struct Metrics {
     host_pool_inbound_rates: [AtomicU64; 4],
     host_inbound_waiting: AtomicU64,
     learned_draft_steps: AtomicU64,
+    pub sampling_clamps: super::request::clamps::SamplingClampCounts,
 }
 
 impl Metrics {
@@ -1058,6 +1059,7 @@ impl Metrics {
                 count.load(Ordering::Relaxed)
             );
         }
+        self.sampling_clamps.render(&mut text);
 
         crate::engram::Stats::render_all(&self.engram, &mut text);
         if let Some(worker) = self.persistent_worker_snapshot() {
@@ -2039,6 +2041,72 @@ mod tests {
             );
         }
         assert!(Format::negotiate(Some("format=yaml"), None).is_err());
+    }
+
+    #[test]
+    fn sampling_clamp_counters_render_one_series_per_parameter_per_server() {
+        use crate::server::request::clamps::{SamplingClamps, SamplingParameter};
+        let series = |text: &str, parameter: SamplingParameter| {
+            text.lines()
+                .find(|line| {
+                    line.starts_with(&format!(
+                        "flare_sampling_parameter_clamped_total{{parameter=\"{}\"}}",
+                        parameter.name()
+                    ))
+                })
+                .unwrap_or_else(|| panic!("missing {parameter:?} in scrape"))
+                .to_owned()
+        };
+        let metrics = Metrics::new(0, 0, 0, 16);
+        let fresh = metrics.render();
+        assert!(fresh.contains("# HELP flare_sampling_parameter_clamped_total "));
+        assert!(fresh.contains("\n# TYPE flare_sampling_parameter_clamped_total counter\n"));
+        for parameter in SamplingParameter::ALL {
+            assert_eq!(
+                series(&fresh, parameter),
+                format!(
+                    "flare_sampling_parameter_clamped_total{{parameter=\"{}\"}} 0",
+                    parameter.name()
+                )
+            );
+        }
+        assert_eq!(
+            fresh
+                .lines()
+                .filter(|line| line.starts_with("flare_sampling_parameter_clamped_total{"))
+                .count(),
+            SamplingParameter::ALL.len()
+        );
+
+        let mut clamps = SamplingClamps::default();
+        clamps.insert(SamplingParameter::Temperature);
+        clamps.insert(SamplingParameter::TopK);
+        metrics.sampling_clamps.record(clamps);
+        metrics.sampling_clamps.record(clamps);
+        metrics.sampling_clamps.record(SamplingClamps::default());
+        let scrape = metrics.render();
+        for (parameter, count) in [
+            (SamplingParameter::Temperature, 2),
+            (SamplingParameter::TopK, 2),
+            (SamplingParameter::TopP, 0),
+            (SamplingParameter::MinP, 0),
+            (SamplingParameter::RepetitionPenalty, 0),
+            (SamplingParameter::PresencePenalty, 0),
+            (SamplingParameter::FrequencyPenalty, 0),
+        ] {
+            assert_eq!(
+                series(&scrape, parameter),
+                format!(
+                    "flare_sampling_parameter_clamped_total{{parameter=\"{}\"}} {count}",
+                    parameter.name()
+                )
+            );
+        }
+        let other = Metrics::new(0, 0, 0, 16);
+        assert_eq!(
+            series(&other.render(), SamplingParameter::Temperature),
+            "flare_sampling_parameter_clamped_total{parameter=\"temperature\"} 0"
+        );
     }
 
     #[test]
