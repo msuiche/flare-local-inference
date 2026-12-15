@@ -190,9 +190,10 @@ pub fn read_glp(data: &[u8]) -> io::Result<GlpFile> {
         }
     }
 
-    // content_sha256 gate
+    // content_sha256 gate — use the sha2 crate (now a required dependency).
     if let Some(sha) = meta.get("glp.content_sha256") {
-        let mut hasher = sha2::Sha256::new();
+        use sha2::{Sha256, Digest};
+        let mut hasher = Sha256::new();
         for (_, values) in &directions {
             for v in values {
                 hasher.update(&v.to_le_bytes());
