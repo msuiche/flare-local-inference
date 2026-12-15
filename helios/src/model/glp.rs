@@ -134,6 +134,12 @@ pub fn read_glp(data: &[u8]) -> io::Result<GlpFile> {
     let spec_version: u32 = meta.get("glp.spec_version")
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
+    let hook = meta.get("glp.hook_point").map(|s| s.as_str());
+    if hook == Some("hc_fold_pre_engram") && spec_version < 3 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData,
+            format!("glp.hook_point=hc_fold_pre_engram requires spec_version >= 3, got {}",
+                spec_version)));
+    }
     if spec_version < 1 {
         return Err(io::Error::new(io::ErrorKind::InvalidData,
             format!("glp.spec_version={} is not implemented", spec_version)));
