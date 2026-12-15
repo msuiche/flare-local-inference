@@ -257,6 +257,15 @@ mod tests {
         data.extend_from_slice(&4u32.to_le_bytes());
         data.extend_from_slice(&3u32.to_le_bytes());
 
+        // glp.hook_point = "hc_fold_pre_engram"
+        let key = b"glp.hook_point";
+        data.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        data.extend_from_slice(key);
+        data.extend_from_slice(&8u32.to_le_bytes());
+        let val = b"hc_fold_pre_engram";
+        data.extend_from_slice(&(val.len() as u64).to_le_bytes());
+        data.extend_from_slice(val);
+
         // glp.layer_ids_zero_based = "1,2"
         let key = b"glp.layer_ids_zero_based";
         data.extend_from_slice(&(key.len() as u64).to_le_bytes());
