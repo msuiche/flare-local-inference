@@ -426,6 +426,21 @@ def test_worker_device_bytes_override_and_tuning_growth_bytes_override(monkeypat
         assert res.capacity == (1200 - 512) // 320
     assert compile_pool._default_discrete_worker_device_bytes() == compile_pool._DISCRETE_WORKER_DEVICE_BYTES
 
+    # worker_device_bytes_override also applies to >16 GiB unified-memory GPUs while keeping defaults intact.
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda dev: SimpleNamespace(is_integrated=True))
+    monkeypatch.setattr(host_memory, "device_memory_info", lambda dev: (11 << 30, 121 << 30))
+    monkeypatch.setattr(compile_pool, "device_memory_info", lambda dev: (11 << 30, 121 << 30))
+    monkeypatch.setattr(host_memory, "available_bytes", lambda: 11 << 30)
+    default_shared = compile_pool.compiler_resources("cuda:0", headroom_bytes=1 << 30, compile_workers=4)
+    assert default_shared.min_worker_bytes == (4 << 30)
+    with pytest.raises(MemoryError, match="no capacity"):
+        compile_pool.allocate_workers([default_shared], [10], ["spark"])
+    with compile_pool.worker_device_bytes_override(256 << 20):
+        tight_shared = compile_pool.compiler_resources("cuda:0", headroom_bytes=1 << 30, compile_workers=4)
+        assert tight_shared.min_worker_bytes == (2 << 30) + (256 << 20)
+        assert compile_pool.allocate_workers([tight_shared], [10], ["spark"]) == [1]
+    assert compile_pool._default_worker_device_bytes(shared=True) == compile_pool._WORKER_DEVICE_BYTES
+
 
 def test_graph_instantiation_flags_validation_merge_and_roundtrip(monkeypatch):
     class _FakeGraph:

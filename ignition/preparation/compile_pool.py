@@ -37,14 +37,20 @@ _SMALL_INTEGRATED_MIN_FORWARD_WORKER_BYTES = 256 << 20
 _DEFAULT_MAX_WORKERS = 8
 
 
-def _default_discrete_worker_device_bytes() -> int:
+def _default_worker_device_bytes(*, shared: bool) -> int:
     override = _WORKER_DEVICE_BYTES_OVERRIDE.get()
-    return _DISCRETE_WORKER_DEVICE_BYTES if override is None else override
+    if override is not None:
+        return override
+    return _WORKER_DEVICE_BYTES if shared else _DISCRETE_WORKER_DEVICE_BYTES
+
+
+def _default_discrete_worker_device_bytes() -> int:
+    return _default_worker_device_bytes(shared=False)
 
 
 @contextmanager
 def worker_device_bytes_override(nbytes: int | None):
-    """Temporarily scope the default discrete worker device-memory estimate for a forward-compile block."""
+    """Temporarily scope the default worker device-memory estimate for a forward-compile block."""
     if nbytes is not None and (type(nbytes) is not int or nbytes < 1):
         raise ValueError("worker_device_bytes_override must be None or a positive integer")
     if nbytes is None:
@@ -96,7 +102,7 @@ def compiler_resources(device, *, headroom_bytes=0, options=None, compile_worker
         min_worker_bytes = _SMALL_INTEGRATED_MIN_FORWARD_WORKER_BYTES
         headroom = max(host_memory._SMALL_INTEGRATED_HEADROOM_BYTES, headroom_bytes)
     else:
-        device_bytes = _WORKER_DEVICE_BYTES if shared else _default_discrete_worker_device_bytes()
+        device_bytes = _default_worker_device_bytes(shared=shared)
         worker_bytes = host_memory.FORWARD_WORKER_BYTES + (device_bytes if shared else 0)
         min_worker_bytes = host_memory._WORKER_BYTES + (device_bytes if shared else 0)
         headroom = max(host_memory._HEADROOM_BYTES, headroom_bytes if shared else 0)
