@@ -33,6 +33,38 @@ alongside autoregressive steps via `RequestScheduler::plan_unified`,
 Ignition captures mixed graphs only with `--mixed-prefill` for recipes declaring
 mixed capture.
 
+## Policy purity and anti-heuristic invariants
+
+Every Helios scheduling decision must follow from declared contract geometry,
+measured physical-program timings, and exact continuation/cohort valuation
+mirrored in `scripts/scheduling_sim/`. Keep `helios/src/scheduler/` free of
+ad-hoc policy heuristics:
+
+- **Physical padding dominance stays within one graph family:** `prune_padding`
+  eliminates only strictly larger padded shapes of the same graph kind performing
+  identical work. Never merge distinct graph kinds (such as `Prefill` and
+  `TerminalPrefill`) into one dominance family or scatter cross-kind exclusion
+  overrides across candidate enumeration, `service_rates`,
+  `PrefillCoverCatalog::solve_dp`, `IntervalPrefillPricer`, and fast paths.
+- **Exact parity across pricing solvers:** `PrefillCoverCatalog::solve_dp`, its
+  `all_constant` and `all_affine` fast paths, `PrefillCoverCatalog::build`,
+  `PrefillCoverCatalog::from_catalog_costs`, and `IntervalPrefillPricer` must
+  evaluate identical feasibility and dominance rules.
+- **No tokenizer or prompt-format magic constants in checkpoint selection:**
+  `helios/src/scheduler/checkpoints.rs` operates on declared token counts,
+  message boundaries, and measured split costs—never hardcoded token-count
+  cutoffs for chat-template headers or reasoning suffixes. Request-level anchor
+  intent (such as `preserve_message_anchor`) belongs at admission/frontend.
+- **Fix cost and discovery semantics at the root:** When an unmeasured shape
+  competes unfavorably with a measured shape or a pricing model misestimates a
+  regime, repair discovery or cost estimation uniformly and validate the change
+  through `scripts/scheduling_sim/` (`learning.py` screening and the 64-seed
+  validation catalog) rather than adding hard exclusion rules.
+- **Isolate lifecycle fixes from policy changes:** Structural state-machine
+  bugfixes (such as draining completions on errored requests) belong in their
+  own focused changes verified by lifecycle conformance (`verification/helios-lifecycle/check.py`),
+  never bundled with scheduling heuristics.
+
 ## Speculative graph coverage
 
 A speculative physical program declares four explicit extents: request capacity
