@@ -44,6 +44,9 @@ def _source(cls):
     return f"{path}:{line}"
 
 
+_SKIPPED_PRIMITIVES = (str, bytes, bytearray, memoryview, int, float, bool, type, ModuleType)
+
+
 def owner_claims(prepared):
     """Walk retained fields and function closures, never properties or module globals.
 
@@ -53,25 +56,52 @@ def owner_claims(prepared):
     """
     import torch
     from .aot import BoundForward
+    from .core_storage import CoreStorage
     from .scratch import GraphBufferPool, ScratchArena
 
+    skipped_runtime = (torch.cuda.CUDAGraph, torch.cuda.Stream, torch.cuda.Event, torch.cuda.MemPool)
     seen, covered, result = set(), [], []
+    session = getattr(prepared, "session", None)
     pending = deque()
 
-    def enqueue(entries):
-        for value, path, source in entries:
-            if id(value) in seen or value is None or isinstance(value, (str, bytes, int, float, bool, type, ModuleType)):
-                continue
-            seen.add(id(value))
-            pending.append((value, path, source))
+    def skip(value):
+        return value is None or isinstance(value, _SKIPPED_PRIMITIVES) or isinstance(value, skipped_runtime) or id(value) in seen
 
-    enqueue((value, f"resources[{index}]", "") for index, value in enumerate(prepared.resources))
-    enqueue(((prepared.buffers, "buffers", ""),))
+    def push(value, path, source):
+        seen.add(id(value))
+        pending.append((value, path, source))
+
+    def enqueue_one(value, path, source):
+        if not skip(value):
+            push(value, path, source)
+
+    for index, value in enumerate(prepared.resources):
+        if not skip(value):
+            push(value, f"resources[{index}]", "")
+    enqueue_one(prepared.buffers, "buffers", "")
     while pending:
         value, path, source = pending.popleft()
+        if session is not None and value is session:
+            # Tuning sessions retain reports and plans; only the operator scratch arena owns device storage.
+            cls = type(value)
+            enqueue_one(
+                getattr(value, "_scratch_arena", None),
+                f"{path}<{cls.__name__}>._scratch_arena",
+                _source(cls) or source,
+            )
+            continue
+        if isinstance(value, CoreStorage):
+            # CoreStorage mappings, arenas, and pools are inventoried directly by collect_inventory();
+            # forward only retained runtime tensor owners not otherwise claimed there.
+            cls = type(value)
+            owner_source = _source(cls) or source
+            owner_path = f"{path}<{cls.__name__}>"
+            enqueue_one(getattr(value, "_device_constant_scope", None), f"{owner_path}._device_constant_scope", owner_source)
+            enqueue_one(getattr(value, "transports", None), f"{owner_path}.transports", owner_source)
+            continue
         if isinstance(value, BoundForward):
             # Runtime operands belong to the bound owner; compiler IR and guards describe them again.
-            enqueue(((value.owner, f"{path}.owner", source),))
+            enqueue_one(value.owner, f"{path}.owner", source)
             continue
         if isinstance(value, torch.Tensor):
             if (value.device.type == "cuda" and value.device.index == prepared.device
@@ -101,22 +131,29 @@ def owner_claims(prepared):
                           for t in tensors if t.nbytes)
             continue
         if isinstance(value, Mapping):
-            enqueue((child, f"{path}[{key!r}]", source) for key, child in value.items())
+            for key, child in value.items():
+                if not skip(child):
+                    push(child, f"{path}[{key!r}]", source)
         elif isinstance(value, (tuple, list)):
-            enqueue((child, f"{path}[{index}]", source) for index, child in enumerate(value))
+            for index, child in enumerate(value):
+                if not skip(child):
+                    push(child, f"{path}[{index}]", source)
         elif isinstance(value, MethodType):
-            enqueue(((value.__self__, path, source),))
+            enqueue_one(value.__self__, path, source)
         elif isinstance(value, FunctionType):
             source = f"{value.__code__.co_filename}:{value.__code__.co_firstlineno}"
-            enqueue((child, f"{path}.defaults[{index}]", source)
-                    for index, child in enumerate(value.__defaults__ or ()))
-            enqueue(((value.__kwdefaults__, f"{path}.defaults", source),))
+            for index, child in enumerate(value.__defaults__ or ()):
+                if not skip(child):
+                    push(child, f"{path}.defaults[{index}]", source)
+            if not skip(value.__kwdefaults__):
+                push(value.__kwdefaults__, f"{path}.defaults", source)
             for name, cell in zip(value.__code__.co_freevars, value.__closure__ or ()):
                 try:
                     child = cell.cell_contents
                 except ValueError:
                     continue
-                enqueue(((child, f"{path}.{name}", source),))
+                if not skip(child):
+                    push(child, f"{path}.{name}", source)
         else:
             cls = type(value)
             source = _source(cls) or source
@@ -125,7 +162,9 @@ def owner_claims(prepared):
                 children = ((f.name, getattr(value, f.name)) for f in fields(value))
             else:
                 children = vars(value).items() if hasattr(value, "__dict__") else ()
-            enqueue((child, f"{path}.{name}", source) for name, child in children)
+            for name, child in children:
+                if not skip(child):
+                    push(child, f"{path}.{name}", source)
     return result
 
 
@@ -175,7 +214,34 @@ def _size(ranges):
     return sum(end - start for start, end in merge_ranges(ranges))
 
 
-def collect_inventory(prepared, storage, core, *, external=()):
+def summarize_cuda_segments(segments, *, device, graph_pool_id):
+    """Collapse raw `torch.cuda.memory_snapshot()` segments into merged physical/pool/slack ranges."""
+    graph_pool_id = tuple(graph_pool_id)
+    segment_spans = []
+    graph_pool_spans = []
+    slack_spans = []
+    for segment in segments:
+        if segment.get("device") != device:
+            continue
+        segment_spans.append((segment["address"], segment["address"] + segment["total_size"]))
+        is_graph_pool = tuple(segment.get("segment_pool_id", ())) == graph_pool_id
+        for block in segment.get("blocks", ()):
+            start, size = block["address"], block["size"]
+            if is_graph_pool:
+                graph_pool_spans.append((start, start + size))
+                # Capture pools can retain graph-live blocks marked inactive by PyTorch.
+                continue
+            live = 0 if block["state"] == "inactive" else block["requested_size"]
+            if live < size:
+                slack_spans.append((start + live, start + size))
+    return (
+        merge_ranges(segment_spans),
+        merge_ranges(graph_pool_spans),
+        merge_ranges(slack_spans),
+    )
+
+
+def collect_inventory(prepared, storage, core, *, external=(), segment_summary=None):
     """Join Heliopause's physical snapshot to the graph-reachable core and its owners.
 
     This is a preparation snapshot, not a prediction of serving cache size or
@@ -195,19 +261,19 @@ def collect_inventory(prepared, storage, core, *, external=()):
     for name, tensor in prepared.buffers.items():
         claims.extend(Claim(start, end, "Graph I/O / persistent state", f"buffers[{name!r}]", priority=40)
                       for start, end in tensor_ranges(tensor))
-    segments = [s for s in torch.cuda.memory_snapshot(include_traces=False) if s["device"] == storage.device]
-    for segment in segments:
-        graph_pool = tuple(segment["segment_pool_id"]) == tuple(storage.graph_pool.id)
-        for block in segment["blocks"]:
-            start, size = block["address"], block["size"]
-            if graph_pool:
-                claims.append(Claim(start, start + size, "Graph capture pool", "shared CUDA graph pool",
-                                    "ignition/preparation/capture.py", 70))
-                # Capture pools can retain graph-live blocks marked inactive by PyTorch.
-                continue
-            live = 0 if block["state"] == "inactive" else block["requested_size"]
-            if live < size:
-                claims.append(Claim(start + live, start + size, "Allocator slack", "inactive blocks / alignment", priority=100))
+    if segment_summary is None:
+        segment_spans, graph_pool_spans, slack_spans = summarize_cuda_segments(
+            torch.cuda.memory_snapshot(include_traces=False),
+            device=storage.device,
+            graph_pool_id=storage.graph_pool.id,
+        )
+    else:
+        segment_spans, graph_pool_spans, slack_spans = segment_summary
+    for start, end in graph_pool_spans:
+        claims.append(Claim(start, end, "Graph capture pool", "shared CUDA graph pool",
+                            "ignition/preparation/capture.py", 70))
+    for start, end in slack_spans:
+        claims.append(Claim(start, end, "Allocator slack", "inactive blocks / alignment", priority=100))
     dynamic = {region.address: region for region in storage.dynamic_regions}
     persistent = tuple(getattr(storage, "persistent_regions", ()))
     arenas = getattr(storage, "_persistent_arenas", None)
@@ -238,7 +304,7 @@ def collect_inventory(prepared, storage, core, *, external=()):
     physical = merge_ranges([
         *((address, address + size) for address, size in native["mappings"]),
         *((address, address + size) for address, size in external),
-        *((s["address"], s["address"] + s["total_size"]) for s in segments),
+        *segment_spans,
         *cache, *globals,
         *((region.address, region.address + region.nbytes) for region in persistent if region.nbytes),
     ])

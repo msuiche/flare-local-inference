@@ -465,7 +465,8 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
     from .tensor_metadata import live_metadata
     from .core_snapshot import _OPTIONS
     from .rebuild_manifest import rebuild_weights_metadata, weight_payload_request
-    from .memory_inventory import collect_inventory, print_inventory
+    from .host_memory import release_unused
+    from .memory_inventory import collect_inventory, print_inventory, summarize_cuda_segments
 
     if storage.error is not None:
         raise RuntimeError("native core allocator failed") from storage.error
@@ -484,13 +485,24 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
     # underflow when pool_id[1] > 256) and mark live cuBLAS workspace scratch initialize="zero".
     import torch
 
+    # Collect unreachable cycles before the single allocator snapshot so zero_ranges,
+    # inactive ranges, and segment_summary observe the same live PyTorch segments.
+    release_unused()
+    snapshot = torch.cuda.memory_snapshot(include_traces=False)
     zero_ranges.extend(
         (segment["address"], segment["total_size"])
-        for segment in torch.cuda.memory_snapshot(include_traces=False)
+        for segment in snapshot
         if segment.get("device") == storage.device
         and tuple(segment.get("segment_pool_id", ())) in zero_pool_ids
     )
-    inactive = storage.unused_ranges()
+    segment_summary = summarize_cuda_segments(
+        snapshot,
+        device=storage.device,
+        graph_pool_id=storage.graph_pool.id,
+    )
+    inactive = storage.unused_ranges(snapshot=snapshot)
+    del snapshot
+    release_unused()
     zero_ranges.extend((start, end - start) for start, end in inactive)
     transports = [runtime.native_description() for runtime in storage.transports]
     for runtime in storage.transports:
@@ -596,7 +608,27 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
     core = RuntimeCore(allocations=allocations, modules={}, kernels=(), owners=(prepared, storage, images))
     core.source_path = Path(path)
     core._capture(request, core.owners, images.native)
-    core.memory_inventory = collect_inventory(prepared, storage, core, external=core.external)
+    del (
+        request,
+        numeric,
+        parameter_layouts,
+        zero_ranges,
+        allocations,
+        numeric_bounds,
+        execution_manifest,
+        server,
+        transports,
+        inactive,
+        extra_modules,
+    )
+    release_unused()
+    core.memory_inventory = collect_inventory(
+        prepared,
+        storage,
+        core,
+        external=core.external,
+        segment_summary=segment_summary,
+    )
     if publisher is not None:
         print_inventory([core.memory_inventory], console=getattr(progress, "console", None))
     return core

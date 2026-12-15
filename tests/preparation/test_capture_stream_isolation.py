@@ -503,7 +503,7 @@ def test_record_export_graph_and_export_zero_ranges_include_cublas_workspace_poo
         graph_pool=graph_pool,
         _cublas_workspace_pool=ws_pool,
         dynamic_regions=(),
-        unused_ranges=lambda: [(0x208000, 0x230000)],
+        unused_ranges=lambda *, snapshot=None: [(0x208000, 0x230000)],
         transports=(),
         mappings={},
         peer_storage=None,

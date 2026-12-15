@@ -171,7 +171,7 @@ def test_device_allocate_sets_pin_in_device_and_runtime_core_serializes_sizing(m
         EXTERNAL_FLOOR=core_storage.EXTERNAL_FLOOR,
         dynamic_regions=core_storage.dynamic_regions,
         graph_pool=SimpleNamespace(id=(0, 0)),
-        unused_ranges=lambda: [],
+        unused_ranges=lambda *, snapshot=None: [],
         transports=[],
         mappings={},
         peer_storage=None,

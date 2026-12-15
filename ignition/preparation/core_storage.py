@@ -507,16 +507,17 @@ class CoreStorage:
         self._weight_arenas.append(arena)
         return arena
 
-    def unused_ranges(self):
+    def unused_ranges(self, *, snapshot=None):
         """Exclude free blocks and allocator padding from retained preparation pools."""
         import torch
 
         ranges = [span for arena in self._weight_arenas for span in arena.inactive_ranges()]
-        for segment in torch.cuda.memory_snapshot(include_traces=False):
-            if (segment["device"] != self.device
-                    or tuple(segment["segment_pool_id"]) not in self._preparation_pools):
+        segments = torch.cuda.memory_snapshot(include_traces=False) if snapshot is None else snapshot
+        for segment in segments:
+            if (segment.get("device") != self.device
+                    or tuple(segment.get("segment_pool_id", ())) not in self._preparation_pools):
                 continue
-            for block in segment["blocks"]:
+            for block in segment.get("blocks", ()):
                 live = 0 if block["state"] == "inactive" else block["requested_size"]
                 if live < block["size"]:
                     ranges.append((block["address"] + live, block["address"] + block["size"]))
