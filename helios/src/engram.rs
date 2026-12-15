@@ -1966,12 +1966,136 @@ pub(crate) struct Shared {
     stats: Arc<Stats>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DeferredRowCache {
+    budget_bytes: usize,
+    max_rows: usize,
+}
+
 /// CPU/NVMe-loaded Engram table readers prior to binding CUDA staging memory and worker threads.
 /// Loading readers has zero CUDA driver interaction and can safely overlap with GPU weight loading.
 pub(crate) struct PreparedReaders {
     index: Arc<Index>,
     readers: Vec<reader::Reader>,
     stats: Arc<Stats>,
+    deferred_caches: Vec<Option<DeferredRowCache>>,
+}
+
+/// Run indexed tasks in parallel scoped threads, returning outputs in index order and
+/// propagating the first error (cancelling siblings when `cancel` is provided) or panic.
+pub(crate) fn run_scoped_indexed<T: Send>(
+    prefix: &str,
+    label: &str,
+    cancel: Option<&AtomicBool>,
+    tasks: Vec<(usize, Box<dyn FnOnce() -> Result<T> + Send + '_>)>,
+) -> Result<Vec<(usize, T)>> {
+    std::thread::scope(|scope| -> Result<Vec<(usize, T)>> {
+        let mut handles = Vec::with_capacity(tasks.len());
+        for (idx, work) in tasks {
+            let handle = std::thread::Builder::new()
+                .name(format!("{prefix}-{idx}"))
+                .spawn_scoped(scope, work)
+                .map_err(|e| format!("start {label}: {e}"))?;
+            handles.push((idx, handle));
+        }
+        let mut out = Vec::with_capacity(handles.len());
+        let mut first_err: Option<Error> = None;
+        for (idx, handle) in handles {
+            match handle.join() {
+                Ok(Ok(value)) => out.push((idx, value)),
+                Ok(Err(err)) => {
+                    if let Some(flag) = cancel {
+                        flag.store(true, Ordering::Release);
+                    }
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+                Err(_) => {
+                    if let Some(flag) = cancel {
+                        flag.store(true, Ordering::Release);
+                    }
+                    if first_err.is_none() {
+                        first_err = Some(format!("{label} panicked").into());
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(out)
+    })
+}
+
+impl PreparedReaders {
+    /// True when at least one table still holds a deferred disk row cache awaiting allocation.
+    pub(crate) fn has_deferred_caches(&self) -> bool {
+        self.deferred_caches.iter().any(Option::is_some)
+    }
+
+    /// Allocate and pre-fault any deferred disk row caches. Consumes `self` by value so a
+    /// partial allocation failure cannot leave an invalidated instance behind for retry.
+    pub(crate) fn materialize_deferred_caches(mut self) -> Result<Self> {
+        let deferred_count = self.deferred_caches.iter().filter(|d| d.is_some()).count();
+        if deferred_count == 0 {
+            return Ok(self);
+        }
+        let readers = std::mem::take(&mut self.readers);
+        let deferred = std::mem::take(&mut self.deferred_caches);
+        let index = &self.index;
+        let materialized = if deferred_count > 1 {
+            let mut slots: Vec<Option<reader::Reader>> =
+                (0..readers.len()).map(|_| None).collect();
+            let mut tasks: Vec<(usize, Box<dyn FnOnce() -> Result<reader::Reader> + Send + '_>)> =
+                Vec::with_capacity(deferred_count);
+            for (table_idx, ((table, reader), cache)) in index
+                .tables
+                .iter()
+                .zip(readers)
+                .zip(deferred)
+                .enumerate()
+            {
+                if let Some(cache) = cache {
+                    tasks.push((
+                        table_idx,
+                        Box::new(move || {
+                            reader.into_cached(&table.planes, cache.budget_bytes, cache.max_rows)
+                        }),
+                    ));
+                } else {
+                    slots[table_idx] = Some(reader);
+                }
+            }
+            for (table_idx, reader) in run_scoped_indexed(
+                "flare-engram-cache",
+                "Engram row-cache allocator",
+                None,
+                tasks,
+            )? {
+                slots[table_idx] = Some(reader);
+            }
+            slots
+                .into_iter()
+                .map(|slot| slot.expect("every table reader slot populated"))
+                .collect()
+        } else {
+            index
+                .tables
+                .iter()
+                .zip(readers)
+                .zip(deferred)
+                .map(|((table, reader), cache)| match cache {
+                    Some(cache) => {
+                        reader.into_cached(&table.planes, cache.budget_bytes, cache.max_rows)
+                    }
+                    None => Ok(reader),
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
+        self.readers = materialized;
+        Ok(self)
+    }
 }
 
 impl Shared {
@@ -1993,6 +2117,7 @@ impl Shared {
         max_tokens: usize,
         storage: Storage,
         cache_bytes: u64,
+        defer_row_cache: bool,
         workers: usize,
         gather_threads: usize,
         resident_scales: bool,
@@ -2016,94 +2141,81 @@ impl Shared {
             .sum::<u128>()
             .max(1);
         let table_readers = (load_readers / index.tables.len().max(1)).max(1);
+        let mut table_plans = Vec::with_capacity(index.tables.len());
+        let mut deferred_caches = Vec::with_capacity(index.tables.len());
+        for table in &index.tables {
+            let bytes = table.planes.total_nbytes();
+            let budget_bytes = if ram {
+                0
+            } else {
+                usize::try_from(cache_bytes as u128 * bytes / total_bytes)
+                    .map_err(|_| "embedding row cache exceeds host address range")?
+            };
+            let rows = max_tokens
+                .checked_mul(table.heads)
+                .ok_or("embedding row capacity exceeds host range")?;
+            let (row_cache, deferred) = if budget_bytes == 0 {
+                (reader::RowCacheInit::Disabled, None)
+            } else if defer_row_cache {
+                (
+                    reader::RowCacheInit::Deferred,
+                    Some(DeferredRowCache {
+                        budget_bytes,
+                        max_rows: rows,
+                    }),
+                )
+            } else {
+                (reader::RowCacheInit::Immediate(budget_bytes), None)
+            };
+            table_plans.push((row_cache, rows));
+            deferred_caches.push(deferred);
+        }
         let readers = if index.tables.len() > 1 {
-            std::thread::scope(|scope| -> Result<Vec<_>> {
-                let mut handles = Vec::with_capacity(index.tables.len());
-                for (table_idx, table) in index.tables.iter().enumerate() {
-                    let bytes = table.planes.total_nbytes();
-                    let budget_bytes = if ram {
-                        0
-                    } else {
-                        usize::try_from(cache_bytes as u128 * bytes / total_bytes)
-                            .map_err(|_| "embedding row cache exceeds host address range")?
-                    };
-                    let rows = max_tokens
-                        .checked_mul(table.heads)
-                        .ok_or("embedding row capacity exceeds host range")?;
+            let tasks = index
+                .tables
+                .iter()
+                .zip(&table_plans)
+                .enumerate()
+                .map(|(table_idx, (table, &(row_cache, rows)))| {
                     let stats = stats.clone();
-                    handles.push(
-                        std::thread::Builder::new()
-                            .name(format!("flare-engram-table-{table_idx}"))
-                            .spawn_scoped(scope, move || {
-                                reader::Reader::from_files_with_progress_cancel(
-                                    files,
-                                    &table.planes,
-                                    ram,
-                                    budget_bytes,
-                                    rows,
-                                    stats,
-                                    workers,
-                                    resident_scales && !ram,
-                                    thp,
-                                    table_readers,
-                                    budget,
-                                    progress_phase,
-                                    progress_bytes,
-                                    cancel,
-                                )
-                                .map(|reader| reader.with_gather_threads(gather_threads))
-                            })
-                            .map_err(|e| format!("start Engram table loader: {e}"))?,
-                    );
-                }
-                let mut readers = Vec::with_capacity(handles.len());
-                let mut first_err: Option<Error> = None;
-                for handle in handles {
-                    match handle.join() {
-                        Ok(Ok(reader)) => readers.push(reader),
-                        Ok(Err(err)) => {
-                            if let Some(c) = cancel {
-                                c.store(true, Ordering::Release);
-                            }
-                            if first_err.is_none() {
-                                first_err = Some(err);
-                            }
-                        }
-                        Err(_) => {
-                            if let Some(c) = cancel {
-                                c.store(true, Ordering::Release);
-                            }
-                            if first_err.is_none() {
-                                first_err = Some("Engram table loader panicked".into());
-                            }
-                        }
-                    }
-                }
-                if let Some(err) = first_err {
-                    return Err(err);
-                }
-                Ok(readers)
-            })?
+                    let work: Box<dyn FnOnce() -> Result<reader::Reader> + Send + '_> =
+                        Box::new(move || {
+                            reader::Reader::from_files_with_progress_cancel(
+                                files,
+                                &table.planes,
+                                ram,
+                                row_cache,
+                                rows,
+                                stats,
+                                workers,
+                                resident_scales && !ram,
+                                thp,
+                                table_readers,
+                                budget,
+                                progress_phase,
+                                progress_bytes,
+                                cancel,
+                            )
+                            .map(|reader| reader.with_gather_threads(gather_threads))
+                        });
+                    (table_idx, work)
+                })
+                .collect();
+            run_scoped_indexed("flare-engram-table", "Engram table loader", cancel, tasks)?
+                .into_iter()
+                .map(|(_, reader)| reader)
+                .collect()
         } else {
             index
                 .tables
                 .iter()
-                .map(|table| {
-                    let bytes = table.planes.total_nbytes();
-                    let budget_bytes = if ram {
-                        0
-                    } else {
-                        usize::try_from(cache_bytes as u128 * bytes / total_bytes)
-                            .map_err(|_| "embedding row cache exceeds host address range")?
-                    };
-                    let rows = max_tokens
-                        .checked_mul(table.heads)
-                        .ok_or("embedding row capacity exceeds host range")?;
+                .zip(&table_plans)
+                .map(|(table, &(row_cache, rows))| {
                     reader::Reader::from_files_with_progress_cancel(
                         files,
                         &table.planes,
                         ram,
-                        budget_bytes,
+                        row_cache,
                         rows,
                         stats.clone(),
                         workers,
@@ -2123,6 +2235,7 @@ impl Shared {
             index,
             readers,
             stats,
+            deferred_caches,
         })
     }
 
@@ -2136,6 +2249,7 @@ impl Shared {
         pin_cpu_base: Option<usize>,
         prefetch: bool,
     ) -> Result<Arc<Self>> {
+        let prepared = prepared.materialize_deferred_caches()?;
         Self::with_readers(
             prepared.index,
             prepared.readers,
@@ -2172,6 +2286,7 @@ impl Shared {
             max_tokens,
             storage,
             cache_bytes,
+            false,
             workers,
             default_gather_threads(),
             resident_scales,
@@ -4757,6 +4872,7 @@ mod tests {
                         16,
                         Storage::Ram,
                         0,
+                        false,
                         1,
                         2,
                         false,
@@ -5242,5 +5358,208 @@ mod tests {
         assert!(stats.gather_disk_ns.load(Ordering::Relaxed) > 0);
         assert_eq!(stats.gather_ram_ns.load(Ordering::Relaxed), 0);
         assert_eq!(stats.gather_cache_ns.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn deferred_row_cache_loads_scales_before_materialization_and_serves_cached_gathers() {
+        let rows = 64usize;
+        let w_row = 64usize;
+        let s_row = 16usize;
+        let row_bytes = w_row + s_row;
+        let w_total = rows * w_row;
+        let s_total = rows * s_row;
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-deferred-cache-{}.bin",
+            std::process::id()
+        ));
+        let _cleanup = TempFile(path.clone());
+        let mut data = vec![0u8; w_total + s_total];
+        for r in 0..rows {
+            for b in 0..w_row {
+                data[r * w_row + b] = ((r * 31 + b + 3) & 0xff) as u8;
+            }
+            for b in 0..s_row {
+                data[w_total + r * s_row + b] = ((r * 17 + b + 11) & 0xff) as u8;
+            }
+        }
+        std::fs::write(&path, &data).unwrap();
+        let file = Arc::new(crate::os::direct_file(&path, false).unwrap());
+        let planes = Planes::two(
+            Plane::single(0, 0, w_total, w_row),
+            Plane::single(0, w_total as u64, s_total, s_row),
+        );
+        let mk_index = || Index {
+            tables: (0..2)
+                .map(|i| Table {
+                    layer: i as u32,
+                    planes: planes.clone(),
+                    partition: None,
+                    heads: 2,
+                    per_rank: false,
+                    weights: format!("w{i}"),
+                    scales: Some(format!("s{i}")),
+                    hashes: format!("h{i}"),
+                    event: format!("e{i}"),
+                    request: None,
+                    prefetch: None,
+                })
+                .collect(),
+        };
+        let cache_budget = 256 * 1024u64;
+        let immediate = Shared::load_readers_with_progress_cancel(
+            mk_index(),
+            std::slice::from_ref(&file),
+            8,
+            Storage::Disk,
+            cache_budget,
+            false,
+            1,
+            2,
+            true,
+            ThpAdvice::Default,
+            2,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let expected_capacity = immediate.stats.capacity_rows.load(Ordering::Relaxed);
+        let expected_cache_bytes = immediate.stats.cache_bytes.load(Ordering::Relaxed);
+        assert!(expected_capacity > 0);
+        assert!(expected_cache_bytes > 0);
+
+        let deferred = Shared::load_readers_with_progress_cancel(
+            mk_index(),
+            std::slice::from_ref(&file),
+            8,
+            Storage::Disk,
+            cache_budget,
+            true,
+            1,
+            2,
+            true,
+            ThpAdvice::Default,
+            2,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        // Resident scales are loaded before cache sizing, while RowCache allocation is deferred.
+        let expected_resident_scales =
+            (2 * planes.scales.as_ref().unwrap().resident_bytes().unwrap()) as u64;
+        assert_eq!(
+            deferred.stats.resident_scale_bytes.load(Ordering::Relaxed),
+            expected_resident_scales
+        );
+        assert_eq!(
+            deferred.stats.resident_scale_bytes.load(Ordering::Relaxed),
+            immediate.stats.resident_scale_bytes.load(Ordering::Relaxed)
+        );
+        assert_eq!(deferred.stats.capacity_rows.load(Ordering::Relaxed), 0);
+        assert_eq!(deferred.stats.cache_bytes.load(Ordering::Relaxed), 0);
+
+        assert!(deferred.has_deferred_caches());
+        let deferred = deferred.materialize_deferred_caches().unwrap();
+        assert!(!deferred.has_deferred_caches());
+        assert_eq!(
+            deferred.stats.capacity_rows.load(Ordering::Relaxed),
+            expected_capacity
+        );
+        assert_eq!(
+            deferred.stats.cache_bytes.load(Ordering::Relaxed),
+            expected_cache_bytes
+        );
+        // Repeated materialization is a no-op.
+        let mut deferred = deferred.materialize_deferred_caches().unwrap();
+        assert_eq!(
+            deferred.stats.capacity_rows.load(Ordering::Relaxed),
+            expected_capacity
+        );
+        assert_eq!(
+            deferred.stats.cache_bytes.load(Ordering::Relaxed),
+            expected_cache_bytes
+        );
+
+        // Verify both materialized tables serve misses from disk and subsequent hits from cache.
+        let ids = [3i64, 19, 42, 3];
+        let mut expected = vec![0u8; ids.len() * row_bytes];
+        for (slot, &id) in ids.iter().enumerate() {
+            let row = id as usize;
+            expected[slot * w_row..(slot + 1) * w_row]
+                .copy_from_slice(&data[row * w_row..(row + 1) * w_row]);
+            expected[ids.len() * w_row + slot * s_row..ids.len() * w_row + (slot + 1) * s_row]
+                .copy_from_slice(&data[w_total + row * s_row..w_total + (row + 1) * s_row]);
+        }
+        for reader in &mut deferred.readers {
+            let mut out = vec![0u8; ids.len() * row_bytes];
+            assert!(reader.gather_into_output(&planes, &ids, &mut out).unwrap());
+            assert_eq!(out, expected);
+            reader.commit_misses();
+
+            out.fill(0);
+            assert!(!reader.gather_into_output(&planes, &ids, &mut out).unwrap());
+            assert_eq!(out, expected);
+        }
+        assert_eq!(deferred.stats.gathers_disk.load(Ordering::Relaxed), 2);
+        assert_eq!(deferred.stats.gathers_cache.load(Ordering::Relaxed), 2);
+        assert_eq!(deferred.stats.misses.load(Ordering::Relaxed), 6);
+        assert_eq!(deferred.stats.hits.load(Ordering::Relaxed), 6);
+    }
+
+    #[test]
+    fn into_cached_rejects_ram_already_cached_and_zero_budget_readers() {
+        let rows = 32usize;
+        let row_bytes = 64usize;
+        let total = rows * row_bytes;
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-into-cached-errors-{}.bin",
+            std::process::id()
+        ));
+        let _cleanup = TempFile(path.clone());
+        std::fs::write(&path, vec![0x5au8; total]).unwrap();
+        let file = Arc::new(crate::os::direct_file(&path, false).unwrap());
+        let planes = Planes::single(Plane::single(0, 0, total, row_bytes));
+
+        let ram_reader = reader::Reader::from_files(
+            std::slice::from_ref(&file),
+            &planes,
+            true,
+            0,
+            8,
+            Arc::new(Stats::default()),
+            1,
+            false,
+        )
+        .unwrap();
+        assert!(ram_reader.into_cached(&planes, 64 * 1024, 8).is_err());
+
+        let cached_reader = reader::Reader::from_files(
+            std::slice::from_ref(&file),
+            &planes,
+            false,
+            64 * 1024,
+            8,
+            Arc::new(Stats::default()),
+            1,
+            false,
+        )
+        .unwrap();
+        assert!(cached_reader.into_cached(&planes, 64 * 1024, 8).is_err());
+
+        let disk_reader = reader::Reader::from_files(
+            std::slice::from_ref(&file),
+            &planes,
+            false,
+            0,
+            8,
+            Arc::new(Stats::default()),
+            1,
+            false,
+        )
+        .unwrap();
+        assert!(disk_reader.into_cached(&planes, 0, 8).is_err());
     }
 }

@@ -433,6 +433,55 @@ pub(super) fn append_integrated_meminfo(
     }
 }
 
+/// Minimum swapped process memory (`VmSwap`) that triggers a startup warning when
+/// the process holds a nonzero Engram row cache.
+#[cfg(any(target_os = "linux", test))]
+pub(super) const ENGRAM_SWAP_WARN_THRESHOLD: u64 = 1 << 20;
+
+/// Parse `VmSwap:` from Linux `/proc/<pid>/status` into bytes.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn parse_proc_status_vm_swap(status: &str) -> Option<u64> {
+    for line in status.lines() {
+        let mut fields = line.split_whitespace();
+        if fields.next() != Some("VmSwap:") {
+            continue;
+        }
+        let kib = fields.next()?.parse::<u64>().ok()?;
+        if fields.next()? != "kB" || fields.next().is_some() {
+            return None;
+        }
+        return kib.checked_mul(1024);
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn read_process_vm_swap() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    parse_proc_status_vm_swap(&status)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn engram_swap_warning(
+    vm_swap_bytes: u64,
+    cache_bytes: u64,
+    integrated: bool,
+) -> Option<String> {
+    if cache_bytes == 0 || vm_swap_bytes < ENGRAM_SWAP_WARN_THRESHOLD {
+        return None;
+    }
+    let swap_mib = vm_swap_bytes as f64 / (1u64 << 20) as f64;
+    let cache_mib = cache_bytes as f64 / (1u64 << 20) as f64;
+    let hint = if integrated {
+        "lower --embedding-table-cache-size or raise --memory-limit reserve"
+    } else {
+        "lower --embedding-table-cache-size"
+    };
+    Some(format!(
+        "warning: {swap_mib:.0} MiB of process memory was swapped to disk while holding a {cache_mib:.0} MiB embedding row cache; row-cache lookups may stall on swap-in ({hint})",
+    ))
+}
+
 /// Enrich a CUDA context-creation OOM error on a Linux integrated GPU with `/proc/meminfo`
 /// details when the caller supplies `Some(meminfo)`.
 #[cfg(any(target_os = "linux", test))]
@@ -1807,6 +1856,71 @@ pub(super) struct EngramHostPlan {
     pub(super) total_bytes: u64,
 }
 
+/// Host memory planned for Engram embedding tables at cache-sizing time, split
+/// between bytes already resident before `Plan cache` and bytes deferred until
+/// after GPU cache and async-transfer allocations complete.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct EmbeddingHostMemory {
+    pub(super) loaded: u64,
+    pub(super) deferred: u64,
+}
+
+impl EmbeddingHostMemory {
+    pub(super) fn total(self) -> u64 {
+        self.loaded.saturating_add(self.deferred)
+    }
+}
+
+/// Decide whether disk-backed Engram row-cache allocation should wait until
+/// after GPU cache and async-transfer allocations complete.
+///
+/// On unified-memory GPUs where CPU and GPU share one physical DRAM pool,
+/// pre-faulting an anonymous `RowCache` before `Allocate cache` (`cuMemAlloc`)
+/// lowers `MemFree` ahead of unswappable GPU allocations and exposes the cache
+/// to Linux direct-reclaim swap-out.
+pub(super) fn should_defer_engram_row_cache(
+    has_tables: bool,
+    any_integrated: bool,
+    storage: crate::engram::Storage,
+    cache_bytes: u64,
+) -> bool {
+    has_tables && any_integrated && storage == crate::engram::Storage::Disk && cache_bytes != 0
+}
+
+/// Resolve the integrated-GPU `loaded` footprint and `future` reservation when
+/// `embedding` may defer part of its host allocation until after cache sizing.
+pub(super) fn integrated_cache_accounting(
+    cores_fixed: u64,
+    observed_drop: u64,
+    other_future: u64,
+    embedding: EmbeddingHostMemory,
+) -> Result<(u64, u64)> {
+    let fixed = cores_fixed
+        .checked_add(embedding.loaded)
+        .ok_or_else(|| invalid("resident host memory overflows the shared budget"))?;
+    let loaded = fixed.max(observed_drop);
+    let future = other_future
+        .checked_add(embedding.deferred)
+        .ok_or_else(|| invalid("deferred host memory overflows the shared budget"))?;
+    Ok((loaded, future))
+}
+
+impl EngramHostPlan {
+    pub(super) fn host_memory(&self, defer_row_cache: bool) -> EmbeddingHostMemory {
+        if defer_row_cache {
+            EmbeddingHostMemory {
+                loaded: self.resident_bytes,
+                deferred: self.total_bytes.saturating_sub(self.resident_bytes),
+            }
+        } else {
+            EmbeddingHostMemory {
+                loaded: self.total_bytes,
+                deferred: 0,
+            }
+        }
+    }
+}
+
 /// Compute total host memory required by Engram embedding tables on one host under `options`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn plan_engram_host_memory(
@@ -2714,7 +2828,7 @@ impl NativeModel {
         agree: &mut dyn super::model::CacheAgreement,
         options: &LoadOptions,
         initial: &[MemorySnapshot],
-        embedding_host_bytes: u64,
+        embedding_memory: EmbeddingHostMemory,
     ) -> Result<CacheSizing> {
         let probe = matches!(mode, CacheSizingMode::Probe { .. });
         let automatic = options.max_concurrency.is_none() && active > 1;
@@ -2792,7 +2906,7 @@ impl NativeModel {
         }
         let integrated = self.ranks.iter().filter(|rank| rank.integrated).count() as u64;
         let integrated_state = (integrated > 0)
-            .then(|| -> Result<(MemorySnapshot, u64)> {
+            .then(|| -> Result<(MemorySnapshot, u64, u64)> {
                 let free = observations
                     .iter()
                     .zip(&self.ranks)
@@ -2807,7 +2921,7 @@ impl NativeModel {
                     .map(|(m, _)| m.total)
                     .min()
                     .unwrap();
-                let fixed = cores
+                let cores_fixed = cores
                     .iter()
                     .zip(&self.ranks)
                     .filter(|(_, r)| r.integrated)
@@ -2816,9 +2930,7 @@ impl NativeModel {
                             n.checked_add(bytes)
                                 .ok_or_else(|| invalid("shared fixed memory overflow"))
                         })
-                    })?
-                    .checked_add(embedding_host_bytes)
-                    .ok_or_else(|| invalid("resident host memory overflows the shared budget"))?;
+                    })?;
                 let observed_drop = initial
                     .iter()
                     .zip(&self.ranks)
@@ -2826,16 +2938,18 @@ impl NativeModel {
                     .map(|(m, _)| m.free.saturating_sub(free))
                     .max()
                     .unwrap_or(0);
-                Ok((MemorySnapshot { free, total }, fixed.max(observed_drop)))
+                let (loaded, deferred) =
+                    integrated_cache_accounting(cores_fixed, observed_drop, 0, embedding_memory)?;
+                Ok((MemorySnapshot { free, total }, loaded, deferred))
             })
             .transpose()?;
         let host_budget_for = |future: u64| -> Result<u64> {
             match integrated_state {
-                Some((memory, loaded)) => Ok(integrated_offload_host_budget(
+                Some((memory, loaded, deferred)) => Ok(integrated_offload_host_budget(
                     memory,
                     loaded,
                     options.memory_limit,
-                    future,
+                    future.saturating_add(deferred),
                 )),
                 None => Ok(flare_selene::offload::host_pool_budget(future)?),
             }
@@ -2998,7 +3112,7 @@ impl NativeModel {
                         .unwrap(),
                     total: observations[index].total,
                 };
-                let fixed = cores
+                let cores_fixed = cores
                     .iter()
                     .zip(&self.ranks)
                     .filter(|(_, r)| r.integrated)
@@ -3008,17 +3122,17 @@ impl NativeModel {
                                 .ok_or_else(|| invalid("shared fixed memory overflow"))
                         })
                     })?;
-                let fixed = fixed.checked_add(embedding_host_bytes).ok_or_else(|| {
-                    invalid("resident host memory overflows the shared budget")
-                })?;
-                (
-                    memory,
-                    fixed.max(initial[index].free.saturating_sub(memory.free)),
-                    offload_bytes
-                        .saturating_mul(integrated)
-                        .saturating_add(host_future),
-                    integrated,
-                )
+                let observed_drop = initial[index].free.saturating_sub(memory.free);
+                let other_future = offload_bytes
+                    .saturating_mul(integrated)
+                    .saturating_add(host_future);
+                let (loaded, future) = integrated_cache_accounting(
+                    cores_fixed,
+                    observed_drop,
+                    other_future,
+                    embedding_memory,
+                )?;
+                (memory, loaded, future, integrated)
             } else {
                 (
                     observations[index],
@@ -3199,7 +3313,7 @@ impl NativeModel {
             });
         let used_host_before_async = host_future
             .saturating_add(pool_host_charge)
-            .saturating_add(embedding_host_bytes);
+            .saturating_add(embedding_memory.total());
         let host_ram_before_async = if host_vmm_supported {
             host_budget_for(used_host_before_async)?
         } else {
@@ -5702,6 +5816,189 @@ SwapTotal:              0 kB
         // Missing meminfo (including discrete GPU / non-OOM caller paths) leaves the error unchanged.
         let no_info = enrich_integrated_ctx_oom(oom("cuCtxCreate_v2"), None);
         assert!(!no_info.to_string().contains("MemFree"), "{no_info}");
+    }
+
+    #[test]
+    fn deferred_engram_row_cache_policy_and_integrated_budget_equivalence() {
+        assert!(should_defer_engram_row_cache(
+            true,
+            true,
+            crate::engram::Storage::Disk,
+            22 << 30,
+        ));
+        assert!(!should_defer_engram_row_cache(
+            false,
+            true,
+            crate::engram::Storage::Disk,
+            22 << 30,
+        ));
+        assert!(!should_defer_engram_row_cache(
+            true,
+            false,
+            crate::engram::Storage::Disk,
+            22 << 30,
+        ));
+        assert!(!should_defer_engram_row_cache(
+            true,
+            true,
+            crate::engram::Storage::Ram,
+            22 << 30,
+        ));
+        assert!(!should_defer_engram_row_cache(
+            true,
+            true,
+            crate::engram::Storage::Disk,
+            0,
+        ));
+
+        let mut options = LoadOptions::default();
+        options.embedding_table_storage = Some(crate::engram::Storage::Disk);
+        options.embedding_table_resident_scales = Some(true);
+        options.embedding_table_cache_bytes = Some(22 << 30);
+        let plan = plan_engram_host_memory(
+            true,
+            true,
+            31 << 30,
+            2 << 30,
+            128 << 20,
+            16 << 20,
+            true,
+            &options,
+        )
+        .unwrap();
+        let immediate = plan.host_memory(false);
+        let deferred = plan.host_memory(true);
+        assert_eq!(immediate.loaded, plan.total_bytes);
+        assert_eq!(immediate.deferred, 0);
+        assert_eq!(deferred.loaded, 2 << 30);
+        assert_eq!(deferred.deferred, (22 << 30) + (128 << 20) + (16 << 20));
+        assert_eq!(deferred.total(), immediate.total());
+
+        // Compare immediate vs deferred accounting across every MemoryLimit variant and
+        // both driver-overhead (> fixed) and external-reclaim (< fixed) observed drops.
+        let total = 120u64 << 30;
+        let cores_fixed = 74u64 << 30;
+        let other_future = 1u64 << 30;
+        let reserve = 128u64 << 20;
+        let free_after_all = 17u64 << 30;
+        let free_before_deferred = free_after_all + deferred.deferred;
+
+        for base_drop in [cores_fixed + (2 << 30), cores_fixed - (2 << 30)] {
+            let (imm_loaded, imm_future) = integrated_cache_accounting(
+                cores_fixed,
+                base_drop + immediate.loaded,
+                other_future,
+                immediate,
+            )
+            .unwrap();
+            let (def_loaded, def_future) = integrated_cache_accounting(
+                cores_fixed,
+                base_drop + deferred.loaded,
+                other_future,
+                deferred,
+            )
+            .unwrap();
+            assert_eq!(imm_loaded + imm_future, def_loaded + def_future);
+
+            let imm_mem = MemorySnapshot {
+                free: free_after_all,
+                total,
+            };
+            let def_mem = MemorySnapshot {
+                free: free_before_deferred,
+                total,
+            };
+            for limit in [
+                None,
+                Some(MemoryLimit::Reserve(6 << 30)),
+                Some(MemoryLimit::Bytes(108 << 30)),
+                Some(MemoryLimit::Bytes(90 << 30)),
+                Some(MemoryLimit::Fraction(0.9)),
+            ] {
+                let imm_kv =
+                    limited_budget(imm_mem, imm_loaded, limit, reserve, true, imm_future);
+                let def_kv =
+                    limited_budget(def_mem, def_loaded, limit, reserve, true, def_future);
+                assert_eq!(
+                    imm_kv.is_ok(),
+                    def_kv.is_ok(),
+                    "limit={limit:?} base_drop={base_drop}"
+                );
+                if let (Ok(a), Ok(b)) = (imm_kv, def_kv) {
+                    assert_eq!(a, b, "KV budget mismatch for limit={limit:?}");
+                }
+                let imm_offload =
+                    integrated_offload_host_budget(imm_mem, imm_loaded, limit, other_future);
+                let def_offload = integrated_offload_host_budget(
+                    def_mem,
+                    def_loaded,
+                    limit,
+                    other_future + deferred.deferred,
+                );
+                assert_eq!(
+                    imm_offload, def_offload,
+                    "offload host budget mismatch for limit={limit:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn proc_status_vm_swap_parsing_and_engram_swap_warning() {
+        let status = "\
+Name:\tflare
+VmRSS:\t111315912 kB
+RssAnon:\t19647156 kB
+VmSwap:\t  1452032 kB
+Threads:\t48
+";
+        assert_eq!(parse_proc_status_vm_swap(status), Some(1_452_032 * 1024));
+        assert_eq!(parse_proc_status_vm_swap("VmSwap:\t       0 kB\n"), Some(0));
+        assert_eq!(parse_proc_status_vm_swap("VmRSS:\t1024 kB\n"), None);
+        for malformed in [
+            "VmSwap: 1024 MB\n",
+            "VmSwap: 1024 kB extra\n",
+            "VmSwap: abc kB\n",
+            "VmSwap: 18446744073709551615 kB\n",
+        ] {
+            assert_eq!(
+                parse_proc_status_vm_swap(malformed),
+                None,
+                "input={malformed:?}"
+            );
+        }
+
+        // No warning when row cache is disabled or swap is below threshold.
+        assert_eq!(engram_swap_warning(1 << 30, 0, true), None);
+        assert_eq!(engram_swap_warning(0, 22 << 30, true), None);
+        assert_eq!(
+            engram_swap_warning(ENGRAM_SWAP_WARN_THRESHOLD - 1, 22 << 30, true),
+            None
+        );
+
+        let integrated_warning = engram_swap_warning(1536 << 20, 22 << 30, true)
+            .expect("expected warning when VmSwap meets threshold with active row cache");
+        assert!(integrated_warning.contains("1536 MiB"), "{integrated_warning}");
+        assert!(integrated_warning.contains("22528 MiB"), "{integrated_warning}");
+        assert!(
+            integrated_warning.contains("--embedding-table-cache-size"),
+            "{integrated_warning}"
+        );
+        assert!(
+            integrated_warning.contains("--memory-limit"),
+            "{integrated_warning}"
+        );
+
+        let discrete_warning = engram_swap_warning(1536 << 20, 22 << 30, false)
+            .expect("expected discrete warning when VmSwap meets threshold");
+        assert!(
+            discrete_warning.contains("--embedding-table-cache-size"),
+            "{discrete_warning}"
+        );
+        assert!(
+            !discrete_warning.contains("--memory-limit"),
+            "{discrete_warning}"
+        );
     }
 
     #[test]

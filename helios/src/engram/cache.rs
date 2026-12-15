@@ -115,8 +115,8 @@ impl RowCache {
             .try_reserve_exact(capacity * row_bytes)
             .map_err(|e| format!("embedding row cache payload: {e}"))?;
         payload.resize(capacity * row_bytes, 0);
-        // Commit every host page before the integrated GPU's KV budget reads
-        // MemAvailable. A lazily zeroed allocation would leave that budget too large.
+        // Commit every host page at startup so live gathers avoid first-touch page faults
+        // and immediate allocations are reflected in host memory before cache sizing.
         for page in payload.chunks_mut(4096) {
             unsafe { page.as_mut_ptr().write_volatile(0) };
         }

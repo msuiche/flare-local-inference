@@ -278,7 +278,9 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   per table (overlapping worker counters must not be subtracted from elapsed
   gather time). `--embedding-table-cache-size` defaults to `4 GiB` discrete /
   `1 GiB` unified memory (`0` disables; shared across tables and local ranks;
-  committed before KV sizing). `--embedding-table-resident-scales` /
+  budgeted before KV sizing, committed before KV sizing on discrete GPUs and
+  after KV, prefix-cache offload, and async-transfer allocations on integrated
+  GPUs). `--embedding-table-resident-scales` /
   `--no-embedding-table-resident-scales` defaults on discrete / off unified for
   tables with a scale plane (explicit enable fails without scale planes;
   additive to row cache; `flare_engram_resident_scale_bytes`). Advisory
@@ -372,9 +374,11 @@ Linux `MemAvailable` on integrated GPUs). Pools stay fixed during serving. On
 Linux integrated GPUs, `Plan cache` appends `/proc/meminfo` `MemFree /
 MemAvailable / Cached`, warns on stderr when memory-limited with `MemAvailable
 - MemFree > 10 GiB`, and attaches those counts (with a `drop_caches` hint above
-`4 GiB`) to `CUDA_ERROR_OUT_OF_MEMORY` during CUDA context creation. TP ranks
-agree on a shared backable capacity. Runtime memory flags are absent from
-`ignition export` and `debug-serve`.
+`4 GiB`) to `CUDA_ERROR_OUT_OF_MEMORY` during CUDA context creation. On Linux
+hosts running with a nonzero embedding row cache, startup also warns on stderr
+when `/proc/self/status` reports `VmSwap >= 1 MiB` after catalog load finishes.
+TP ranks agree on a shared backable capacity. Runtime memory flags are absent
+from `ignition export` and `debug-serve`.
 
 ### Downloading published cores
 

@@ -206,7 +206,13 @@ cargo bench --manifest-path helios/Cargo.toml --features frontend --bench templa
 Disk-backed embedding tables use a bounded host-RAM row cache defaulting to
 4 GiB per host on discrete GPUs or 1 GiB when any selected GPU shares host
 memory (`flare run --embedding-table-cache-size SIZE`; `0` disables; RAM tables
-allocate none), deducted from host memory before KV and snapshot sizing. Cached
+allocate none), deducted from host memory before KV and snapshot sizing. On
+integrated (unified-memory) GPUs, disk readers and resident scale planes load
+in the background before `Plan cache`, while row-cache allocation and
+pre-faulting wait until after GPU KV cache, prefix-cache offload, and
+async-transfer allocations complete so unswappable CUDA allocations do not
+trigger Linux swap-out of the row cache; Linux startup also warns on stderr if
+`/proc/self/status` reports `VmSwap` while holding a nonzero row cache. Cached
 entries hold immutable shared rows copied into pinned staging without altering
 consumer fences, protected by approximate usage counts with recency tie-breaks
 and periodic decay. Each server start creates an empty cache: demand gathers
