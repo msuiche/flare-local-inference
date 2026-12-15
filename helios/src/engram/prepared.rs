@@ -214,8 +214,16 @@ impl PreparedTables {
         self.data
             .iter()
             .flat_map(|(weights, scales)| {
-                std::iter::once(weights.descriptor())
-                    .chain(scales.as_ref().map(|plane| plane.descriptor()))
+                std::iter::once(
+                    weights
+                        .descriptor()
+                        .expect("prepared resident weights plane must be memfd-backed"),
+                )
+                .chain(scales.as_ref().map(|plane| {
+                    plane
+                        .descriptor()
+                        .expect("prepared resident scales plane must be memfd-backed")
+                }))
             })
             .collect()
     }

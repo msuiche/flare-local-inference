@@ -615,6 +615,73 @@ pub fn shmem_thp_advice(bytes: usize) -> crate::ThpAdvice {
     shmem_thp_advice_decision(shmem, defrag, Some(required), free)
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn anon_thp_needs_supply_check(enabled: ThpEnabled, defrag: ThpDefrag) -> bool {
+    !matches!(enabled, ThpEnabled::Never | ThpEnabled::Unknown)
+        && !matches!(defrag, ThpDefrag::Defer | ThpDefrag::Never)
+        && !(enabled == ThpEnabled::Always
+            && matches!(defrag, ThpDefrag::Madvise | ThpDefrag::DeferPlusMadvise))
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn anon_thp_advice_decision(
+    enabled: ThpEnabled,
+    defrag: ThpDefrag,
+    required: Option<u64>,
+    free: Option<u64>,
+) -> crate::ThpAdvice {
+    if matches!(enabled, ThpEnabled::Never | ThpEnabled::Unknown) {
+        return crate::ThpAdvice::NoHuge;
+    }
+    if matches!(defrag, ThpDefrag::Defer | ThpDefrag::Never) {
+        return crate::ThpAdvice::Huge;
+    }
+    if !anon_thp_needs_supply_check(enabled, defrag) {
+        // The kernel already uses THP opportunistically for `enabled=always`
+        // without direct compaction unless `MADV_HUGEPAGE` is passed.
+        return crate::ThpAdvice::Default;
+    }
+    if required
+        .zip(free)
+        .is_some_and(|(required, free)| free >= required)
+    {
+        crate::ThpAdvice::Huge
+    } else {
+        crate::ThpAdvice::NoHuge
+    }
+}
+
+/// Whether a private anonymous mapping may request transparent huge pages
+/// without risking synchronous compaction under the host's current THP policy.
+///
+/// Mirrors [`shmem_thp_advice`] while consulting
+/// `/sys/kernel/mm/transparent_hugepage/enabled` (which governs
+/// `MAP_PRIVATE | MAP_ANONYMOUS` mappings) instead of `shmem_enabled`.
+#[cfg(target_os = "linux")]
+pub fn anon_thp_advice(bytes: usize) -> crate::ThpAdvice {
+    let enabled = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled")
+        .ok()
+        .map(|contents| parse_thp_enabled(&contents))
+        .unwrap_or(ThpEnabled::Unknown);
+    let defrag = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/defrag")
+        .ok()
+        .map(|contents| parse_thp_defrag(&contents))
+        .unwrap_or(ThpDefrag::Unknown);
+    if !anon_thp_needs_supply_check(enabled, defrag) {
+        return anon_thp_advice_decision(enabled, defrag, None, None);
+    }
+    let base_page_size = page_size();
+    let Some(hpage_pmd_size) = read_hpage_pmd_size(base_page_size) else {
+        return crate::ThpAdvice::NoHuge;
+    };
+    let required = (bytes as u64).div_ceil(hpage_pmd_size as u64);
+    let required = buddyinfo_required_hugepages(required, required);
+    let allowed_nodes = read_mems_allowed_list();
+    let free =
+        read_buddyinfo_free_hugepages(hpage_pmd_size, base_page_size, allowed_nodes.as_deref());
+    anon_thp_advice_decision(enabled, defrag, Some(required), free)
+}
+
 #[cfg(target_os = "linux")]
 fn advise_range(ptr: *mut u8, len: usize, advice: libc::c_int) {
     if len == 0 {
@@ -2154,6 +2221,53 @@ mod tests {
                     expected,
                     "enabled={enabled:?}, defrag={defrag:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn anon_thp_advice_decision_table_covers_all_policy_combinations() {
+        let supply_cases = [
+            (None, Some(2u64), false),
+            (Some(2), None, false),
+            (Some(2), Some(1), false),
+            (Some(2), Some(2), true),
+        ];
+        for enabled in [
+            ThpEnabled::Always,
+            ThpEnabled::Madvise,
+            ThpEnabled::Never,
+            ThpEnabled::Unknown,
+        ] {
+            for defrag in [
+                ThpDefrag::Always,
+                ThpDefrag::Defer,
+                ThpDefrag::DeferPlusMadvise,
+                ThpDefrag::Madvise,
+                ThpDefrag::Never,
+                ThpDefrag::Unknown,
+            ] {
+                let usable = !matches!(enabled, ThpEnabled::Never | ThpEnabled::Unknown);
+                let kernel_default = enabled == ThpEnabled::Always
+                    && matches!(defrag, ThpDefrag::Madvise | ThpDefrag::DeferPlusMadvise);
+                for (required, free, supply_ok) in supply_cases {
+                    let expected = if !usable {
+                        crate::ThpAdvice::NoHuge
+                    } else if matches!(defrag, ThpDefrag::Defer | ThpDefrag::Never) {
+                        crate::ThpAdvice::Huge
+                    } else if kernel_default {
+                        crate::ThpAdvice::Default
+                    } else if supply_ok {
+                        crate::ThpAdvice::Huge
+                    } else {
+                        crate::ThpAdvice::NoHuge
+                    };
+                    assert_eq!(
+                        anon_thp_advice_decision(enabled, defrag, required, free),
+                        expected,
+                        "enabled={enabled:?}, defrag={defrag:?}, required={required:?}, free={free:?}"
+                    );
+                }
             }
         }
     }

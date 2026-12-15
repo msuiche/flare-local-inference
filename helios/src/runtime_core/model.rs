@@ -1334,7 +1334,7 @@ impl NativeModel {
             let embedding_thp = if resident_bytes == 0 {
                 ThpAdvice::Default
             } else {
-                crate::os::shmem_thp_advice(resident_bytes as usize)
+                crate::os::anon_thp_advice(resident_bytes as usize)
             };
             #[cfg(not(target_os = "linux"))]
             let embedding_thp = ThpAdvice::Default;

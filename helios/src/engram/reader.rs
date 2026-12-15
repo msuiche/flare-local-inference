@@ -291,9 +291,9 @@ pub(crate) struct Resident {
     storage: ResidentMapping,
     #[cfg(windows)]
     storage: Aligned,
-    /// The sealed memfd backing this shareable resident plane.
+    /// The sealed memfd backing a shareable resident plane (`None` for process-private tables).
     #[cfg(unix)]
-    file: File,
+    file: Option<File>,
     skip: usize,
     nbytes: usize,
 }
@@ -367,21 +367,9 @@ impl ResidentMapping {
             format!("map resident embedding table: {error}")
         })?;
         let mapping = Self { address, nbytes };
-        #[cfg(target_os = "linux")]
         if writable {
-            let advice = match thp {
-                ThpAdvice::Default => None,
-                ThpAdvice::Huge => Some(libc::MADV_HUGEPAGE),
-                ThpAdvice::NoHuge => Some(libc::MADV_NOHUGEPAGE),
-            };
-            if let Some(advice) = advice {
-                unsafe {
-                    libc::madvise(address as *mut libc::c_void, nbytes, advice);
-                }
-            }
+            mapping.apply_thp_advice(thp)?;
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = thp;
         // The sealed read-only remap has its own page tables, even after loading
         // populated the backing RAM. Prepare them before row delivery starts.
         if !writable
@@ -397,6 +385,85 @@ impl ResidentMapping {
             return Err(format!("populate resident embedding page tables: {error}").into());
         }
         Ok(mapping)
+    }
+
+    /// Process-private anonymous memory of `nbytes`, applying the requested `thp` advice.
+    /// Avoids memfd shmem page-fault lock contention across parallel reader threads during
+    /// single-process loading while preserving host-probed THP policy.
+    fn anonymous(nbytes: usize, thp: ThpAdvice) -> Result<Self> {
+        if nbytes == 0 {
+            return Err("map private embedding table: mapping length must be non-zero".into());
+        }
+        let nbytes = nbytes
+            .checked_next_multiple_of(crate::os::page_size())
+            .ok_or("map private embedding table: size overflows host range")?;
+        let address = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                nbytes,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if address == libc::MAP_FAILED {
+            return Err(format!(
+                "map private embedding table: {}",
+                std::io::Error::last_os_error()
+            )
+            .into());
+        }
+        let mapping = Self {
+            address: address as usize,
+            nbytes,
+        };
+        mapping.apply_thp_advice(thp)?;
+        Ok(mapping)
+    }
+
+    fn apply_thp_advice(&self, thp: ThpAdvice) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            let advice = match thp {
+                ThpAdvice::Default => None,
+                ThpAdvice::Huge => Some(libc::MADV_HUGEPAGE),
+                ThpAdvice::NoHuge => Some(libc::MADV_NOHUGEPAGE),
+            };
+            if let Some(advice) = advice
+                && unsafe { libc::madvise(self.address as *mut libc::c_void, self.nbytes, advice) }
+                    != 0
+            {
+                let error = std::io::Error::last_os_error();
+                if !matches!(error.raw_os_error(), Some(libc::EINVAL) | Some(libc::EPERM)) {
+                    return Err(format!(
+                        "apply transparent hugepage advice for embedding table: {error}"
+                    )
+                    .into());
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = thp;
+        Ok(())
+    }
+
+    fn make_read_only(&self) -> Result<()> {
+        if unsafe {
+            libc::mprotect(
+                self.address as *mut libc::c_void,
+                self.nbytes,
+                libc::PROT_READ,
+            )
+        } != 0
+        {
+            return Err(format!(
+                "make resident embedding table read-only: {}",
+                std::io::Error::last_os_error()
+            )
+            .into());
+        }
+        Ok(())
     }
 }
 
@@ -495,7 +562,7 @@ impl Resident {
                 )
             }
         };
-        Self::initialize(plane, thp, fill)
+        Self::initialize_private(plane, thp, fill)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -786,15 +853,35 @@ impl Resident {
         thp: ThpAdvice,
         fill: impl FnOnce(usize, usize, usize) -> Result<()>,
     ) -> Result<Self> {
+        Self::initialize_with_backing(plane, thp, false, fill)
+    }
+
+    /// Initialize a process-private resident plane backed by anonymous memory honoring `thp`.
+    fn initialize_private(
+        plane: &Plane,
+        thp: ThpAdvice,
+        fill: impl FnOnce(usize, usize, usize) -> Result<()>,
+    ) -> Result<Self> {
+        Self::initialize_with_backing(plane, thp, true, fill)
+    }
+
+    fn initialize_with_backing(
+        plane: &Plane,
+        thp: ThpAdvice,
+        private: bool,
+        fill: impl FnOnce(usize, usize, usize) -> Result<()>,
+    ) -> Result<Self> {
         #[cfg(windows)]
-        let _ = thp;
+        let _ = (thp, private);
         let skip = plane.resident_skip();
         let required = skip
             .checked_add(plane.nbytes)
             .ok_or("resident Engram plane exceeds host range")?;
         let extent = plane.resident_bytes()?;
         #[cfg(unix)]
-        let backing = {
+        let (storage, backing) = if private {
+            (ResidentMapping::anonymous(extent, thp)?, None)
+        } else {
             let descriptor = unsafe {
                 libc::memfd_create(
                     c"flare-embedding-table".as_ptr(),
@@ -813,10 +900,9 @@ impl Resident {
             backing
                 .set_len(extent as u64)
                 .map_err(|e| format!("size resident embedding table: {e}"))?;
-            backing
+            let storage = ResidentMapping::new(&backing, extent, true, thp)?;
+            (storage, Some(backing))
         };
-        #[cfg(unix)]
-        let storage = ResidentMapping::new(&backing, extent, true, thp)?;
         #[cfg(unix)]
         let address = storage.address;
         #[cfg(windows)]
@@ -824,32 +910,39 @@ impl Resident {
         #[cfg(windows)]
         let address = storage.0;
         fill(address, extent, required)?;
-        #[cfg(target_os = "linux")]
-        {
-            // Keep the populated mapping and make it read-only before sealing.
-            // Remapping a sealed file would discard every populated page table,
-            // requiring a second full populate pass over the resident tables.
-            if unsafe { libc::mprotect(address as *mut libc::c_void, extent, libc::PROT_READ) } != 0
-            {
-                return Err(format!(
-                    "make resident embedding table read-only: {}",
-                    std::io::Error::last_os_error()
-                )
-                .into());
+        #[cfg(unix)]
+        match backing {
+            None => {
+                storage.make_read_only()?;
+                Ok(Self {
+                    storage,
+                    file: None,
+                    skip,
+                    nbytes: plane.nbytes,
+                })
             }
-            seal_resident_seals(&backing, RESIDENT_FUTURE_SEALS)?;
-            Ok(Self {
-                storage,
-                file: backing,
-                skip,
-                nbytes: plane.nbytes,
-            })
-        }
-        #[cfg(all(unix, not(target_os = "linux")))]
-        {
-            drop(storage);
-            seal_resident(&backing)?;
-            Self::from_shared(backing, plane)
+            Some(backing) => {
+                #[cfg(target_os = "linux")]
+                {
+                    // Keep the populated mapping and make it read-only before sealing.
+                    // Remapping a sealed file would discard every populated page table,
+                    // requiring a second full populate pass over the resident tables.
+                    storage.make_read_only()?;
+                    seal_resident_seals(&backing, RESIDENT_FUTURE_SEALS)?;
+                    Ok(Self {
+                        storage,
+                        file: Some(backing),
+                        skip,
+                        nbytes: plane.nbytes,
+                    })
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    drop(storage);
+                    seal_resident(&backing)?;
+                    Self::from_shared(backing, plane)
+                }
+            }
         }
         #[cfg(windows)]
         {
@@ -879,15 +972,16 @@ impl Resident {
         }
         Ok(Self {
             storage: ResidentMapping::new(&file, extent, false, ThpAdvice::Default)?,
-            file,
+            file: Some(file),
             skip,
             nbytes: plane.nbytes,
         })
     }
 
+    /// The shareable memfd of this plane, or `None` for a process-private plane.
     #[cfg(unix)]
-    pub(super) fn descriptor(&self) -> i32 {
-        self.file.as_raw_fd()
+    pub(super) fn descriptor(&self) -> Option<i32> {
+        self.file.as_ref().map(AsRawFd::as_raw_fd)
     }
 
     fn bytes(&self) -> &[u8] {
@@ -3610,7 +3704,13 @@ mod tests {
         let shared = (
             Arc::new(
                 Resident::from_shared(
-                    original.0.file.try_clone().unwrap(),
+                    original
+                        .0
+                        .file
+                        .as_ref()
+                        .unwrap()
+                        .try_clone()
+                        .unwrap(),
                     &planes.weights,
                 )
                 .unwrap(),
@@ -3622,6 +3722,8 @@ mod tests {
                         .as_ref()
                         .unwrap()
                         .file
+                        .as_ref()
+                        .unwrap()
                         .try_clone()
                         .unwrap(),
                     planes.scales.as_ref().unwrap(),
@@ -3673,9 +3775,9 @@ mod tests {
         std::fs::write(&path, &bytes).unwrap();
         let plane = Plane::single(0, 97, 8192, 128);
         let original = Resident::load(&open_file(&path).unwrap(), &plane).unwrap();
-        let original_file = &original.file;
+        let original_file = original.file.as_ref().expect("memfd-backed plane");
         let peer = Resident::from_shared(original_file.try_clone().unwrap(), &plane).unwrap();
-        let peer_file = &peer.file;
+        let peer_file = peer.file.as_ref().expect("shared memfd-backed plane");
         use std::os::unix::fs::MetadataExt;
         assert_eq!(
             original_file.metadata().unwrap().ino(),
@@ -3686,7 +3788,7 @@ mod tests {
         assert_eq!(
             unsafe {
                 libc::pwrite(
-                    original.descriptor(),
+                    original.descriptor().expect("memfd descriptor"),
                     (&value as *const u8).cast(),
                     1,
                     97,
@@ -4350,7 +4452,7 @@ mod tests {
         let file = unsealed_resident_file();
         let plane = Plane::single(0, 0, BLOCK, 64);
         let resident = Resident::load(&file, &plane).unwrap();
-        let fd = resident.file.as_raw_fd();
+        let fd = resident.file.as_ref().unwrap().as_raw_fd();
         let seals = unsafe { libc::fcntl(fd, libc::F_GET_SEALS) };
         assert_eq!(seals & RESIDENT_FUTURE_SEALS, RESIDENT_FUTURE_SEALS);
 
@@ -4649,5 +4751,172 @@ mod tests {
         });
         handle.join().unwrap();
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(unix)]
+    struct TempFileGuard(std::path::PathBuf);
+
+    #[cfg(unix)]
+    impl TempFileGuard {
+        fn new(prefix: &str, bytes: &[u8]) -> Self {
+            static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "{prefix}-{}-{id}.bin",
+                std::process::id(),
+            ));
+            std::fs::write(&path, bytes).unwrap();
+            Self(path)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_anonymous_resident_plane_matches_memfd_bytes_without_descriptor() {
+        let bytes: Vec<u8> = (0..16_384)
+            .map(|i| ((i * 29 + i / 13) & 0xff) as u8)
+            .collect();
+        let guard = TempFileGuard::new("helios-engram-private-anon", &bytes);
+        let file = Arc::new(open_file(&guard.0).unwrap());
+        let plane = Plane::single(0, 113, 8192, 128);
+        let shared = Resident::load(&file, &plane).unwrap();
+        assert!(shared.descriptor().is_some());
+        let private = Resident::load_plane_cancel(
+            std::slice::from_ref(&file),
+            &plane,
+            ThpAdvice::Default,
+            2,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            private.descriptor().is_none(),
+            "local non-IPC resident table must use process-private anonymous mapping"
+        );
+        assert_eq!(private.bytes(), shared.bytes());
+        assert_eq!(private.bytes(), &bytes[113..113 + 8192]);
+        #[cfg(target_os = "linux")]
+        {
+            let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+            let prefix = format!("{:x}-", private.storage.address);
+            let line = maps.lines().find(|line| line.starts_with(&prefix)).unwrap();
+            let permissions = line.split_whitespace().nth(1).unwrap();
+            assert_eq!(permissions, "r--p", "{line}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_anonymous_resident_plane_supports_multi_segment_and_thp_advice() {
+        let bytes_a: Vec<u8> = (0..12_288)
+            .map(|i| ((i * 31 + 7) & 0xff) as u8)
+            .collect();
+        let bytes_b: Vec<u8> = (0..12_288)
+            .map(|i| ((i * 17 + 193) & 0xff) as u8)
+            .collect();
+        let guard_a = TempFileGuard::new("helios-engram-private-seg-a", &bytes_a);
+        let guard_b = TempFileGuard::new("helios-engram-private-seg-b", &bytes_b);
+        let files = vec![
+            Arc::new(open_file(&guard_a.0).unwrap()),
+            Arc::new(open_file(&guard_b.0).unwrap()),
+        ];
+        let plane = Plane::from_segments(
+            vec![
+                PlaneSegment {
+                    file: 0,
+                    offset: 64,
+                    nbytes: 4096,
+                },
+                PlaneSegment {
+                    file: 1,
+                    offset: 128,
+                    nbytes: 4096,
+                },
+            ],
+            128,
+        )
+        .unwrap();
+        let mut expected = Vec::with_capacity(8192);
+        expected.extend_from_slice(&bytes_a[64..64 + 4096]);
+        expected.extend_from_slice(&bytes_b[128..128 + 4096]);
+
+        for advice in [ThpAdvice::Default, ThpAdvice::Huge, ThpAdvice::NoHuge] {
+            let private = Resident::load_plane_cancel(
+                &files,
+                &plane,
+                advice,
+                2,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(private.descriptor().is_none());
+            assert_eq!(private.bytes(), expected.as_slice());
+
+            #[cfg(target_os = "linux")]
+            {
+                let smaps =
+                    std::fs::read_to_string("/proc/self/smaps").expect("read /proc/self/smaps");
+                let addr = private.storage.address;
+                let end = addr + private.storage.nbytes;
+                let mut in_vma = false;
+                let mut vm_flags = None;
+                for line in smaps.lines() {
+                    if let Some((start_hex, end_hex)) =
+                        line.split_whitespace().next().and_then(|r| r.split_once('-'))
+                        && let (Ok(vma_start), Ok(vma_end)) = (
+                            usize::from_str_radix(start_hex, 16),
+                            usize::from_str_radix(end_hex, 16),
+                        )
+                    {
+                        in_vma = vma_start <= addr && end <= vma_end;
+                        continue;
+                    }
+                    if in_vma && let Some(flags_line) = line.strip_prefix("VmFlags:") {
+                        vm_flags = Some(flags_line);
+                        break;
+                    }
+                }
+                let vm_flags = vm_flags.unwrap_or_else(|| {
+                    panic!(
+                        "missing VmFlags entry in /proc/self/smaps for [{addr:#x}, {end:#x})"
+                    )
+                });
+                let flags: Vec<&str> = vm_flags.split_whitespace().collect();
+                match advice {
+                    ThpAdvice::Default => {
+                        assert!(!flags.contains(&"hg"), "unexpected hg flag: {vm_flags}");
+                        assert!(!flags.contains(&"nh"), "unexpected nh flag: {vm_flags}");
+                    }
+                    ThpAdvice::Huge => {
+                        assert!(flags.contains(&"hg"), "expected hg flag: {vm_flags}");
+                        assert!(!flags.contains(&"nh"), "unexpected nh flag: {vm_flags}");
+                    }
+                    ThpAdvice::NoHuge => {
+                        assert!(flags.contains(&"nh"), "expected nh flag: {vm_flags}");
+                        assert!(!flags.contains(&"hg"), "unexpected hg flag: {vm_flags}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn anonymous_resident_mapping_rejects_zero_and_overflow_lengths() {
+        assert!(ResidentMapping::anonymous(0, ThpAdvice::Default).is_err());
+        assert!(ResidentMapping::anonymous(usize::MAX, ThpAdvice::Default).is_err());
     }
 }
