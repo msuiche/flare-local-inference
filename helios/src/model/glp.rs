@@ -239,7 +239,7 @@ mod tests {
         data.extend_from_slice(b"GGUF");
         data.extend_from_slice(&3u32.to_le_bytes());
         data.extend_from_slice(&2u64.to_le_bytes()); // n_tensors
-        data.extend_from_slice(&3u64.to_le_bytes()); // n_kv
+        data.extend_from_slice(&4u64.to_le_bytes()); // n_kv
 
         // glp.mode = "project"
         let key = b"glp.mode";
