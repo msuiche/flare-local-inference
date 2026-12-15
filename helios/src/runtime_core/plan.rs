@@ -550,6 +550,7 @@ mod tests {
                         unit_bytes: row_bytes,
                         minimum: 0,
                         maximum: 4096,
+                        pin_in_device: false,
                     }),
                 ),
                 allocation(
@@ -561,6 +562,7 @@ mod tests {
                         unit_bytes: page_bytes,
                         minimum: 0,
                         maximum: 100_000,
+                        pin_in_device: false,
                     }),
                 ),
             ],
@@ -873,6 +875,7 @@ mod tests {
                 unit_bytes: 1 << 20,
                 minimum: 16,
                 maximum: 1024,
+                pin_in_device: false,
             }),
         ));
         let err = plan_ranks(

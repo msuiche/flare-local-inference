@@ -220,9 +220,22 @@ run and overrides `[preparation] checkpoint_token_file` automatically via
 HMAC frame authentication:
 
 ```sh
-.venv/bin/ignition export RECIPE --ranks 4 --rendezvous 10.200.0.12:29630 --gpus 0 [--roce-ring | --roce-chain]
+.venv/bin/ignition export RECIPE --ranks 4 --rendezvous 10.200.0.12:29630 --gpus 0 [--tp 3,4] [--roce-ring | --roce-chain]
 .venv/bin/ignition join 10.200.0.12:29630 --rank R --ranks 4   # run for each peer R = 1..3
 ```
+
+When `--tp` names multiple tensor-parallel sizes (for example `--tp 3,4 --ranks 4`,
+or through `flare orbit prepare RECIPE --cluster NAME -- --tp 3,4`), rank zero requires the
+checkpoint to be cached locally, opens a
+`HostSessionRendezvous`, validates every planned deployment against the joined cluster
+GPUs up front, and runs each child size sequentially in fresh child processes on ranks
+`0..tp-1` while idle ranks remain connected without initializing CUDA. Peers stage LCM
+atoms in a peer-local temporary directory under `export_staging` (falling back to
+`core_cache` when `export_staging` is unset), transfer only atoms
+absent from rank zero's coordinator atom store over the authenticated fabric channels,
+and release their staging directory after transfer; rank zero then assembles the child
+cores into one signed multi-deployment core sharing canonical LCM weights and Engram
+shards.
 
 Key preparation constraints:
 

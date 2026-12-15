@@ -255,6 +255,88 @@ pub(crate) fn read_rank_manifest(directory: &Path, rank: u32) -> Result<Option<L
     Ok(Some(manifest))
 }
 
+/// Path to one content-addressed LCM atom companion blob inside `atom_dir`.
+pub(crate) fn atom_blob_path(atom_dir: &Path, id: PayloadId) -> PathBuf {
+    atom_dir
+        .join("blobs")
+        .join(format!("{}.safetensors", id.to_hex()))
+}
+
+fn open_atom_slice(
+    path: &Path,
+    expected_nbytes: u64,
+) -> Result<helios_core::core::container::Slice> {
+    let container = Container::open(path).map_err(|error| {
+        invalid(format!(
+            "open LCM atom companion {}: {error}",
+            path.display()
+        ))
+    })?;
+    if container.format() != PAYLOAD_FORMAT {
+        return Err(invalid(format!(
+            "LCM atom companion {} has invalid container format",
+            path.display()
+        )));
+    }
+    let slice = container.tensor(COMPANION_TENSOR)?;
+    if slice.len() != expected_nbytes {
+        return Err(invalid(format!(
+            "LCM atom companion {} length {} differs from declared length {expected_nbytes}",
+            path.display(),
+            slice.len()
+        )));
+    }
+    Ok(slice)
+}
+
+/// Verify that `path` is a valid single-tensor `flare.payload` companion whose
+/// `COMPANION_TENSOR` slice has length `expected_nbytes`, without re-hashing the
+/// payload bytes. Used for coordinator-owned atoms already published inside this
+/// run's private `lcm_atom_dir`.
+pub(crate) fn verify_atom_blob_header(path: &Path, expected_nbytes: u64) -> Result<()> {
+    let _ = open_atom_slice(path, expected_nbytes)?;
+    Ok(())
+}
+
+/// Verify that `path` is a valid single-tensor `flare.payload` companion whose
+/// `COMPANION_TENSOR` bytes have length `expected_nbytes` and SHA-256 `expected_id`.
+pub(crate) fn verify_atom_blob(
+    path: &Path,
+    expected_id: PayloadId,
+    expected_nbytes: u64,
+) -> Result<()> {
+    let slice = open_atom_slice(path, expected_nbytes)?;
+    let actual_id = slice.digest()?;
+    if actual_id != expected_id {
+        return Err(invalid(format!(
+            "LCM atom companion {} digest {actual_id} differs from expected {expected_id}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Verify a received temporary LCM atom companion at `partial` and publish it
+/// atomically under `atom_dir/blobs/<id>.safetensors`.
+pub(crate) fn install_atom_blob(
+    atom_dir: &Path,
+    id: PayloadId,
+    expected_nbytes: u64,
+    partial: &Path,
+) -> Result<()> {
+    verify_atom_blob(partial, id, expected_nbytes)?;
+    let blobs_dir = atom_dir.join("blobs");
+    fs::create_dir_all(&blobs_dir)?;
+    let target = atom_blob_path(atom_dir, id);
+    match fs::hard_link(partial, &target) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            verify_atom_blob_header(&target, expected_nbytes)
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
 /// Validate a stored atom companion from `atom_dir/blobs/<sha256>.safetensors`
 /// and return a lazy path-backed [`PayloadSource`] without retaining an open
 /// file descriptor.
@@ -263,32 +345,8 @@ pub(crate) fn atom_blob_source(
     id: PayloadId,
     expected_nbytes: u64,
 ) -> Result<PayloadSource> {
-    let path = atom_dir
-        .join("blobs")
-        .join(format!("{}.safetensors", id.to_hex()));
-    let offset = {
-        let container = Container::open(&path).map_err(|error| {
-            invalid(format!(
-                "open LCM atom companion {}: {error}",
-                path.display()
-            ))
-        })?;
-        if container.format() != PAYLOAD_FORMAT {
-            return Err(invalid(format!(
-                "LCM atom companion {} has invalid container format",
-                path.display()
-            )));
-        }
-        let slice = container.tensor(COMPANION_TENSOR)?;
-        if slice.len() != expected_nbytes {
-            return Err(invalid(format!(
-                "LCM atom companion {} length {} differs from declared length {expected_nbytes}",
-                path.display(),
-                slice.len()
-            )));
-        }
-        slice.offset()
-    };
+    let path = atom_blob_path(atom_dir, id);
+    let offset = open_atom_slice(&path, expected_nbytes)?.offset();
     Ok(PayloadSource::from_path(path, offset, expected_nbytes))
 }
 
@@ -2888,6 +2946,29 @@ mod tests {
         rank_atoms: &[Vec<LcmAtomRecord>],
         state_bytes: &[u8],
     ) {
+        publish_synthetic_lcm_core_with_cluster(
+            dir,
+            atom_dir,
+            publisher,
+            deployment_id,
+            rank_buffers,
+            rank_atoms,
+            state_bytes,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_synthetic_lcm_core_with_cluster(
+        dir: &Path,
+        atom_dir: &Path,
+        publisher: &ExportPublisher,
+        deployment_id: &str,
+        rank_buffers: &[Vec<u8>],
+        rank_atoms: &[Vec<LcmAtomRecord>],
+        state_bytes: &[u8],
+        cluster: Option<runtime::Cluster>,
+    ) {
         let graph_path = dir.parent().unwrap().join(format!("{deployment_id}-graph.bin"));
         fs::write(&graph_path, b"synthetic-graph-bytes").unwrap();
         let state_path = dir.parent().unwrap().join(format!("{deployment_id}-state.bin"));
@@ -3026,6 +3107,7 @@ mod tests {
                     architecture: vec![12, 0],
                     tensor_parallel: rank_buffers.len() as u32,
                     contract: Some(runtime_contract),
+                    cluster,
                     ..Default::default()
                 },
                 ranks: publish_ranks,
@@ -5305,5 +5387,162 @@ mod tests {
         .to_string();
         assert!(err.contains("no remaining deployments after exclusions"), "{err}");
         assert!(!empty_out.exists());
+    }
+
+    #[test]
+    fn multi_host_tp3_tp4_cluster_assembly_preserves_cluster_worlds_and_shares_lcm_shards() {
+        let scratch = tempfile::tempdir().unwrap();
+        let atom_dir = scratch.path().join("atoms");
+        let tp3_dir = scratch.path().join("tp3");
+        let tp4_dir = scratch.path().join("tp4");
+        let out_dir = scratch.path().join("unified");
+
+        let (publisher, pub_info) = test_publisher();
+        let shared_w: Vec<u8> = (0u32..512).map(|i| (i.wrapping_mul(13) & 0xff) as u8).collect();
+        let shards: Vec<Vec<u8>> = (0..12u32)
+            .map(|s| {
+                (0u32..256)
+                    .map(|i| ((s * 31 + i * 7) & 0xff) as u8)
+                    .collect()
+            })
+            .collect();
+
+        let build_ranks = |world: u32| -> (Vec<Vec<u8>>, Vec<Vec<LcmAtomRecord>>) {
+            let per_rank = 12 / world;
+            let mut bufs = Vec::new();
+            let mut rank_atoms = Vec::new();
+            for r in 0..world {
+                let mut buf = shared_w.clone();
+                let mut parts = Vec::new();
+                for c in 0..per_rank {
+                    let shard_idx = r * per_rank + c;
+                    buf.extend_from_slice(&shards[shard_idx as usize]);
+                    parts.push(PartitionPart {
+                        shard_index: shard_idx,
+                        byte_offset: (c as u64) * 256,
+                        outer_rows: 1,
+                        outer_stride_bytes: 256,
+                        inner_count: 1,
+                        inner_stride_bytes: 0,
+                        atom_row_bytes: 256,
+                    });
+                }
+                let alloc = WeightAllocationInput {
+                    name: "weights".into(),
+                    address: 0x1000,
+                    nbytes: buf.len() as u64,
+                };
+                let views = vec![
+                    make_view(
+                        "norm.weight",
+                        "shared",
+                        0x1000,
+                        shared_w.len() as u64,
+                        Some(PartitionSpec::Replicated),
+                    ),
+                    make_view(
+                        "proj.weight",
+                        "layer-0",
+                        0x1000 + shared_w.len() as u64,
+                        (per_rank as u64) * 256,
+                        Some(PartitionSpec::Partitioned {
+                            lcm_shards: 12,
+                            parts,
+                        }),
+                    ),
+                ];
+                let retained = BTreeSet::from(["weights"]);
+                let records = extract_atoms(
+                    &atom_dir,
+                    &views,
+                    &[alloc],
+                    &retained,
+                    &mut |_alloc, off, out| {
+                        let start = off as usize;
+                        out.copy_from_slice(&buf[start..start + out.len()]);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                bufs.push(buf);
+                rank_atoms.push(records);
+            }
+            (bufs, rank_atoms)
+        };
+
+        let (tp3_bufs, tp3_atoms) = build_ranks(3);
+        let (tp4_bufs, tp4_atoms) = build_ranks(4);
+
+        publish_synthetic_lcm_core_with_cluster(
+            &tp3_dir,
+            &atom_dir,
+            &publisher,
+            "sm120-tp3-cluster",
+            &tp3_bufs,
+            &tp3_atoms,
+            b"tp3-state",
+            Some(runtime::Cluster {
+                world: 3,
+                export_id: "exp-tp3".into(),
+            }),
+        );
+        publish_synthetic_lcm_core_with_cluster(
+            &tp4_dir,
+            &atom_dir,
+            &publisher,
+            "sm120-tp4-cluster",
+            &tp4_bufs,
+            &tp4_atoms,
+            b"tp4-state",
+            Some(runtime::Cluster {
+                world: 4,
+                export_id: "exp-tp4".into(),
+            }),
+        );
+
+        let report = assemble_lcm_deployments(&LcmAssembleRequest {
+            sources: &[tp3_dir, tp4_dir],
+            output: &out_dir,
+            publishers: std::slice::from_ref(&pub_info),
+            accepted: "t",
+            target_accepted: "t",
+            key: publisher.signing_key(),
+            fail_on_divergence: true,
+        })
+        .unwrap();
+
+        assert_eq!(report.deployments, 2);
+        assert!(report.divergences.is_empty());
+        assert_eq!(report.shared_bytes, shared_w.len() as u64);
+        assert_eq!(report.shard_bytes, 12 * 256);
+        assert_eq!(report.per_tp_bytes, 0);
+
+        let metadata = Metadata::open(&out_dir).unwrap();
+        let mut seen = BTreeMap::new();
+        for dep_idx in 0..2 {
+            let verified = protection::verify_metadata(
+                &metadata,
+                std::slice::from_ref(&pub_info),
+                Selection::Deployment {
+                    deployment: dep_idx,
+                    rank: None,
+                },
+            )
+            .unwrap();
+            let dep = verified.deployment().unwrap();
+            let cluster = dep.cluster.as_ref().expect("cluster metadata preserved");
+            seen.insert(
+                dep.deployment_id.clone(),
+                (dep.tensor_parallel, cluster.world, cluster.export_id.clone(), verified.ranks().len()),
+            );
+        }
+        assert_eq!(
+            seen.get("sm120-tp3-cluster"),
+            Some(&(3, 3, "exp-tp3".to_string(), 3))
+        );
+        assert_eq!(
+            seen.get("sm120-tp4-cluster"),
+            Some(&(4, 4, "exp-tp4".to_string(), 4))
+        );
     }
 }

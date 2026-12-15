@@ -1685,6 +1685,8 @@ impl Run {
             controller_key: None,
             transfer_streams: None,
             stage_only: false,
+            plan_memory: false,
+            plan_free_memory: Vec::new(),
             prestaged: false,
             api_key_file: None,
             scheduler_policy: "balanced".to_owned(),
@@ -1696,6 +1698,7 @@ impl Run {
             no_wake_on_request: false,
             sleep_on_idle: None,
             sleep_on_idle_level: None,
+            scheduler: SchedulerOptions::default(),
             serving: ServingOptions {
                 deployment: None,
                 publisher_keys: Vec::new(),

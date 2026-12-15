@@ -102,8 +102,13 @@ exclusions through `plan_resolved_core`):
 Placement prints each member's node, GPU, and cache state before payload transfer, applies
 explicit or saved memory limits (inheriting controller `[memory] reserve` when unset) and
 integrated-GPU host reserves to both payload-format and legacy single-deployment cores, and
-does not verify ring adjacency (ring routing follows selected rank order). `--dry-run` stops
-here without launching or writing saved groups.
+does not verify ring adjacency (ring routing follows selected rank order). For multi-deployment
+cores when `--deployment` and `--tensor-parallel` are omitted, Orbit evaluates resident
+deployments before offload, preferring an exact match to explicit multi-host node lists
+(`--nodes`, `--cluster`, or saved `[[group]] nodes`, which take precedence and target multi-host
+TP) or `--gpus` alone (which targets single-host TP) and wider fitting multi-host tensor-parallel
+sizes before falling through to smaller deployments when fewer nodes are available. `--dry-run` stops here without launching or writing
+saved groups.
 
 ## Launching, lifecycle, and groups
 
@@ -232,9 +237,10 @@ are not auto-migrated.
 
 `flare orbit push CORE --to NODE,... [--rank RANK | --roce-ring | --roce-chain]` stages
 cores without launching ranks or sending executables: without `--rank`, exact rank count `N`
-for an `N`-rank multi-host core stages the complete core on node 0 and peer rank slices in
-listed order, while any other node count (and any single-host core) stages the complete core
-on every node. Passing `--rank RANK` overrides the target-count rule for any target list
+for an `N`-rank multi-host core (preferring a deployment whose tensor-parallel size matches
+`--to` when a multi-TP core is pushed without `--deployment` or `--tensor-parallel`) stages the
+complete core on node 0 and peer rank slices in listed order, while any other node count (and
+any single-host core) stages the complete core on every node. Passing `--rank RANK` overrides the target-count rule for any target list
 (`--rank 0` stages the complete core; `--rank R` with `R > 0` stages only rank `R`'s payload
 slice; `--rank` cannot be combined with `--roce-ring` or `--roce-chain`). Nodes already
 holding the source outside cache are skipped. Before publication, Orbit and peer rank staging

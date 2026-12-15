@@ -128,6 +128,10 @@ def _parser(*, recipes=(), prog="ignition", recipe=None, checkpoint=None) -> arg
                            help=argparse.SUPPRESS)
     exporting.add_argument("--_lcm-atom-dir", dest="lcm_atom_dir", type=Path,
                            help=argparse.SUPPRESS)
+    exporting.add_argument("--_rendezvous-fd", dest="rendezvous_fd", type=int,
+                           help=argparse.SUPPRESS)
+    exporting.add_argument("--_session-parent-pid", dest="session_parent_pid", type=int,
+                           help=argparse.SUPPRESS)
     _add_preparation_base_arguments(exporting, command="export", recipes=recipes, prog=prog,
                                     recipe=recipe, checkpoint=checkpoint)
 
@@ -175,6 +179,8 @@ def _parser(*, recipes=(), prog="ignition", recipe=None, checkpoint=None) -> arg
         help="private file holding the shared multi-host preparation token"
              " (overrides [preparation] checkpoint_token_file)",
     )
+    joining.add_argument("--_session-parent-pid", dest="session_parent_pid", type=int,
+                         help=argparse.SUPPRESS)
     keys = command("keygen", publishing.keygen, "create an encrypted production signing key and public profile")
     keys.add_argument("--directory", required=True, type=Path, help="new private directory; must not exist")
     keys.add_argument("--name", required=True, help="publisher display name")
@@ -248,6 +254,11 @@ def _parser_option_arities(subparser: argparse.ArgumentParser) -> dict[str, Opti
         for flag in action.option_strings:
             arities[flag] = arity
     return arities
+
+
+def export_option_arities() -> dict[str, OptionArity]:
+    """Return option arities declared on the base `ignition export` subcommand."""
+    return _parser_option_arities(_subcommand_parser(_parser(), "export"))
 
 
 def _all_recipe_option_arities(recipes: Sequence, *, include_multi_host: bool) -> dict[str, OptionArity]:

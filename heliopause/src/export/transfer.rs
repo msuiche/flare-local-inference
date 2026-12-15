@@ -375,6 +375,9 @@ struct Source {
     /// Hex payload identity when the bytes are a cache object rather than a plain file.
     #[serde(default)]
     payload: Option<String>,
+    /// Hex payload identity when the bytes are a content-addressed LCM atom companion.
+    #[serde(default)]
+    lcm_atom: Option<String>,
 }
 #[derive(Serialize, Deserialize)]
 struct Manifest {
@@ -532,6 +535,44 @@ pub(crate) fn cache_payload_sources(output: &RankOutput) -> Result<Vec<(PathBuf,
     Ok(sources)
 }
 
+/// Content-addressed LCM atom companions written under `lcm_atom_dir/blobs/`.
+pub(crate) fn lcm_atom_sources(output: &RankOutput) -> Result<Vec<(PathBuf, String, u64)>> {
+    let Some(weight) = output.weight_payload.as_ref() else {
+        return Ok(Vec::new());
+    };
+    if weight.lcm_atoms.is_empty() {
+        return Ok(Vec::new());
+    }
+    let atom_dir = weight
+        .lcm_atom_dir
+        .as_deref()
+        .ok_or_else(|| invalid("LCM atoms require lcm_atom_dir"))?;
+    let mut seen: BTreeMap<String, u64> = BTreeMap::new();
+    let mut sources = Vec::new();
+    for atom in &weight.lcm_atoms {
+        let id = helios_core::core::PayloadId::parse(&atom.payload_id_hex)
+            .map_err(|_| invalid("LCM atom payload identity is invalid"))?;
+        if atom.nbytes == 0 {
+            return Err(invalid("LCM atom has zero byte length"));
+        }
+        match seen.entry(atom.payload_id_hex.clone()) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(atom.nbytes);
+                let path = super::lcm_atoms::atom_blob_path(atom_dir, id);
+                sources.push((path, atom.payload_id_hex.clone(), atom.nbytes));
+            }
+            std::collections::btree_map::Entry::Occupied(slot) => {
+                if *slot.get() != atom.nbytes {
+                    return Err(invalid(
+                        "LCM atom payload identity has conflicting byte lengths",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(sources)
+}
+
 pub(crate) fn send_rank(
     output: RankOutput,
     inventory: Value,
@@ -583,6 +624,7 @@ pub(crate) fn send_rank(
                 sha256,
                 blob,
                 payload: None,
+                lcm_atom: None,
             },
         );
         identities.insert(path.clone(), before);
@@ -611,6 +653,40 @@ pub(crate) fn send_rank(
                 sha256: hex.clone(),
                 blob: false,
                 payload: Some(hex.clone()),
+                lcm_atom: None,
+            },
+        );
+        identities.insert(path.clone(), before);
+    }
+    // Content-addressed LCM atom companions written under the peer's local atom
+    // staging directory. Each atom's payload identity (`hex`) was hashed at
+    // extraction and is re-verified on installation by `install_atom_blob`.
+    let atoms = lcm_atom_sources(&output)?;
+    for (path, hex, length) in &atoms {
+        if let Some(existing) = files.get(path) {
+            if existing.lcm_atom.as_deref() == Some(hex.as_str()) {
+                continue;
+            }
+            return Err(invalid(
+                "LCM atom path collides with another rank export source",
+            ));
+        }
+        let _transaction = FileTransaction::acquire(FileDirection::Send, 3)?;
+        let file = super::io::open_read(path)?;
+        let before = super::io::Identity::of(&file)?;
+        if before.size < *length {
+            return Err(invalid(
+                "LCM atom companion is shorter than its declared length",
+            ));
+        }
+        files.insert(
+            path.clone(),
+            Source {
+                size: before.size,
+                sha256: hex.clone(),
+                blob: false,
+                payload: None,
+                lcm_atom: Some(hex.clone()),
             },
         );
         identities.insert(path.clone(), before);
@@ -770,12 +846,14 @@ fn install_payload_object(
     Ok(object)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn receive_rank(
     request: ReceiveRequest,
     mut control: Socket,
     channels: Vec<Channel>,
     cache: &Path,
     no_weights: bool,
+    lcm_atom_dir: Option<&Path>,
     budget: &Arc<super::io::IoBudget>,
     aggregate: &ReceiveProgress,
 ) -> Result<ReceiveOutput> {
@@ -817,9 +895,10 @@ fn receive_rank(
     let mut cached_files = 0;
     let mut targets = BTreeMap::new();
     let mut requested = Vec::new();
-    // Declared cache payload identities, parsed before any path is formed.
+    // Declared cache payload identities and LCM atom identities, parsed before any path is formed.
     let mut declared_objects: BTreeMap<[u8; 32], u64> = BTreeMap::new();
     let mut declared_weights = BTreeSet::new();
+    let mut declared_atoms: BTreeMap<[u8; 32], u64> = BTreeMap::new();
     if let Some(sources) = manifest.output.weight_payload.as_ref() {
         declared_weights.extend(sources.groups.iter().map(|group| group.payload_id.clone()));
         for group in sources
@@ -850,22 +929,74 @@ fn receive_rank(
                 }
             }
         }
+        for atom in &sources.lcm_atoms {
+            let id = helios_core::core::PayloadId::parse(&atom.payload_id_hex)
+                .map_err(|_| invalid("declared LCM atom identity is invalid"))?;
+            if atom.nbytes == 0 {
+                return Err(invalid("declared LCM atom has zero byte length"));
+            }
+            match declared_atoms.entry(*id.as_bytes()) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(atom.nbytes);
+                }
+                std::collections::btree_map::Entry::Occupied(slot) => {
+                    if *slot.get() != atom.nbytes {
+                        return Err(invalid(
+                            "declared LCM atom identity has conflicting byte lengths",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if !declared_atoms.is_empty() && lcm_atom_dir.is_none() {
+        return Err(invalid(
+            "peer rank export carries LCM atoms without a coordinator lcm_atom_dir",
+        ));
+    }
+    if let Some(atom_dir) = lcm_atom_dir {
+        fs::create_dir_all(atom_dir.join("blobs"))?;
     }
     let mut object_sources: BTreeMap<[u8; 32], &Source> = BTreeMap::new();
+    let mut atom_sources: BTreeMap<[u8; 32], &Source> = BTreeMap::new();
     for (name, info) in &manifest.files {
-        let Some(hex) = &info.payload else {
-            continue;
-        };
-        let id = helios_core::core::PayloadId::parse(hex)
-            .map_err(|_| invalid("rank export payload identity is invalid"))?;
-        let Some(length) = declared_objects.get(id.as_bytes()) else {
-            return Err(invalid("rank export carries an undeclared payload object"));
-        };
-        if *length == 0 || info.size == 0 || info.size > 64 << 30 {
-            return Err(invalid("invalid declared payload object size"));
+        if (info.payload.is_some() && info.lcm_atom.is_some())
+            || (info.blob && (info.payload.is_some() || info.lcm_atom.is_some()))
+        {
+            return Err(invalid("rank export source carries conflicting storage flags"));
         }
-        let _ = name;
-        object_sources.insert(*id.as_bytes(), info);
+        if let Some(hex) = &info.payload {
+            let id = helios_core::core::PayloadId::parse(hex)
+                .map_err(|_| invalid("rank export payload identity is invalid"))?;
+            let Some(length) = declared_objects.get(id.as_bytes()) else {
+                return Err(invalid("rank export carries an undeclared payload object"));
+            };
+            if *length == 0 || info.size == 0 || info.size > 64 << 30 {
+                return Err(invalid("invalid declared payload object size"));
+            }
+            let _ = name;
+            object_sources.insert(*id.as_bytes(), info);
+        } else if let Some(hex) = &info.lcm_atom {
+            let id = helios_core::core::PayloadId::parse(hex)
+                .map_err(|_| invalid("rank export LCM atom identity is invalid"))?;
+            if info.sha256 != *hex {
+                return Err(invalid("rank export LCM atom digest disagrees with identity"));
+            }
+            let Some(length) = declared_atoms.get(id.as_bytes()) else {
+                return Err(invalid("rank export carries an undeclared LCM atom"));
+            };
+            if *length == 0 || info.size == 0 || info.size < *length || info.size > 64 << 30 {
+                return Err(invalid("invalid declared LCM atom size"));
+            }
+            if atom_sources.insert(*id.as_bytes(), info).is_some() {
+                return Err(invalid("rank export inventory repeats an LCM atom identity"));
+            }
+        }
+    }
+    if atom_sources.len() != declared_atoms.len() {
+        return Err(invalid(
+            "declared LCM atoms are missing from the rank export inventory",
+        ));
     }
     let mut cached_objects = BTreeSet::new();
     if let Some(sources) = manifest.output.weight_payload.as_ref() {
@@ -906,15 +1037,32 @@ fn receive_rank(
     manifest.output.visit_source_paths(|source_path| {
         referenced.insert(source_path.path().clone());
     });
-    // Cache-backed declared payload objects are inventory entries that no logical
-    // payload part references, so both sets together must describe the manifest.
+    // Cache-backed declared payload objects and LCM atom companions are inventory
+    // entries that no logical payload part references, so all sets together must
+    // partition the manifest cleanly.
     let objects: BTreeSet<_> = manifest
         .files
         .iter()
         .filter(|(_, info)| info.payload.is_some())
         .map(|(name, _)| name.clone())
         .collect();
-    let declared: BTreeSet<_> = referenced.union(&objects).cloned().collect();
+    let atoms: BTreeSet<_> = manifest
+        .files
+        .iter()
+        .filter(|(_, info)| info.lcm_atom.is_some())
+        .map(|(name, _)| name.clone())
+        .collect();
+    if !referenced.is_disjoint(&atoms) || !objects.is_disjoint(&atoms) {
+        return Err(invalid(
+            "rank export LCM atom path collides with another source inventory entry",
+        ));
+    }
+    let declared: BTreeSet<_> = referenced
+        .iter()
+        .chain(&objects)
+        .chain(&atoms)
+        .cloned()
+        .collect();
     if declared != manifest.files.keys().cloned().collect() {
         return Err(invalid(
             "rank export file inventory differs from payload sources",
@@ -933,6 +1081,12 @@ fn receive_rank(
         }
         let target = if let Some(hex) = &info.payload {
             cache.join("blobs").join(format!("{hex}.safetensors"))
+        } else if let Some(hex) = &info.lcm_atom {
+            let atom_dir = lcm_atom_dir.ok_or_else(|| {
+                invalid("peer rank export carries LCM atoms without a coordinator lcm_atom_dir")
+            })?;
+            let id = helios_core::core::PayloadId::parse(hex)?;
+            super::lcm_atoms::atom_blob_path(atom_dir, id)
         } else if info.blob {
             store.root.join(format!("{}.safetensors", info.sha256))
         } else {
@@ -952,6 +1106,10 @@ fn receive_rank(
                     .lock()
                     .map_err(|_| invalid("payload lease lock poisoned"))?
                     .push(object);
+            } else if let Some(hex) = &info.lcm_atom {
+                let id = helios_core::core::PayloadId::parse(hex)?;
+                let length = declared_atoms[id.as_bytes()];
+                super::lcm_atoms::verify_atom_blob_header(&target, length)?;
             } else {
                 super::blob::verify_file(&target, digest_bytes(&info.sha256)?, info.size, &budget)?;
             }
@@ -965,6 +1123,11 @@ fn receive_rank(
             if info.blob && no_weights {
                 return Err(invalid(
                     "--no-weights requires the peer stored-data blob in the coordinator cache",
+                ));
+            }
+            if info.lcm_atom.is_some() && no_weights {
+                return Err(invalid(
+                    "--no-weights requires the peer LCM atom in the coordinator atom store",
                 ));
             }
             if info.payload.as_ref().is_some_and(|hex| no_weights &&
@@ -1031,7 +1194,8 @@ fn receive_rank(
             let (file, partial) =
                 super::archive::temporary(target.parent().unwrap(), ".rank-blob-")?;
             let result = (|| -> Result<()> {
-                let mut digest = info.payload.is_none().then(Sha256::new);
+                let mut digest =
+                    (info.payload.is_none() && info.lcm_atom.is_none()).then(Sha256::new);
                 budget.write(&file, 0, info.size, |position, bytes| {
                     let mut filled = 0;
                     while filled < bytes.len() {
@@ -1084,6 +1248,19 @@ fn receive_rank(
                     installed.lock().map_err(|_| invalid("payload lease lock poisoned"))?.push(object);
                     return Ok(());
                 }
+                if let Some(hex) = info.lcm_atom.as_deref() {
+                    let atom_dir = lcm_atom_dir.ok_or_else(|| {
+                        invalid("peer rank export carries LCM atoms without a coordinator lcm_atom_dir")
+                    })?;
+                    let id = helios_core::core::PayloadId::parse(hex)?;
+                    super::lcm_atoms::install_atom_blob(
+                        atom_dir,
+                        id,
+                        declared_atoms[id.as_bytes()],
+                        &partial,
+                    )?;
+                    return Ok(());
+                }
                 match fs::hard_link(&partial, target) {
                     Ok(()) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -1106,6 +1283,11 @@ fn receive_rank(
     manifest.output.visit_source_paths_mut(|path| {
         *path = targets[path].clone();
     });
+    if let Some(weight) = manifest.output.weight_payload.as_mut()
+        && weight.lcm_atom_dir.is_some()
+    {
+        weight.lcm_atom_dir = lcm_atom_dir.map(Path::to_path_buf);
+    }
     manifest.output.staging = None;
     let leases = crate::export::PayloadLeases(
         installed.into_inner().map_err(|_| invalid("payload lease lock poisoned"))?,
@@ -1129,10 +1311,20 @@ fn receive_rank(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn receive_ranks(
     requests: Vec<ReceiveRequest>,
     cache: &Path,
     no_weights: bool,
+) -> Result<Vec<ReceiveOutput>> {
+    receive_ranks_with_atoms(requests, cache, no_weights, None)
+}
+
+pub(crate) fn receive_ranks_with_atoms(
+    requests: Vec<ReceiveRequest>,
+    cache: &Path,
+    no_weights: bool,
+    lcm_atom_dir: Option<&Path>,
 ) -> Result<Vec<ReceiveOutput>> {
     let budget = super::io::IoBudget::for_ranks(1)?;
     let progress = helios_core::startup::StartupProgress::stderr_rows();
@@ -1176,7 +1368,14 @@ pub(crate) fn receive_ranks(
                 let aggregate = &aggregate;
                 scope.spawn(move || {
                     match receive_rank(
-                        request, control, channels, cache, no_weights, budget, aggregate,
+                        request,
+                        control,
+                        channels,
+                        cache,
+                        no_weights,
+                        lcm_atom_dir,
+                        budget,
+                        aggregate,
                     ) {
                         Ok(output) => Some(output),
                         Err(error) => {
@@ -1262,6 +1461,7 @@ fn export_send_rank(
 }
 
 #[pyo3::pyfunction]
+#[pyo3(signature=(requests, cache, no_weights, owners, stage, lcm_atom_dir=None))]
 fn export_receive_ranks(
     py: pyo3::Python<'_>,
     requests: &str,
@@ -1271,6 +1471,7 @@ fn export_receive_ranks(
     // Required, not optional: a caller without a stage would silently drop the
     // received payload leases before `combine` runs.
     stage: pyo3::PyRef<'_, super::binding::NativeExportStage>,
+    lcm_atom_dir: Option<PathBuf>,
 ) -> pyo3::PyResult<String> {
     use pyo3::types::PyAnyMethods;
     if owners.bind(py).is_none() {
@@ -1281,7 +1482,9 @@ fn export_receive_ranks(
     let requests = serde_json::from_str(requests)
         .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
     let mut lease = crate::lifetime::OwnerLease(Some(owners));
-    let result = py.detach(move || receive_ranks(requests, &cache, no_weights));
+    let result = py.detach(move || {
+        receive_ranks_with_atoms(requests, &cache, no_weights, lcm_atom_dir.as_deref())
+    });
     drop(lease.take_after_drain());
     let mut outputs =
         result.map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
@@ -2131,6 +2334,7 @@ mod tests {
                     sha256: digest.clone(),
                     blob: false,
                     payload: None,
+                    lcm_atom: None,
                 },
             );
             std::thread::scope(|scope| {
@@ -2386,5 +2590,350 @@ mod tests {
         assert_eq!(reloaded.deployment_id.as_deref(), Some("gb202-tp2-fixed"));
         assert_eq!(reloaded.strided_initializers.len(), 1);
         assert_eq!(reloaded.strided_initializers[0].source_path, transferred.source_path);
+    }
+
+    fn write_test_atom_blob(atom_dir: &Path, bytes: &[u8]) -> (helios_core::core::PayloadId, u64) {
+        let mut raw = tempfile::NamedTempFile::new_in(atom_dir).unwrap();
+        raw.write_all(bytes).unwrap();
+        raw.as_file().sync_all().unwrap();
+        let slice = helios_core::core::export::pin_file(raw.path(), bytes.len() as u64).unwrap();
+        let id = slice.digest().unwrap();
+        super::super::lcm_atoms::store_slice_as_atom_blob(atom_dir, &slice, id).unwrap();
+        (id, bytes.len() as u64)
+    }
+
+    #[test]
+    fn rank_export_transfers_deduplicates_and_rewrites_lcm_atoms() {
+        let directory = Directory::new();
+        let peer_dir = directory.0.join("peer");
+        let peer_atom_dir = peer_dir.join("peer-atoms");
+        let root_atom_dir = directory.0.join("root-atoms");
+        fs::create_dir_all(&peer_atom_dir).unwrap();
+        fs::create_dir_all(&root_atom_dir).unwrap();
+
+        let payload_path = peer_dir.join("rank.payload");
+        let payload_bytes = b"rank-lcm-payload".to_vec();
+        fs::write(&payload_path, &payload_bytes).unwrap();
+
+        let shared_bytes = vec![0xAAu8; 4096];
+        let shard_bytes = vec![0xBBu8; 8192];
+        let (shared_id, shared_len) = write_test_atom_blob(&peer_atom_dir, &shared_bytes);
+        let (shard_id, shard_len) = write_test_atom_blob(&peer_atom_dir, &shard_bytes);
+        // Pre-populate the shared atom on the coordinator so transfer must skip re-sending it.
+        let (root_shared_id, _) = write_test_atom_blob(&root_atom_dir, &shared_bytes);
+        assert_eq!(shared_id, root_shared_id);
+
+        let mut source = output(payload_path, payload_bytes.len() as u64);
+        source.weight_payload = Some(super::super::WeightPayloadSources {
+            groups: vec![],
+            initial_state: super::super::WeightPayloadGroup {
+                name: "initial_state".into(),
+                storage: "stable".into(),
+                spans: vec![],
+                payload_id: vec![],
+                nbytes: 0,
+            },
+            views: vec![],
+            cached: vec![],
+            engram: None,
+            lcm_atoms: vec![
+                super::super::lcm_atoms::LcmAtomRecord {
+                    view_name: "norm.weight".into(),
+                    view_group: "shared".into(),
+                    storage: "stable".into(),
+                    bucket: super::super::lcm_atoms::LcmBucket::Shared,
+                    lcm_shards: None,
+                    allocation: "weights".into(),
+                    destination_offset: 0,
+                    outer_rows: 1,
+                    outer_stride_bytes: shared_len,
+                    inner_count: 1,
+                    inner_stride_bytes: 0,
+                    atom_row_bytes: shared_len,
+                    payload_id_hex: shared_id.to_hex(),
+                    nbytes: shared_len,
+                },
+                super::super::lcm_atoms::LcmAtomRecord {
+                    view_name: "proj.weight".into(),
+                    view_group: "layer-0".into(),
+                    storage: "stable".into(),
+                    bucket: super::super::lcm_atoms::LcmBucket::Shard(4),
+                    lcm_shards: Some(12),
+                    allocation: "weights".into(),
+                    destination_offset: shared_len,
+                    outer_rows: 1,
+                    outer_stride_bytes: shard_len,
+                    inner_count: 1,
+                    inner_stride_bytes: 0,
+                    atom_row_bytes: shard_len,
+                    payload_id_hex: shard_id.to_hex(),
+                    nbytes: shard_len,
+                },
+            ],
+            lcm_atom_dir: Some(peer_atom_dir.clone()),
+        });
+
+        let (control_root, control_peer) = sockets();
+        let (root_ch, peer_ch) = sockets();
+        let dest = directory.0.join("rank1.sources");
+        let cache = directory.0.join("cache");
+        let received = std::thread::scope(|scope| {
+            let sender = scope.spawn(|| {
+                send_rank(
+                    source.clone(),
+                    json!({"rank": 1}),
+                    control_peer.as_raw_fd(),
+                    vec![state(&peer_ch, false)],
+                )
+            });
+            let result = receive_ranks_with_atoms(
+                vec![ReceiveRequest {
+                    control_fd: control_root.as_raw_fd(),
+                    channels: vec![state(&root_ch, true)],
+                    destination: dest.clone(),
+                }],
+                &cache,
+                false,
+                Some(&root_atom_dir),
+            );
+            sender.join().unwrap().unwrap();
+            result
+        })
+        .unwrap();
+
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].stats["cached_files"].as_u64(), Some(1));
+        assert_eq!(
+            received[0].output.weight_payload.as_ref().unwrap().lcm_atom_dir.as_deref(),
+            Some(root_atom_dir.as_path())
+        );
+
+        // Removing the peer's local directory must leave both atoms intact in root_atom_dir.
+        fs::remove_dir_all(&peer_dir).unwrap();
+        let reloaded = super::super::core::read_sources(&dest).unwrap();
+        let wp = reloaded.weight_payload.as_ref().unwrap();
+        assert_eq!(wp.lcm_atom_dir.as_deref(), Some(root_atom_dir.as_path()));
+        assert_eq!(wp.lcm_atoms.len(), 2);
+        super::super::lcm_atoms::verify_atom_blob(
+            &super::super::lcm_atoms::atom_blob_path(&root_atom_dir, shared_id),
+            shared_id,
+            shared_len,
+        )
+        .unwrap();
+        super::super::lcm_atoms::verify_atom_blob(
+            &super::super::lcm_atoms::atom_blob_path(&root_atom_dir, shard_id),
+            shard_id,
+            shard_len,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn rank_export_rejects_lcm_atoms_without_dir_or_tampered_payload() {
+        let directory = Directory::new();
+        let peer_dir = directory.0.join("peer");
+        let peer_atom_dir = peer_dir.join("peer-atoms");
+        let root_atom_dir = directory.0.join("root-atoms");
+        fs::create_dir_all(&peer_atom_dir).unwrap();
+        fs::create_dir_all(&root_atom_dir).unwrap();
+
+        let payload_path = peer_dir.join("rank.payload");
+        fs::write(&payload_path, b"rank-lcm").unwrap();
+        let atom_bytes = vec![0xCCu8; 4096];
+        let (atom_id, atom_len) = write_test_atom_blob(&peer_atom_dir, &atom_bytes);
+
+        let mut source = output(payload_path, 8);
+        source.weight_payload = Some(super::super::WeightPayloadSources {
+            groups: vec![],
+            initial_state: super::super::WeightPayloadGroup {
+                name: "initial_state".into(),
+                storage: "stable".into(),
+                spans: vec![],
+                payload_id: vec![],
+                nbytes: 0,
+            },
+            views: vec![],
+            cached: vec![],
+            engram: None,
+            lcm_atoms: vec![super::super::lcm_atoms::LcmAtomRecord {
+                view_name: "w".into(),
+                view_group: "g".into(),
+                storage: "stable".into(),
+                bucket: super::super::lcm_atoms::LcmBucket::Shared,
+                lcm_shards: None,
+                allocation: "weights".into(),
+                destination_offset: 0,
+                outer_rows: 1,
+                outer_stride_bytes: atom_len,
+                inner_count: 1,
+                inner_stride_bytes: 0,
+                atom_row_bytes: atom_len,
+                payload_id_hex: atom_id.to_hex(),
+                nbytes: atom_len,
+            }],
+            lcm_atom_dir: Some(peer_atom_dir.clone()),
+        });
+
+        // 1. Missing coordinator lcm_atom_dir must fail closed.
+        let (control_root, control_peer) = sockets();
+        let (root_ch, peer_ch) = sockets();
+        let missing_dir_err = std::thread::scope(|scope| {
+            let sender = scope.spawn(|| {
+                let _ = send_rank(
+                    source.clone(),
+                    json!({}),
+                    control_peer.as_raw_fd(),
+                    vec![state(&peer_ch, false)],
+                );
+            });
+            let result = receive_ranks_with_atoms(
+                vec![ReceiveRequest {
+                    control_fd: control_root.as_raw_fd(),
+                    channels: vec![state(&root_ch, true)],
+                    destination: directory.0.join("missing-dir.sources"),
+                }],
+                &directory.0.join("cache"),
+                false,
+                None,
+            );
+            sender.join().unwrap();
+            result
+        })
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(missing_dir_err.contains("lcm_atom_dir"), "{missing_dir_err}");
+
+        // 2. Tampered atom companion bytes on the peer must fail SHA-256 verification on receive.
+        let blob_path = super::super::lcm_atoms::atom_blob_path(&peer_atom_dir, atom_id);
+        let mut raw = fs::read(&blob_path).unwrap();
+        *raw.last_mut().unwrap() ^= 0xFF;
+        fs::write(&blob_path, &raw).unwrap();
+
+        let (control_root, control_peer) = sockets();
+        let (root_ch, peer_ch) = sockets();
+        let tampered_err = std::thread::scope(|scope| {
+            let sender = scope.spawn(|| {
+                let _ = send_rank(
+                    source.clone(),
+                    json!({}),
+                    control_peer.as_raw_fd(),
+                    vec![state(&peer_ch, false)],
+                );
+            });
+            let result = receive_ranks_with_atoms(
+                vec![ReceiveRequest {
+                    control_fd: control_root.as_raw_fd(),
+                    channels: vec![state(&root_ch, true)],
+                    destination: directory.0.join("tampered.sources"),
+                }],
+                &directory.0.join("cache"),
+                false,
+                Some(&root_atom_dir),
+            );
+            sender.join().unwrap();
+            result
+        })
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(tampered_err.contains("digest"), "{tampered_err}");
+        assert!(!super::super::lcm_atoms::atom_blob_path(&root_atom_dir, atom_id).exists());
+
+        // 3. Corrupt/truncated pre-existing coordinator atom header must fail closed on cache hit.
+        let cached_path = super::super::lcm_atoms::atom_blob_path(&root_atom_dir, atom_id);
+        fs::create_dir_all(cached_path.parent().unwrap()).unwrap();
+        fs::write(&cached_path, b"not-a-valid-safetensors-container").unwrap();
+        let (control_root, control_peer) = sockets();
+        let (root_ch, peer_ch) = sockets();
+        let corrupt_cached_err = std::thread::scope(|scope| {
+            let sender = scope.spawn(|| {
+                let _ = send_rank(
+                    source.clone(),
+                    json!({}),
+                    control_peer.as_raw_fd(),
+                    vec![state(&peer_ch, false)],
+                );
+            });
+            let result = receive_ranks_with_atoms(
+                vec![ReceiveRequest {
+                    control_fd: control_root.as_raw_fd(),
+                    channels: vec![state(&root_ch, true)],
+                    destination: directory.0.join("corrupt-cached.sources"),
+                }],
+                &directory.0.join("cache"),
+                false,
+                Some(&root_atom_dir),
+            );
+            sender.join().unwrap();
+            result
+        })
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(
+            corrupt_cached_err.contains("open LCM atom companion"),
+            "{corrupt_cached_err}"
+        );
+
+        // 4. Truncated peer atom companion shorter than its declared tensor length fails before streaming.
+        fs::remove_file(&cached_path).unwrap();
+        let (control_root, control_peer) = sockets();
+        let (root_ch, peer_ch) = sockets();
+        let mut bad_files = BTreeMap::new();
+        bad_files.insert(
+            peer_dir.join("rank.payload"),
+            Source {
+                size: 8,
+                sha256: "00".repeat(32),
+                blob: false,
+                payload: None,
+                lcm_atom: None,
+            },
+        );
+        bad_files.insert(
+            blob_path.clone(),
+            Source {
+                size: atom_len - 1,
+                sha256: atom_id.to_hex(),
+                blob: false,
+                payload: None,
+                lcm_atom: Some(atom_id.to_hex()),
+            },
+        );
+        let truncated_err = std::thread::scope(|scope| {
+            let sender = scope.spawn(|| {
+                let mut sock = Socket::borrow(control_peer.as_raw_fd()).unwrap();
+                let _ = send_control(
+                    &mut sock,
+                    &Manifest {
+                        version: PROTOCOL,
+                        output: source.clone(),
+                        files: bad_files,
+                        inventory: json!({}),
+                    },
+                );
+            });
+            let result = receive_ranks_with_atoms(
+                vec![ReceiveRequest {
+                    control_fd: control_root.as_raw_fd(),
+                    channels: vec![state(&root_ch, true)],
+                    destination: directory.0.join("truncated.sources"),
+                }],
+                &directory.0.join("cache"),
+                false,
+                Some(&root_atom_dir),
+            );
+            sender.join().unwrap();
+            result
+        })
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(
+            truncated_err.contains("invalid declared LCM atom size"),
+            "{truncated_err}"
+        );
+        let _ = peer_ch;
     }
 }

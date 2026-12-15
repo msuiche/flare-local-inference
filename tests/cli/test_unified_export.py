@@ -1423,3 +1423,446 @@ def test_export_unified_single_tp_leaves_tuning_gpus_unchanged(tmp_path, monkeyp
         assert len(seen_cmds) == 2
         for cmd in seen_cmds:
             assert cmd[cmd.index("--tuning-gpus") + 1] == "0-3"
+
+
+def test_export_unified_multi_host_tp3_tp4_plans_dispatches_and_assembles(tmp_path, monkeypatch):
+    import ignition.cli.serve as serve_mod
+    from ignition.cli.config import Configuration
+    from ignition.errors import UsageError
+    from ignition.parameters import ParameterContext, RecipeParameters
+    from ignition.preparation import core_snapshot, host_ranks
+
+    cfg = Configuration(
+        tmp_path / "config.toml",
+        {
+            "paths": {
+                "hub_cache": str(tmp_path / "hub"),
+                "kernel_cache": str(tmp_path / "kernels"),
+                "core_cache": str(tmp_path / "cores"),
+                "export_staging": str(tmp_path / "staging"),
+            },
+        },
+        True,
+    )
+    local_gpu = SimpleNamespace(
+        index=0, name="NVIDIA GB10", uuid="GPU-0",
+        total_bytes=128 << 30, free_bytes=120 << 30, capability=(12, 1), integrated=True,
+    )
+    monkeypatch.setattr(serve_mod.Host, "discover", classmethod(lambda cls: SimpleNamespace(gpus=(local_gpu,))))
+    monkeypatch.setattr(host_ranks, "source_identity", lambda: "src-id")
+    monkeypatch.setattr(
+        host_ranks, "local_topology",
+        lambda gpu: {"host": "maxwell", "boot_id": "boot-0", "gpu": {
+            "name": gpu.name, "uuid": gpu.uuid, "total_bytes": gpu.total_bytes,
+            "free_bytes": gpu.free_bytes, "capability": list(gpu.capability), "integrated": True,
+        }, "rdma": []},
+    )
+
+    params = RecipeParameters()
+    ctx = ParameterContext(root=params, defaults=params, command="export")
+    model = SimpleNamespace(
+        recipe=SimpleNamespace(export_repository=None, parameters=params),
+        checkpoint=SimpleNamespace(alias="ds41-test"),
+        cached=lambda hub: True,
+        directory=None,
+    )
+
+    # Reject max --tp > --ranks and missing --rendezvous before touching sockets.
+    bad_tp_args = SimpleNamespace(
+        ranks=3, rendezvous="127.0.0.1:29700", gpus="0", tuning_gpus=None,
+        no_weights=False, reuse_weights=False, roce_ring=False, roce_chain=False,
+        _raw_argv=["export", "ds41-test", "--ranks", "3", "--rendezvous", "127.0.0.1:29700", "--tp", "3,4"],
+        _option_arities={},
+    )
+    with pytest.raises(UsageError, match="max --tp 4 exceeds --ranks 3"):
+        serve_mod._export_unified(
+            bad_tp_args, cfg, model, None, cache=cfg.directory("core_cache"),
+            repository=None, parameters=params, context=ctx, tp_sizes=(3, 4),
+        )
+
+    no_rv_args = SimpleNamespace(
+        ranks=4, rendezvous=None, gpus="0", tuning_gpus=None,
+        no_weights=False, reuse_weights=False, roce_ring=False, roce_chain=False,
+        _raw_argv=["export", "ds41-test", "--ranks", "4", "--tp", "3,4"],
+        _option_arities={},
+    )
+    with pytest.raises(UsageError, match="--rendezvous"):
+        serve_mod._export_unified(
+            no_rv_args, cfg, model, None, cache=cfg.directory("core_cache"),
+            repository=None, parameters=params, context=ctx, tp_sizes=(3, 4),
+        )
+
+    # Full multi-host TP3 + TP4 flow: upfront cluster planning, child dispatch, and LCM assembly.
+    planned_calls = []
+    monkeypatch.setattr(
+        serve_mod.planning, "plan",
+        lambda recipe, checkpoint, gpus, **kw: planned_calls.append((len(gpus), kw.get("lcm_shards"))),
+    )
+    monkeypatch.setattr(
+        serve_mod, "_publisher",
+        lambda *a, **kw: SimpleNamespace(development=False, namespace="test-ns"),
+    )
+    monkeypatch.setattr(
+        host_ranks, "bind_rendezvous_socket",
+        lambda host: (None, f"{host}:{39100 + len(dispatched)}"),
+    )
+
+    dispatched = []
+    finished = []
+    child_cmds = []
+
+    class FakeSession:
+        def __init__(self, address, world, *, identity, topology):
+            self.world = world
+            self.topology = topology
+
+        def accept(self, *, report=None):
+            return tuple(
+                {"host": f"spark-{i}", "boot_id": f"boot-{i}", "gpu": {
+                    "name": "NVIDIA GB10", "uuid": f"GPU-{i}", "total_bytes": 128 << 30,
+                    "free_bytes": 120 << 30, "capability": [12, 1], "integrated": True,
+                }, "rdma": []}
+                for i in range(self.world)
+            )
+
+        def run_child(self, child_world, child_rv, *, label, root_runner):
+            dispatched.append((label, child_world, child_rv))
+            root_runner()
+
+        def finish(self):
+            finished.append(True)
+
+        def abort(self):
+            finished.append("aborted")
+
+    assembled = {}
+
+    def fake_assemble(child_dirs, out_dir, **kw):
+        assembled["child_dirs"] = list(child_dirs)
+        assembled["fail_on_divergence"] = kw.get("fail_on_divergence")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        return SimpleNamespace(
+            payloads=42, total_bytes=300 << 30, shared_bytes=20 << 30,
+            shard_bytes=260 << 30, per_tp_bytes=20 << 30, divergences=(),
+        )
+
+    monkeypatch.setattr(core_snapshot, "payload_assemble_lcm", fake_assemble)
+    monkeypatch.setattr(
+        core_snapshot, "payload_convert_cache",
+        lambda combined_dir, cache, **kw: SimpleNamespace(entry_path=cache / "models/ds41/unified"),
+    )
+
+    def fake_runner(cmd, *, label):
+        child_cmds.append((label, list(cmd)))
+        dest = Path(cmd[cmd.index("--_export-destination") + 1])
+        dest.mkdir(parents=True, exist_ok=True)
+
+    args = SimpleNamespace(
+        ranks=4, rendezvous="10.200.0.12:29700", gpus="0", tuning_gpus=None,
+        no_weights=False, reuse_weights=False, roce_ring=False, roce_chain=False,
+        fail_on_divergence=False,
+        _raw_argv=[
+            "export", "ds41-test", "--ranks", "4", "--rendezvous", "10.200.0.12:29700",
+            "--tp", "3,4", "--gpus", "0",
+        ],
+        _option_arities={},
+    )
+    rc = serve_mod._export_unified(
+        args, cfg, model, None, cache=cfg.directory("core_cache"),
+        repository=None, parameters=params, context=ctx, tp_sizes=(3, 4),
+        runner=fake_runner, session_factory=FakeSession,
+    )
+    assert rc == 0
+    assert planned_calls == [(3, 12), (4, 12)]
+    assert dispatched == [
+        ("tp3", 3, "10.200.0.12:39100"),
+        ("tp4", 4, "10.200.0.12:39101"),
+    ]
+    assert finished == [True]
+    assert len(assembled["child_dirs"]) == 2
+    # Both child commands must share the same --_lcm-atom-dir and --_lcm-shards 12.
+    atom_dirs = set()
+    for (label, cmd), expected_ranks, expected_rv in zip(
+        child_cmds, (3, 4), ("10.200.0.12:39100", "10.200.0.12:39101"), strict=True
+    ):
+        assert "--tp" not in cmd
+        assert cmd[cmd.index("--ranks") + 1] == str(expected_ranks)
+        assert cmd[cmd.index("--rendezvous") + 1] == expected_rv
+        assert cmd[cmd.index("--_lcm-shards") + 1] == "12"
+        atom_dirs.add(cmd[cmd.index("--_lcm-atom-dir") + 1])
+    assert len(atom_dirs) == 1
+
+
+def test_export_unified_multi_host_mixed_tp1_strips_multi_host_flags_and_normalizes_plan(tmp_path, monkeypatch):
+    from dataclasses import replace
+    import ignition.cli.serve as serve_mod
+    from ignition.cli.config import Configuration
+    from ignition.parameters import ParameterContext, RecipeParameters
+    from ignition.preparation import core_snapshot, host_ranks
+
+    cfg = Configuration(
+        tmp_path / "config.toml",
+        {
+            "paths": {
+                "hub_cache": str(tmp_path / "hub"),
+                "kernel_cache": str(tmp_path / "kernels"),
+                "core_cache": str(tmp_path / "cores"),
+                "export_staging": str(tmp_path / "staging"),
+            },
+        },
+        True,
+    )
+    local_gpu = SimpleNamespace(
+        index=0, name="NVIDIA GB10", uuid="GPU-0",
+        total_bytes=128 << 30, free_bytes=120 << 30, capability=(12, 1), integrated=True,
+    )
+    monkeypatch.setattr(serve_mod.Host, "discover", classmethod(lambda cls: SimpleNamespace(gpus=(local_gpu,))))
+    monkeypatch.setattr(host_ranks, "source_identity", lambda: "src-id")
+    monkeypatch.setattr(
+        host_ranks, "local_topology",
+        lambda gpu: {"host": "spark-0", "boot_id": "boot-0", "gpu": {
+            "name": gpu.name, "uuid": gpu.uuid, "total_bytes": gpu.total_bytes,
+            "free_bytes": gpu.free_bytes, "capability": list(gpu.capability), "integrated": True,
+        }, "rdma": []},
+    )
+    monkeypatch.setattr(
+        serve_mod, "_publisher",
+        lambda *a, **kw: SimpleNamespace(development=False, namespace="test-ns"),
+    )
+    monkeypatch.setattr(
+        host_ranks, "bind_rendezvous_socket",
+        lambda host: (None, f"{host}:39200"),
+    )
+    monkeypatch.setattr(
+        core_snapshot, "payload_assemble_lcm",
+        lambda child_dirs, out_dir, **kw: (out_dir.mkdir(parents=True, exist_ok=True), SimpleNamespace(payloads=10))[1],
+    )
+    monkeypatch.setattr(
+        core_snapshot, "payload_convert_cache",
+        lambda combined_dir, cache, **kw: SimpleNamespace(entry_path=cache / "models/demo/unified"),
+    )
+
+    planned = []
+    monkeypatch.setattr(
+        serve_mod.planning, "plan",
+        lambda recipe, checkpoint, gpus, **kw: planned.append((
+            len(gpus),
+            kw["parameters"].multi_host,
+            kw["parameters"].roce_ring,
+            kw["parameters"].roce_chain,
+            kw.get("lcm_shards"),
+        )),
+    )
+
+    dispatched = []
+    child_cmds = []
+
+    class FakeSession:
+        def __init__(self, address, world, *, identity, topology):
+            self.world = world
+
+        def accept(self, *, report=None):
+            return tuple(
+                {"host": f"spark-{i}", "boot_id": f"boot-{i}", "gpu": {
+                    "name": "NVIDIA GB10", "uuid": f"GPU-{i}", "total_bytes": 128 << 30,
+                    "free_bytes": 120 << 30, "capability": [12, 1], "integrated": True,
+                }, "rdma": []}
+                for i in range(self.world)
+            )
+
+        def run_child(self, child_world, child_rv, *, label, root_runner, cancel_root=None):
+            dispatched.append((label, child_world, child_rv))
+            root_runner()
+
+        def finish(self):
+            pass
+
+        def abort(self):
+            pass
+
+    def fake_runner(cmd, *, label):
+        child_cmds.append((label, list(cmd)))
+        dest = Path(cmd[cmd.index("--_export-destination") + 1])
+        dest.mkdir(parents=True, exist_ok=True)
+
+    params = replace(RecipeParameters(), multi_host=True, roce_ring=True, roce_chain=False)
+    ctx = ParameterContext(root=params, defaults=params, command="export")
+    model = SimpleNamespace(
+        recipe=SimpleNamespace(export_repository=None, parameters=params),
+        checkpoint=SimpleNamespace(alias="demo"),
+        cached=lambda hub: True,
+        directory=None,
+    )
+    args = SimpleNamespace(
+        ranks=4, rendezvous="10.200.0.12:29700", gpus="0", tuning_gpus=None,
+        no_weights=False, reuse_weights=False, roce_ring=True, roce_chain=False,
+        fail_on_divergence=False,
+        _raw_argv=[
+            "export", "demo", "--ranks", "4", "--rendezvous", "10.200.0.12:29700",
+            "--tp", "1,4", "--gpus", "0", "--roce-ring", "--checkpoint-token-file", "/tmp/tok",
+            "--transfer-streams", "8",
+        ],
+        _option_arities={},
+    )
+    rc = serve_mod._export_unified(
+        args, cfg, model, None, cache=cfg.directory("core_cache"),
+        repository=None, parameters=params, context=ctx, tp_sizes=(1, 4),
+        runner=fake_runner, session_factory=FakeSession,
+    )
+    assert rc == 0
+    # TP1 planning normalizes multi_host/roce_ring to False while TP4 keeps them True.
+    assert planned == [
+        (1, False, False, False, 4),
+        (4, True, True, False, 4),
+    ]
+    # Only TP4 dispatches through session.run_child; TP1 runs locally via runner directly.
+    assert dispatched == [("tp4", 4, "10.200.0.12:39200")]
+    assert [label for label, _ in child_cmds] == ["tp1", "tp4"]
+    tp1_cmd = child_cmds[0][1]
+    for stripped in ("--ranks", "--rendezvous", "--roce-ring", "--checkpoint-token-file", "--transfer-streams"):
+        assert stripped not in tp1_cmd
+    assert tp1_cmd[tp1_cmd.index("--gpus") + 1] == "0"
+    assert tp1_cmd[tp1_cmd.index("--_lcm-shards") + 1] == "4"
+
+
+def test_export_unified_multi_host_sigterm_tears_down_child_session_and_staging(tmp_path):
+    import json
+    import os
+    import signal
+    import subprocess
+    import sys
+    import time
+
+    from ignition.cli import _parser
+    from ignition.cli import serve as serve_mod
+
+    # `--_session-parent-pid` is registered on `export`, and a dead parent PID fails closed immediately.
+    parsed = _parser().parse_args([
+        "export", "demo", "--_session-parent-pid", str(os.getpid() + 999999),
+    ])
+    assert parsed.session_parent_pid == os.getpid() + 999999
+    if sys.platform == "linux":
+        assert serve_mod.export(parsed) == 1
+
+    # Spawn a real outer process running `_export_unified` on the production `_run_unified_child`
+    # path with a sleeping detached child, send SIGTERM (mirroring Orbit PREPARE cancellation),
+    # and verify the detached child is killed promptly, session.abort() ran, and work_dir is removed.
+    child_info = tmp_path / "child.json"
+    aborted_flag = tmp_path / "aborted.txt"
+    staging_dir = tmp_path / "staging"
+    staging_dir.mkdir()
+    outer_script = f"""
+import json, os, sys, time
+from pathlib import Path
+from types import SimpleNamespace
+import ignition.cli.serve as serve_mod
+from ignition.cli.config import Configuration
+from ignition.parameters import ParameterContext, RecipeParameters
+from ignition.preparation import host_ranks
+
+cfg = Configuration(
+    Path({str(tmp_path / "config.toml")!r}),
+    {{"paths": {{
+        "hub_cache": {str(tmp_path / "hub")!r},
+        "kernel_cache": {str(tmp_path / "kernels")!r},
+        "core_cache": {str(tmp_path / "cores")!r},
+        "export_staging": {str(staging_dir)!r},
+    }}}},
+    True,
+)
+local_gpu = SimpleNamespace(
+    index=0, name="NVIDIA GB10", uuid="GPU-0",
+    total_bytes=128 << 30, free_bytes=120 << 30, capability=(12, 1), integrated=True,
+)
+serve_mod.Host.discover = classmethod(lambda cls: SimpleNamespace(gpus=(local_gpu,)))
+host_ranks.source_identity = lambda: "src-id"
+host_ranks.local_topology = lambda gpu: {{
+    "host": "spark-0", "boot_id": "boot-0",
+    "gpu": {{"name": gpu.name, "uuid": gpu.uuid, "total_bytes": gpu.total_bytes,
+            "free_bytes": gpu.free_bytes, "capability": list(gpu.capability), "integrated": True}},
+    "rdma": [],
+}}
+serve_mod.planning.plan = lambda *a, **kw: None
+serve_mod._publisher = lambda *a, **kw: SimpleNamespace(development=False, namespace="test-ns")
+
+child_snippet = (
+    "import json, os, sys, time; "
+    "open(" + repr({str(child_info)!r}) + ", 'w').write(json.dumps({{'pid': os.getpid(), 'argv': sys.argv[1:]}})); "
+    "time.sleep(60)"
+)
+serve_mod._child_command = lambda argv: [sys.executable, "-c", child_snippet, *argv]
+
+class FakeSession:
+    def __init__(self, address, world, *, identity, topology):
+        self.world = world
+
+    def accept(self, *, report=None):
+        return tuple(
+            {{"host": f"spark-{{i}}", "boot_id": f"boot-{{i}}", "gpu": {{
+                "name": "NVIDIA GB10", "uuid": f"GPU-{{i}}", "total_bytes": 128 << 30,
+                "free_bytes": 120 << 30, "capability": [12, 1], "integrated": True,
+            }}, "rdma": []}}
+            for i in range(self.world)
+        )
+
+    def run_child(self, child_world, child_rv, *, label, root_runner, cancel_root=None):
+        root_runner()
+
+    def finish(self):
+        pass
+
+    def abort(self):
+        Path({str(aborted_flag)!r}).write_text("aborted")
+
+params = RecipeParameters()
+ctx = ParameterContext(root=params, defaults=params, command="export")
+model = SimpleNamespace(
+    recipe=SimpleNamespace(export_repository=None, parameters=params),
+    checkpoint=SimpleNamespace(alias="demo"),
+    cached=lambda hub: True,
+    directory=None,
+)
+args = SimpleNamespace(
+    ranks=2, rendezvous="127.0.0.1:29700", gpus="0", tuning_gpus=None,
+    no_weights=False, reuse_weights=False, roce_ring=False, roce_chain=False,
+    fail_on_divergence=False,
+    _raw_argv=["export", "demo", "--ranks", "2", "--rendezvous", "127.0.0.1:29700", "--tp", "1,2", "--gpus", "0"],
+    _option_arities={{}},
+)
+# Run only the TP2 multi-host child by passing tp_sizes=(2,) with unified entries.
+serve_mod._export_unified(
+    args, cfg, model, None, cache=cfg.directory("core_cache"),
+    repository=None, parameters=params, context=ctx, tp_sizes=(2,),
+    session_factory=FakeSession,
+)
+"""
+    outer = subprocess.Popen([sys.executable, "-c", outer_script], stderr=subprocess.PIPE, text=True)
+    deadline = time.monotonic() + 5.0
+    while not child_info.exists() or not child_info.read_text().strip():
+        assert outer.poll() is None, f"outer exited early: {outer.stderr.read()}"
+        assert time.monotonic() < deadline, "detached root child did not start"
+        time.sleep(0.02)
+
+    recorded = json.loads(child_info.read_text())
+    child_pid = int(recorded["pid"])
+    child_argv = recorded["argv"]
+    assert "--_rendezvous-fd" in child_argv
+    if sys.platform == "linux":
+        assert child_argv[child_argv.index("--_session-parent-pid") + 1] == str(outer.pid)
+
+    outer.send_signal(signal.SIGTERM)
+    rc = outer.wait(timeout=3.0)
+    assert rc == 128 + signal.SIGTERM, f"expected 128+SIGTERM, got {rc}: {outer.stderr.read()}"
+    assert aborted_flag.read_text() == "aborted"
+    assert list(staging_dir.glob(".unified-export-*")) == []
+
+    deadline = time.monotonic() + 2.0
+    alive = True
+    while time.monotonic() < deadline:
+        try:
+            os.kill(child_pid, 0)
+        except ProcessLookupError:
+            alive = False
+            break
+        time.sleep(0.02)
+    assert not alive, f"detached root child {child_pid} survived SIGTERM of _export_unified"

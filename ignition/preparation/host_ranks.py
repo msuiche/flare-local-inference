@@ -20,15 +20,19 @@ The executor connection carries Helios's per-step coordination, or rank zero's
 steps under Ignition's diagnostic direct execution (`ignition debug-serve --direct`).
 """
 
+import contextlib
 import fcntl
 import json
 import os
 import pickle
-import contextlib
 import secrets
 import select
+import shutil
 import socket
 import struct
+import subprocess
+import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -101,6 +105,24 @@ def _restore_export_channels(channels, states):
         raise RuntimeError("native export channel count differs")
     for channel, state in zip(channels, states, strict=True):
         channel.sent, channel.received = state["sent"], state["received"]
+
+
+def _release_exported_rank_resources(model, storage, core) -> None:
+    """Release captured GPU weights, graphs, and host regions once a rank's export is staged on disk."""
+    from .host_memory import release_unused
+
+    if core is not None and hasattr(core, "owners"):
+        core.owners = ()
+    close_model = getattr(model, "close", None)
+    if callable(close_model):
+        close_model()
+    if storage is not None:
+        for region in getattr(storage, "host_regions", ()):
+            region.close()
+    torch = sys.modules.get("torch")
+    if torch is not None and torch.cuda.is_initialized():
+        torch.cuda.empty_cache()
+    release_unused()
 
 
 def send_export_sources(control, core, inventory, *, channels):
@@ -221,23 +243,94 @@ def _remap_peer_config(config, *, kernel_cache):
     return config
 
 
-class HostRendezvous:
-    """Rank zero's listener: admits one process per peer rank, each on its own host."""
+def ignition_child_command(child_argv):
+    """Build an executable argv prefix invoking the current Ignition entrypoint."""
+    argv0 = sys.argv[0] if sys.argv else ""
+    if argv0 and Path(argv0).is_file() and os.access(argv0, os.X_OK):
+        return [argv0, *child_argv]
+    main_mod = sys.modules.get("__main__")
+    spec = getattr(main_mod, "__spec__", None)
+    if spec is not None and getattr(spec, "name", None):
+        return [sys.executable, "-m", spec.name, *child_argv]
+    return [sys.executable, "-m", "ignition.cli", *child_argv]
 
-    def __init__(self, address, world, *, identity, topology, checkpoint_token_file="~/.config/flare/agent.token",
-                 checkpoint_fabric=None, b12x_environment=()):
+
+def bind_rendezvous_socket(host: str):
+    """Bind an inheritable TCP listening socket on an ephemeral port of `host`."""
+    sock = socket.create_server((host, 0), reuse_port=False)
+    try:
+        os.set_inheritable(sock.fileno(), True)
+        port = int(sock.getsockname()[1])
+        return sock, f"{host}:{port}"
+    except BaseException:
+        sock.close()
+        raise
+
+
+def bind_parent_death_signal(expected_ppid: int) -> bool:
+    """Ask the Linux kernel to send SIGTERM if the supervising parent process dies.
+
+    Returns False if the parent has already exited before `prctl` took effect.
+    """
+    if sys.platform != "linux":
+        return True
+    import ctypes
+    import signal
+
+    pr_set_pdeathsig = 1
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        prctl = libc.prctl
+        prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+        prctl.restype = ctypes.c_int
+        prctl(pr_set_pdeathsig, signal.SIGTERM, 0, 0, 0)
+    except (OSError, AttributeError):
+        return os.getppid() == expected_ppid
+    return os.getppid() == expected_ppid
+
+
+def _terminate_process_group(proc, *, grace_seconds: float = 5.0):
+    import signal
+
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except OSError:
+        try:
+            proc.terminate()
+        except OSError:
+            return
+    try:
+        proc.wait(timeout=grace_seconds)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                return
+        try:
+            proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+class _RendezvousBase:
+    """Shared listener, handshake validation, and peer-topology checks for rank zero."""
+
+    def __init__(self, address, world, *, identity, topology, listener_fd=None):
         if type(world) is not int or not 2 <= world <= MAX_WORLD:
             raise ValueError(f"multi-host tensor parallelism requires between 2 and {MAX_WORLD} ranks")
         self.address, self.world = parse_address(address), world
         self.identity, self.topology = identity, topology
-        self.checkpoint_token_file = checkpoint_token_file
-        self.checkpoint_fabric = checkpoint_fabric
-        self.b12x_environment = _validate_b12x_environment(b12x_environment)
-        self.session = secrets.token_hex(16)
-        self.listener = socket.create_server(self.address, reuse_port=False)
+        if listener_fd is not None:
+            self.listener = socket.socket(fileno=listener_fd)
+            bound = self.listener.getsockname()
+            if isinstance(bound, tuple) and len(bound) >= 2:
+                self.address = (str(bound[0]), int(bound[1]))
+        else:
+            self.listener = socket.create_server(self.address, reuse_port=False)
         self.peers = {}
-        self.store = None
-        # Set once coordinated shutdown begins: peers then exit and close their connections.
         self.stopping = threading.Event()
 
     @property
@@ -249,15 +342,14 @@ class HostRendezvous:
     def topologies(self):
         return (self.topology, *(self.peers[rank].topology for rank in range(1, self.world)))
 
-    def accept(self, *, timeout=None, report=None):
-        """Wait until every peer rank has knocked and opened its executor connection."""
+    def _accept_loop(self, is_ready, missing_ranks, *, timeout=None, report=None):
         deadline = None if timeout is None else time.monotonic() + timeout
-        while len(self.peers) < self.world - 1 or any(peer.executor is None for peer in self.peers.values()):
+        while not is_ready():
             remaining = None if deadline is None else deadline - time.monotonic()
             if remaining is not None and remaining <= 0:
-                missing = [rank for rank in range(1, self.world)
-                           if rank not in self.peers or self.peers[rank].executor is None]
-                raise TimeoutError(f"tensor-parallel ranks {missing} did not join {self.address[0]}:{self.address[1]}")
+                raise TimeoutError(
+                    f"tensor-parallel ranks {missing_ranks()} did not join {self.address[0]}:{self.address[1]}"
+                )
             self.listener.settimeout(remaining)
             try:
                 sock, origin = self.listener.accept()
@@ -275,7 +367,7 @@ class HostRendezvous:
             raise ValueError("every multi-host tensor-parallel rank must run on a different host")
         return self.topologies
 
-    def _admit(self, sock, origin, report):
+    def _receive_hello(self, sock):
         sock.settimeout(_HANDSHAKE_SECONDS)
         hello = receive_json(sock)
         rank = hello.get("rank")
@@ -290,18 +382,197 @@ class HostRendezvous:
             reject(f"rank {rank!r} is outside 1..{self.world - 1}")
         if hello.get("world") != self.world:
             reject(f"world size {hello.get('world')} differs from rank zero's {self.world}")
+        return hello, rank, reject
+
+    def _admit_control(self, sock, origin, hello, rank, reject, reply, report):
+        if hello.get("identity") != self.identity:
+            reject("source identity differs from rank zero's; every host must run the same checkout")
+        if rank in self.peers:
+            reject(f"rank {rank} has already joined")
+        self.peers[rank] = _Peer(rank, hello["topology"], sock)
+        send_json(sock, reply)
+        sock.settimeout(None)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        if report is not None:
+            report(f"rank {rank} joined from {hello['topology']['host']} ({origin[0]})")
+
+
+class HostSessionRendezvous(_RendezvousBase):
+    """Rank zero's multi-deployment coordinator: admits peers once and runs sequential child exports.
+
+    Each child deployment runs in fresh child processes on rank zero and participating peers
+    (`1..child_world-1`) over a fresh per-child rendezvous port, releasing GPU memory and
+    collectives cleanly between deployments while idle ranks wait without touching CUDA.
+    """
+
+    def __init__(self, address, world, *, identity, topology):
+        super().__init__(address, world, identity=identity, topology=topology)
+        self._closed = False
+
+    def accept(self, *, timeout=None, report=None):
+        """Wait until every peer rank has knocked for this multi-deployment session."""
+        return self._accept_loop(
+            lambda: len(self.peers) >= self.world - 1,
+            lambda: [rank for rank in range(1, self.world) if rank not in self.peers],
+            timeout=timeout,
+            report=report,
+        )
+
+    def _admit(self, sock, origin, report):
+        hello, rank, reject = self._receive_hello(sock)
+        if hello.get("channel") != "control":
+            reject(f"unexpected rank channel {hello.get('channel')!r} for multi-deployment session")
+        self._admit_control(sock, origin, hello, rank, reject, {"accepted": True, "mode": "session"}, report)
+
+    def run_child(self, child_world, child_rendezvous, *, label, root_runner, cancel_root=None):
+        """Dispatch one `child_world`-rank child export across peers `1..child_world-1` and run `root_runner`."""
+        if not 2 <= child_world <= self.world:
+            raise ValueError(f"child world size {child_world} must be in 2..{self.world}")
+        active_ranks = list(range(1, child_world))
+        try:
+            for rank in active_ranks:
+                send_json(self.peers[rank].control, {
+                    "cmd": "run_child",
+                    "rendezvous": child_rendezvous,
+                    "world": child_world,
+                    "label": label,
+                })
+        except BaseException:
+            self.abort()
+            raise
+
+        peer_results = {}
+        peer_lock = threading.Lock()
+        peer_failed = threading.Event()
+
+        def wait_peer(rank):
+            try:
+                reply = receive_json(self.peers[rank].control)
+                rc = reply.get("exit_code")
+                outcome = (0, None) if rc == 0 else (rc if isinstance(rc, int) else 1, reply.get("error"))
+            except (OSError, ConnectionError, ValueError) as error:
+                outcome = (1, str(error))
+            with peer_lock:
+                peer_results[rank] = outcome
+            if outcome[0] != 0 and not self.stopping.is_set():
+                peer_failed.set()
+                self.abort()
+                if cancel_root is not None:
+                    cancel_root()
+
+        waiters = [
+            threading.Thread(target=wait_peer, args=(rank,), name=f"flare-session-peer-{rank}", daemon=True)
+            for rank in active_ranks
+        ]
+        for waiter in waiters:
+            waiter.start()
+
+        root_error = None
+        try:
+            root_runner()
+        except BaseException as error:
+            root_error = error
+            self.abort()
+            if not peer_failed.is_set():
+                raise
+        finally:
+            deadline = time.monotonic() + (_SHUTDOWN_SECONDS if (root_error is None and not peer_failed.is_set()) else 10.0)
+            for waiter in waiters:
+                waiter.join(timeout=max(0.1, deadline - time.monotonic()))
+
+        failures = []
+        for rank in active_ranks:
+            if rank not in peer_results:
+                failures.append(f"rank {rank}: timed out waiting for peer exit")
+            else:
+                rc, detail = peer_results[rank]
+                if rc != 0:
+                    suffix = f" ({detail})" if detail else ""
+                    failures.append(f"rank {rank}: exited with code {rc}{suffix}")
+        if failures:
+            self.abort()
+            raise RuntimeError(f"{label} peer export failed: {'; '.join(failures)}")
+        if root_error is not None:
+            raise root_error
+
+    def finish(self):
+        """Notify every peer that all child deployments succeeded and close the session."""
+        if self._closed:
+            return
+        self.stopping.set()
+        self._closed = True
+        try:
+            self.listener.close()
+        except OSError:
+            pass
+        for rank in range(1, self.world):
+            peer = self.peers.get(rank)
+            if peer is None:
+                continue
+            try:
+                send_json(peer.control, {"cmd": "finish"})
+            except OSError:
+                pass
+            try:
+                peer.control.close()
+            except OSError:
+                pass
+
+    def abort(self):
+        """Close the session immediately so every peer terminates any active child export."""
+        if self._closed:
+            return
+        self.stopping.set()
+        self._closed = True
+        try:
+            self.listener.close()
+        except OSError:
+            pass
+        for peer in self.peers.values():
+            for sock in (peer.control, peer.executor):
+                if sock is not None:
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+
+
+class HostRendezvous(_RendezvousBase):
+    """Rank zero's listener: admits one process per peer rank, each on its own host."""
+
+    def __init__(self, address, world, *, identity, topology, checkpoint_token_file="~/.config/flare/agent.token",
+                 checkpoint_fabric=None, b12x_environment=(), listener_fd=None):
+        super().__init__(address, world, identity=identity, topology=topology, listener_fd=listener_fd)
+        self.checkpoint_token_file = checkpoint_token_file
+        self.checkpoint_fabric = checkpoint_fabric
+        self.b12x_environment = _validate_b12x_environment(b12x_environment)
+        self.session = secrets.token_hex(16)
+        self.store = None
+
+    def accept(self, *, timeout=None, report=None):
+        """Wait until every peer rank has knocked and opened its executor connection."""
+        return self._accept_loop(
+            lambda: len(self.peers) >= self.world - 1 and all(peer.executor is not None for peer in self.peers.values()),
+            lambda: [
+                rank for rank in range(1, self.world)
+                if rank not in self.peers or self.peers[rank].executor is None
+            ],
+            timeout=timeout,
+            report=report,
+        )
+
+    def _admit(self, sock, origin, report):
+        hello, rank, reject = self._receive_hello(sock)
         if hello.get("channel") == "control":
-            if hello.get("identity") != self.identity:
-                reject("source identity differs from rank zero's; every host must run the same checkout")
-            if rank in self.peers:
-                reject(f"rank {rank} has already joined")
-            self.peers[rank] = _Peer(rank, hello["topology"], sock)
-            send_json(sock, {"accepted": True, "session": self.session,
-                             "b12x_environment": self.b12x_environment})
-            sock.settimeout(None)
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            if report is not None:
-                report(f"rank {rank} joined from {hello['topology']['host']} ({origin[0]})")
+            self._admit_control(
+                sock, origin, hello, rank, reject,
+                {"accepted": True, "session": self.session, "b12x_environment": self.b12x_environment},
+                report,
+            )
         elif hello.get("channel") == "executor":
             peer = self.peers.get(rank)
             if hello.get("session") != self.session or peer is None or peer.executor is not None:
@@ -480,12 +751,13 @@ class HostRankGroup:
             raise ValueError("final model publication requires a signing publisher")
         if self.checkpoint_fabric is None:
             raise RuntimeError("multi-host export requires established checkpoint fabric channels")
-        # Export always needs the configured core cache; fail before creating a
-        # workspace or commanding peers rather than degrading to an unusable path.
+        # Cache-only exports require the configured core cache; throwaway child exports
+        # written directly to `path` may omit the cache unless `--no-weights` or
+        # `--reuse-weights` needs it.
         settings = _OPTIONS.get()
-        if settings is None or settings.cache is None:
-            raise RuntimeError("export requires the configured core cache")
         cache_only = path is None
+        if settings is None or (settings.cache is None and (cache_only or settings.no_weights or settings.reuse_weights is not None)):
+            raise RuntimeError("export requires the configured core cache")
         native_stage = flare_heliopause.NativeExportStage(
             None if cache_only else Path(path), staging, settings.cache)
         try:
@@ -496,34 +768,48 @@ class HostRankGroup:
             with bind_export_options(settings):
                 core = export_model(self.model, images, storage, roots[0], options=options,
                                        progress=progress, sources=True)
+                root_inventory = core.memory_inventory
+                # Rank zero's cache objects must outlive the prepared model: retain
+                # them before releasing local GPU/host preparation storage so peer
+                # reception does not compete with resident weights on unified memory.
+                with phase(progress, "Release local preparation resources"):
+                    if settings.cache is not None:
+                        native_stage.retain_sources([roots[0]])
+                    _release_exported_rank_resources(self.model, storage, core)
+                    core = None
                 channels = [[self.checkpoint_fabric.readers[rank, stream].channel
                              for stream in range(self.checkpoint_fabric.streams)]
                             for rank in range(1, self.rendezvous.world)]
                 requests = [dict(control_fd=control.fileno(), channels=_export_channels(rank_channels),
                                  destination=str(roots[rank]))
                             for rank, (control, rank_channels) in enumerate(zip(self.controls, channels, strict=True), 1)]
+                receive_cache = settings.cache
+                if receive_cache is None:
+                    receive_cache = Path(native_stage.path) / "receive-cache"
+                    receive_cache.mkdir(parents=True, exist_ok=True)
                 try:
-                    received = json.loads(flare_heliopause.export_receive_ranks(
-                        json.dumps(requests), settings.cache, settings.no_weights,
-                        (self.controls, channels, self.checkpoint_fabric), native_stage))
+                    receive_args = (
+                        json.dumps(requests), receive_cache, settings.no_weights,
+                        (self.controls, channels, self.checkpoint_fabric), native_stage,
+                    )
+                    if settings.lcm_atom_dir is not None:
+                        received = json.loads(flare_heliopause.export_receive_ranks(
+                            *receive_args, settings.lcm_atom_dir))
+                    else:
+                        received = json.loads(flare_heliopause.export_receive_ranks(*receive_args))
                     for rank_channels, result in zip(channels, received, strict=True):
                         _restore_export_channels(rank_channels, result["channels"])
                 finally:
                     self._close_checkpoint_fabric()
-                inventories = [core.memory_inventory, *(result["inventory"] for result in received)]
+                inventories = [root_inventory, *(result["inventory"] for result in received)]
                 for rank, result in enumerate(received, 1):
                     report = result["stats"]
                     if progress is not None:
                         progress(f"received rank {rank} export: {report['payload_bytes'] / (1 << 30):.2f} GiB "
                                  f"via {report['transport']} ({report['streams']} streams, "
                                  f"{report['payload_seconds']:.2f}s, {report['payload_gbps']:.2f} Gbit/s)")
-                # Rank zero's cache objects must outlive the prepared model: retain
-                # them before closing it and before peers close.
                 with phase(progress, "Release preparation resources"):
-                    native_stage.retain_sources([roots[0]])
                     self.close()
-                    for region in storage.host_regions:
-                        region.close()
                 # The stage retains the received and local cache-object leases, so
                 # `combine` still sees them after peer processes exit.
                 result = combine(None if cache_only else path, roots, [], publisher=publisher,
@@ -618,6 +904,10 @@ def knock(address, rank, world, *, identity, topology, timeout=600.0, report=Non
 
     control, reply = connect({"protocol": PROTOCOL, "channel": "control", "rank": rank, "world": world,
                               "identity": identity, "topology": topology})
+    if reply.get("mode") == "session":
+        if report is not None:
+            report(f"joined rank zero multi-deployment session at {host}:{port} as rank {rank} of {world}")
+        return control, None, None
     try:
         b12x_environment = _validate_b12x_environment(reply.get("b12x_environment"))
         executor, _ = connect({"protocol": PROTOCOL, "channel": "executor", "rank": rank, "world": world,
@@ -628,6 +918,118 @@ def knock(address, rank, world, *, identity, topology, timeout=600.0, report=Non
     if report is not None:
         report(f"joined rank zero at {host}:{port} as rank {rank} of {world}")
     return control, executor, b12x_environment
+
+
+def serve_peer_session(control, *, rank, gpu, config=None, checkpoint_token_file=None,
+                       progress=None, runner=None):
+    """Supervise fresh child `ignition join` processes for a multi-deployment export session."""
+    import signal
+
+    finished = threading.Event()
+    child_active = threading.Event()
+    proc_lock = threading.Lock()
+    active_proc = [None]
+    disconnected = threading.Event()
+    terminated_signal = [None]
+
+    def _stop_active_child(*, grace_seconds: float):
+        with proc_lock:
+            proc = active_proc[0]
+        if proc is not None and proc.poll() is None:
+            _terminate_process_group(proc, grace_seconds=grace_seconds)
+
+    def watch_disconnect():
+        poller = select.poll()
+        poller.register(control.fileno(), select.POLLRDHUP | select.POLLHUP | select.POLLERR)
+        while not finished.is_set():
+            events = poller.poll(200)
+            if finished.is_set():
+                return
+            if events and child_active.is_set():
+                disconnected.set()
+                _stop_active_child(grace_seconds=5.0)
+                return
+
+    previous_sigterm = None
+    install_sigterm = threading.current_thread() is threading.main_thread()
+    if install_sigterm:
+        def _handle_sigterm(signum, _frame):
+            # Avoid acquiring proc_lock or Event locks inside a signal handler;
+            # unwinding via SystemExit runs the finally blocks below once.
+            terminated_signal[0] = signum
+            raise SystemExit(128 + signum)
+
+        previous_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+
+    watcher = threading.Thread(target=watch_disconnect, name="flare-peer-session-watch", daemon=True)
+    watcher.start()
+    try:
+        while True:
+            try:
+                command = receive_json(control)
+            except (OSError, ConnectionError):
+                return 1
+            cmd = command.get("cmd")
+            if cmd == "finish":
+                if progress is not None:
+                    progress("multi-deployment session complete")
+                return 0
+            if cmd != "run_child":
+                raise RuntimeError(f"unexpected peer session command {cmd!r}")
+            child_rv = command["rendezvous"]
+            child_world = int(command["world"])
+            label = command.get("label", f"tp{child_world}")
+            if progress is not None:
+                progress(f"starting {label} child join (ranks={child_world}, rendezvous={child_rv})")
+            child_argv = [
+                "join", child_rv,
+                "--rank", str(rank),
+                "--ranks", str(child_world),
+                "--gpu", str(gpu),
+            ]
+            if config is not None:
+                child_argv.extend(["--config", str(config)])
+            if checkpoint_token_file is not None:
+                child_argv.extend(["--checkpoint-token-file", str(checkpoint_token_file)])
+            if runner is None and sys.platform == "linux":
+                child_argv.extend(["--_session-parent-pid", str(os.getpid())])
+            full_cmd = ignition_child_command(child_argv)
+            if runner is not None:
+                rc = int(runner(full_cmd, label=label))
+            else:
+                proc = None
+                try:
+                    proc = subprocess.Popen(full_cmd, start_new_session=True)
+                    with proc_lock:
+                        active_proc[0] = proc
+                    child_active.set()
+                    rc = proc.wait()
+                finally:
+                    child_active.clear()
+                    with proc_lock:
+                        active_proc[0] = None
+                    if proc is not None and proc.poll() is None:
+                        _terminate_process_group(
+                            proc,
+                            grace_seconds=0.15 if terminated_signal[0] else 5.0,
+                        )
+            if disconnected.is_set():
+                return 1
+            try:
+                send_json(control, {"exit_code": rc})
+            except OSError:
+                return 1
+            if rc != 0:
+                return rc
+    finally:
+        finished.set()
+        _stop_active_child(grace_seconds=0.15 if terminated_signal[0] else 5.0)
+        if install_sigterm and previous_sigterm is not None:
+            signal.signal(signal.SIGTERM, previous_sigterm)
+        try:
+            control.close()
+        except OSError:
+            pass
 
 
 def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, export_staging=None,
@@ -642,8 +1044,26 @@ def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, expo
 
     finished = threading.Event()
     owned_sources = []
+    peer_lcm_atom_dir = [None]
+
+    def _cleanup_peer_atom_dir():
+        atom_path = peer_lcm_atom_dir[0]
+        if atom_path is not None:
+            peer_lcm_atom_dir[0] = None
+            shutil.rmtree(atom_path, ignore_errors=True)
+
+    def _ensure_peer_atom_dir():
+        if peer_lcm_atom_dir[0] is None:
+            staging_parent = export_staging if export_staging is not None else core_cache
+            if staging_parent is not None:
+                Path(staging_parent).mkdir(parents=True, exist_ok=True)
+            peer_lcm_atom_dir[0] = Path(
+                tempfile.mkdtemp(prefix=f".flare-peer-atoms-r{rank}-", dir=staging_parent)
+            )
+        return peer_lcm_atom_dir[0]
+
     _watch_until_closed([control], finished, "rank zero disconnected before shutdown",
-                        cleanup=lambda: [source.close() for source in owned_sources])
+                        cleanup=lambda: ([source.close() for source in owned_sources], _cleanup_peer_atom_dir()))
     # Rank zero coordinates shutdown; a terminal interrupt must not end a peer mid-drain.
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     source = source_scope = fabric = None
@@ -681,14 +1101,20 @@ def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, expo
         recorder = storage = None
         prep_options = assignment.get("export_options")
         prep_lcm_shards = assignment.get("lcm_shards") if prep_options is None else prep_options.lcm_shards
+        prep_atom_dir = (
+            _ensure_peer_atom_dir()
+            if prep_options is not None and prep_options.lcm_atom_dir is not None
+            else None
+        )
+        prep_cache = None if (prep_options is not None and prep_options.cache is None) else core_cache
         prep_context = (
             bind_peer_export_options(
-                core_cache,
+                prep_cache,
                 no_weights=False if prep_options is None else prep_options.no_weights,
                 reuse_weights=None if prep_options is None else prep_options.reuse_weights,
                 kernel_cache=kernel_cache,
                 remote_cache=True if prep_options is None else prep_options.remote_cache,
-                lcm_atom_dir=None if prep_options is None else prep_options.lcm_atom_dir,
+                lcm_atom_dir=prep_atom_dir,
                 lcm_shards=prep_lcm_shards,
             )
             if (prep_options is not None or prep_lcm_shards is not None)
@@ -735,30 +1161,40 @@ def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, expo
             try:
                 path = Path(native_stage.rank_path(rank))
                 # Peer hosts never commit a local model entry; capture transient blobs inside the
-                # export stage so `native_stage.close()` reclaims them immediately post-transfer,
-                # and defer `--no-weights` cache verification to rank zero's coordinator cache.
-                peer_cache = Path(native_stage.path) / "peer-cache"
+                # export stage when rank zero uses the core cache, or stage raw files directly on
+                # cacheless throwaway child exports so `combine` does not require a cache root.
+                peer_cache = None if settings.cache is None else Path(native_stage.path) / "peer-cache"
                 if progress is not None:
                     progress(f"exporting rank {rank}")
+                export_atom_dir = _ensure_peer_atom_dir() if settings.lcm_atom_dir is not None else None
                 context = export_options(
                     peer_cache,
                     no_weights=settings.no_weights,
                     reuse_weights=settings.reuse_weights,
-                    remote_cache=True,
+                    remote_cache=peer_cache is not None,
                     kernel_cache=kernel_cache,
-                    lcm_atom_dir=settings.lcm_atom_dir,
+                    lcm_atom_dir=export_atom_dir,
                     lcm_shards=settings.lcm_shards,
                 )
                 with context:
                     core = export_model(model, recorder, storage, path, options=options,
                                            bundle_only=True, sources=True)
-                send_export_sources(control, core, core.memory_inventory,
+                inventory = core.memory_inventory
+                # Release GPU weights, graphs, and host regions before hashing and
+                # streaming staged export artifacts so unified-memory peers do not
+                # hold resident model storage during transfer.
+                recorder = None
+                _release_exported_rank_resources(model, storage, core)
+                send_export_sources(control, core, inventory,
                                     channels=[channel for channel, _ in source.channel_stats])
                 source.close_transport()
             finally:
                 core = None
                 native_stage.close()
+                _cleanup_peer_atom_dir()
             command = receive_object(control)
+            if command != "close":
+                raise RuntimeError("exported peer rank only accepts close handoff")
         source.close_transport()
         if fabric is not None:
             fabric.close()
@@ -788,6 +1224,7 @@ def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, expo
         source_scope.__exit__(None, None, None)
         source_scope = None
         source.close()
+        _cleanup_peer_atom_dir()
         finished.set()
         send_object(control, {"exit": 0})
         control.close()
@@ -799,6 +1236,7 @@ def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, expo
             source.close()
         if fabric is not None:
             fabric.close(check=False)
+        _cleanup_peer_atom_dir()
         try:
             send_object(control, {"exit": 1, "error": traceback.format_exc(limit=3)})
         except OSError:

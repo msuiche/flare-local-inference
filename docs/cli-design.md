@@ -137,13 +137,20 @@ errors, and resolved values serialize into `PreparationManifest`.
 - **Unified multi-TP export (`--tp`, `--fail-on-divergence`, `export` only).**
   `--tp N[,N...]` exports comma-separated tensor-parallel sizes into one signed
   core sharing canonical LCM weight shards (defaulting to a single deployment
-  sized by `--gpus`). When `--tuning-gpus` is also supplied across multiple
-  `--tp` sizes, each child deployment places its serving GPUs first, truncates
-  the remaining pool to complete `tp`-sized replicas within any explicit
-  `--compile-workers` limit, and omits `--tuning-gpus` when at most one replica
-  fits. `--fail-on-divergence` fails export if any shared or
-  partitioned view produces distinct SHA-256 bytes across deployments instead
-  of routing diverged views per-TP.
+  sized by `--gpus`, or `--ranks` on multi-host exports). When `--tuning-gpus`
+  is also supplied across multiple `--tp` sizes on single-host exports, each
+  child deployment places its serving GPUs first, truncates the remaining pool
+  to complete `tp`-sized replicas within any explicit `--compile-workers` limit,
+  and omits `--tuning-gpus` when at most one replica fits. On multi-host exports
+  (`--ranks N --rendezvous ADDR:PORT --tp ...`), the checkpoint must already be
+  cached locally on rank zero, multiple `--tp` entries require
+  `max(tp) <= N`, while a single `--tp` entry without multi-variant recipe
+  entries must equal `--ranks`; rank zero coordinates peers once and spawns
+  fresh per-TP child exports on the participating subset `0..tp-1`,
+  deduplicating peer LCM atoms into rank zero's atom store before assembling one
+  unified core. `--fail-on-divergence` fails export if any shared or partitioned
+  view produces distinct SHA-256 bytes across deployments instead of routing
+  diverged views per-TP.
 - **Speculative catalogs.** Complete programs are identified by `(B, D, W, P)`
   (request capacity, actual proposal draws, per-request width, aggregate target
   rows); standalone proposal/verification graphs are not loadable. `--no-mtp`

@@ -1154,7 +1154,20 @@ impl Controller {
         transfer_streams: Option<u8>,
     ) -> Result<(), Failure> {
         core_streams(transfer_streams)?;
-        let resolved = self.resolve_core(core, run_args, false)?;
+        let preferred_multi_host_tp = (run_args.deployment.is_none()
+            && run_args.hub.tensor_parallel.is_empty()
+            && rank_override.is_none()
+            && to.len() > 1)
+        .then(|| u32::try_from(to.len()).ok())
+        .flatten();
+        let resolved = self.resolve_core_with(
+            core,
+            run_args,
+            ResolveCoreOptions {
+                preferred_multi_host_tp,
+                ..Default::default()
+            },
+        )?;
         let world = resolved.ranks.len();
         if let Some(rank) = rank_override {
             if rank >= world {
@@ -1473,19 +1486,6 @@ impl Controller {
         Ok(())
     }
 
-    /// Resolve and verify a core reference, obtaining publisher acceptance at this terminal,
-    /// and compute every rank's byte ranges. A node-held core is verified from a local mirror
-    /// of its header, signed index, and companion headers; payload bytes stay holes there, so its
-    /// stored data is verified only by ranks that load with `--verify-weights`.
-    pub fn resolve_core(
-        &self,
-        reference: &str,
-        run_args: &mut crate::cli::Run,
-        verify_weights: bool,
-    ) -> Result<ResolvedCore, Failure> {
-        self.resolve_core_with_pool(reference, run_args, verify_weights, None, None)
-    }
-
     fn resolve_repository(
         &self,
         source: &str,
@@ -1579,18 +1579,35 @@ impl Controller {
         origin: Option<&str>,
         pool: Option<&PoolPlacementContext<'_>>,
     ) -> Result<ResolvedCore, Failure> {
-        self.resolve_core_with_pool_mode(reference, run_args, verify_weights, origin, pool, false)
+        self.resolve_core_with(
+            reference,
+            run_args,
+            ResolveCoreOptions {
+                verify_weights,
+                origin,
+                pool,
+                ..Default::default()
+            },
+        )
     }
 
-    fn resolve_core_with_pool_mode(
+    /// Resolve and verify a core reference, obtaining publisher acceptance at this terminal,
+    /// and compute every rank's byte ranges. A node-held core is verified from a local mirror
+    /// of its header, signed index, and companion headers; payload bytes stay holes there, so its
+    /// stored data is verified only by ranks that load with `--verify-weights`.
+    fn resolve_core_with(
         &self,
         reference: &str,
         run_args: &mut crate::cli::Run,
-        verify_weights: bool,
-        origin: Option<&str>,
-        pool: Option<&PoolPlacementContext<'_>>,
-        readonly: bool,
+        options: ResolveCoreOptions<'_>,
     ) -> Result<ResolvedCore, Failure> {
+        let ResolveCoreOptions {
+            verify_weights,
+            origin,
+            pool,
+            preferred_multi_host_tp,
+            readonly,
+        } = options;
         // The controller computes every rank's ranges, so it verifies every rank's index.
         run_args.rank = None;
         match parse_core_reference(reference, |name| self.orbit.node(name).is_some()) {
@@ -1601,7 +1618,12 @@ impl Controller {
                 run_args.serving.verify_weights = verify_weights;
                 let dep_id = match run_args.deployment.clone() {
                     Some(id) => Some(id),
-                    None => select_pool_deployment(&primary, run_args, pool)?,
+                    None => select_pool_deployment(
+                        &primary,
+                        run_args,
+                        pool,
+                        preferred_multi_host_tp,
+                    )?,
                 };
                 let (authorized, publisher) =
                     verify_mode(&primary, run_args, origin, false, dep_id.as_deref(), readonly)?;
@@ -1627,7 +1649,12 @@ impl Controller {
                 run_args.serving.verify_weights = false;
                 let dep_id = match run_args.deployment.clone() {
                     Some(id) => Some(id),
-                    None => select_pool_deployment(&primary, run_args, pool)?,
+                    None => select_pool_deployment(
+                        &primary,
+                        run_args,
+                        pool,
+                        preferred_multi_host_tp,
+                    )?,
                 };
                 let (authorized, publisher) =
                     verify_mode(&primary, run_args, origin, true, dep_id.as_deref(), readonly)?;
@@ -3325,13 +3352,15 @@ impl Controller {
                     verify_weights,
                 )
             } else {
-                self.resolve_core_with_pool_mode(
+                self.resolve_core_with(
                     &spec.core,
                     &mut preview_args,
-                    verify_weights,
-                    None,
-                    Some(&pool_ctx),
-                    dry_run,
+                    ResolveCoreOptions {
+                        verify_weights,
+                        pool: Some(&pool_ctx),
+                        readonly: dry_run,
+                        ..Default::default()
+                    },
                 )
             };
             match resolved {
@@ -4617,6 +4646,15 @@ struct PoolPlacementContext<'a> {
     gpus: &'a [u32],
 }
 
+#[derive(Default)]
+struct ResolveCoreOptions<'a> {
+    verify_weights: bool,
+    origin: Option<&'a str>,
+    pool: Option<&'a PoolPlacementContext<'a>>,
+    preferred_multi_host_tp: Option<u32>,
+    readonly: bool,
+}
+
 fn apply_memory_limit_to_statuses(
     statuses: &[NodeStatus],
     limit: Option<MemoryLimit>,
@@ -4941,6 +4979,7 @@ fn choose_pool_deployment(
     requested_tp: Option<u32>,
     options: &runtime_core::LoadOptions,
     pool: Option<&PoolPlacementContext<'_>>,
+    preferred_multi_host_tp: Option<u32>,
 ) -> Result<Option<String>, Failure> {
     if let Some(tp) = requested_tp {
         candidates.retain(|c| c.tensor_parallel == tp);
@@ -4973,7 +5012,45 @@ fn choose_pool_deployment(
         )
         .into());
     }
-    capable.sort_by(|a, b| a.structural_rank().cmp(&b.structural_rank()));
+    let exact_target_tp = pool
+        .and_then(|ctx| {
+            if ctx.candidates.len() > 1 {
+                Some((true, ctx.candidates.len() as u32))
+            } else if !ctx.gpus.is_empty() {
+                Some((false, ctx.gpus.len() as u32))
+            } else {
+                None
+            }
+        })
+        .or_else(|| preferred_multi_host_tp.map(|tp| (true, tp)));
+    capable.sort_by(|a, b| {
+        let key = |c: &runtime_core::DeploymentCapabilities| {
+            let (ext, async_t, pool_dev, mapped, _) = c.structural_rank();
+            let is_multi_host = c.cluster_world.is_some();
+            let misses_exact_target = match exact_target_tp {
+                Some((target_multi_host, target_tp)) => {
+                    !(is_multi_host == target_multi_host && c.tensor_parallel == target_tp)
+                }
+                None => false,
+            };
+            let multi_host_tp = if is_multi_host {
+                std::cmp::Reverse(c.tensor_parallel)
+            } else {
+                std::cmp::Reverse(0)
+            };
+            (
+                ext,
+                async_t,
+                pool_dev,
+                mapped,
+                misses_exact_target,
+                multi_host_tp,
+            )
+        };
+        key(a)
+            .cmp(&key(b))
+            .then_with(|| a.deployment_id.cmp(&b.deployment_id))
+    });
     let Some(pool) = pool else {
         return Ok(Some(capable[0].deployment_id.clone()));
     };
@@ -5009,13 +5086,15 @@ fn choose_pool_deployment(
     .into())
 }
 
-/// For multi-deployment payload cores with multiple deployments at the same tensor-parallel size,
-/// evaluate candidate deployments in pure structural residency order (`resident` before pooled
-/// offload) against the queried pool statuses and serving options.
+/// For multi-deployment payload cores, evaluate candidate deployments in structural residency
+/// order (`resident` before pooled offload), preferring exact matches to explicit `--nodes` /
+/// `--gpus` / push target counts and wider fitting multi-host TP sizes when `--tensor-parallel`
+/// is omitted.
 fn select_pool_deployment(
     primary: &Path,
     args: &crate::cli::Run,
     pool: Option<&PoolPlacementContext<'_>>,
+    preferred_multi_host_tp: Option<u32>,
 ) -> Result<Option<String>, Failure> {
     if !matches!(
         runtime_core::NativeResources::core_format(primary),
@@ -5048,7 +5127,13 @@ fn select_pool_deployment(
     };
     let requested_tp = args.hub.tensor_parallel.first().copied();
     let options = args.load_options();
-    choose_pool_deployment(candidates, requested_tp, &options, pool)
+    choose_pool_deployment(
+        candidates,
+        requested_tp,
+        &options,
+        pool,
+        preferred_multi_host_tp,
+    )
 }
 
 /// Verify a core and obtain publisher acceptance as `flare run` does; when `readonly` is true,
@@ -7587,6 +7672,7 @@ mod tests {
                 Some(1),
                 &opts_draft5,
                 Some(&ctx_96),
+                None,
             )
             .unwrap(),
             Some("dep-resident".into())
@@ -7602,14 +7688,20 @@ mod tests {
             Some(1),
             &opts_draft0,
             Some(&ctx_96),
+            None,
         )
         .unwrap_err()
         .to_string();
         assert!(multi_err.contains("--include-no-mtp"), "{multi_err}");
-        let single_err =
-            choose_pool_deployment(vec![resident.clone()], Some(1), &opts_draft0, Some(&ctx_96))
-                .unwrap_err()
-                .to_string();
+        let single_err = choose_pool_deployment(
+            vec![resident.clone()],
+            Some(1),
+            &opts_draft0,
+            Some(&ctx_96),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(single_err.contains("--include-no-mtp"), "{single_err}");
 
         // 72 GiB free covers `fixed_device_bytes (69 GiB) + reserve (2 GiB) = 71 GiB`,
@@ -7627,6 +7719,7 @@ mod tests {
                 Some(1),
                 &runtime_core::LoadOptions::default(),
                 Some(&ctx_72),
+                None,
             )
             .unwrap(),
             Some("dep-pooled".into())
@@ -7643,6 +7736,7 @@ mod tests {
                 Some(1),
                 &opts_32g,
                 Some(&ctx_96),
+                None,
             )
             .unwrap(),
             Some("dep-pooled".into())
@@ -7661,12 +7755,174 @@ mod tests {
             Some(1),
             &runtime_core::LoadOptions::default(),
             Some(&ctx_4),
+            None,
         )
         .unwrap_err()
         .to_string();
         assert!(
             fail_err.contains("dep-resident") && fail_err.contains("dep-pooled"),
             "{fail_err}"
+        );
+    }
+
+    #[test]
+    fn choose_pool_deployment_prefers_matching_and_wider_multi_host_tp() {
+        const GIB_U64: u64 = 1 << 30;
+        const MIB_U64: u64 = 1 << 20;
+
+        let make_spark_cluster = |index: usize, id: &str, tp: u32, fixed_gib: u64| {
+            test_deployment_capabilities(
+                index,
+                id,
+                "gb10",
+                [12, 1],
+                tp,
+                Some(tp),
+                fixed_gib * GIB_U64,
+                0,
+                false,
+                true,
+                128 * 1024,
+                4 * MIB_U64,
+            )
+        };
+
+        let tp3 = make_spark_cluster(0, "gb10-tp3-cluster", 3, 92);
+        let tp4 = make_spark_cluster(1, "gb10-tp4-cluster", 4, 69);
+
+        let make_pool = |count: usize, busy_last: bool| {
+            let nodes: Vec<Node> = (0..count)
+                .map(|i| Node {
+                    name: format!("spark{i}"),
+                    fingerprint: format!("fp{i}"),
+                    public_key: String::new(),
+                    address: format!("127.0.0.1:{}", 9200 + i),
+                })
+                .collect();
+            let statuses: Vec<NodeStatus> = (0..count)
+                .map(|i| NodeStatus {
+                    fingerprint: format!("fp{i}"),
+                    free_bytes: 500 * GIB_U64,
+                    controllers_revision: 1,
+                    group: None,
+                    groups: vec![],
+                    gpus: vec![GpuStatus {
+                        index: 0,
+                        uuid: format!("GPU-00000000-0000-0000-0000-00000000010{i}"),
+                        name: "NVIDIA GB10".into(),
+                        revision: "gb10".into(),
+                        memory_total: 128 * GIB_U64,
+                        memory_free: 120 * GIB_U64,
+                        integrated: Some(true),
+                        group: (busy_last && i + 1 == count).then(|| "other-group".into()),
+                        sleeping_groups: Vec::new(),
+                    }],
+                    gpus_error: None,
+                    cores: vec![],
+                    address_toward: None,
+                    host_memory_total: Some(128 * GIB_U64),
+                    host_memory_free: Some(120 * GIB_U64),
+                    supports_spec_digest: true,
+                })
+                .collect();
+            (nodes, statuses)
+        };
+
+        // 4 free Sparks with no explicit --tensor-parallel selects TP4 (not lexicographical TP3).
+        let (nodes4, statuses4) = make_pool(4, false);
+        let ctx4 = PoolPlacementContext {
+            nodes: &nodes4,
+            statuses: &statuses4,
+            candidates: &[],
+            gpus: &[],
+        };
+        assert_eq!(
+            choose_pool_deployment(
+                vec![tp3.clone(), tp4.clone()],
+                None,
+                &runtime_core::LoadOptions::default(),
+                Some(&ctx4),
+                None,
+            )
+            .unwrap(),
+            Some("gb10-tp4-cluster".into())
+        );
+
+        // Explicit 3-node --nodes list on a 4-Spark orbit selects TP3.
+        let cands3 = vec!["spark0".into(), "spark1".into(), "spark2".into()];
+        let ctx_cands3 = PoolPlacementContext {
+            nodes: &nodes4,
+            statuses: &statuses4,
+            candidates: &cands3,
+            gpus: &[],
+        };
+        assert_eq!(
+            choose_pool_deployment(
+                vec![tp3.clone(), tp4.clone()],
+                None,
+                &runtime_core::LoadOptions::default(),
+                Some(&ctx_cands3),
+                None,
+            )
+            .unwrap(),
+            Some("gb10-tp3-cluster".into())
+        );
+
+        // When one of 4 Sparks is busy, TP4 fails placement and falls through cleanly to TP3.
+        let (nodes4_busy, statuses4_busy) = make_pool(4, true);
+        let ctx4_busy = PoolPlacementContext {
+            nodes: &nodes4_busy,
+            statuses: &statuses4_busy,
+            candidates: &[],
+            gpus: &[],
+        };
+        assert_eq!(
+            choose_pool_deployment(
+                vec![tp3.clone(), tp4.clone()],
+                None,
+                &runtime_core::LoadOptions::default(),
+                Some(&ctx4_busy),
+                None,
+            )
+            .unwrap(),
+            Some("gb10-tp3-cluster".into())
+        );
+
+        // Explicit --tensor-parallel 3 on a 4-Spark pool narrows to TP3 (single candidate -> None).
+        assert_eq!(
+            choose_pool_deployment(
+                vec![tp3.clone(), tp4.clone()],
+                Some(3),
+                &runtime_core::LoadOptions::default(),
+                Some(&ctx4),
+                None,
+            )
+            .unwrap(),
+            None
+        );
+
+        // Push hint without a live pool selects TP3 for 3 targets and TP4 for 4 targets.
+        assert_eq!(
+            choose_pool_deployment(
+                vec![tp3.clone(), tp4.clone()],
+                None,
+                &runtime_core::LoadOptions::default(),
+                None,
+                Some(3),
+            )
+            .unwrap(),
+            Some("gb10-tp3-cluster".into())
+        );
+        assert_eq!(
+            choose_pool_deployment(
+                vec![tp3, tp4],
+                None,
+                &runtime_core::LoadOptions::default(),
+                None,
+                Some(4),
+            )
+            .unwrap(),
+            Some("gb10-tp4-cluster".into())
         );
     }
 
@@ -7754,6 +8010,7 @@ mod tests {
                     Some(2),
                     &runtime_core::LoadOptions::default(),
                     Some(&ctx),
+                    None,
                 )
                 .unwrap(),
                 Some("gb10-tp2-pooled".into())
@@ -7778,6 +8035,7 @@ mod tests {
                 ..Default::default()
             },
             Some(&ctx),
+            None,
         )
         .unwrap_err()
         .to_string();
@@ -7800,6 +8058,7 @@ mod tests {
                     ..Default::default()
                 },
                 Some(&ctx),
+                None,
             )
             .unwrap(),
             Some("gb10-tp2-pooled".into())
@@ -7918,6 +8177,7 @@ mod tests {
                 Some(1),
                 &runtime_core::LoadOptions::default(),
                 Some(&low_only),
+                None,
             )
             .unwrap(),
             Some("gb202-tp1-pooled".into())
@@ -7957,6 +8217,7 @@ mod tests {
                 Some(1),
                 &runtime_core::LoadOptions::default(),
                 Some(&both),
+                None,
             )
             .unwrap(),
             Some("gb202-tp1-mapped".into())
@@ -8146,6 +8407,7 @@ mod tests {
                 Some(1),
                 &runtime_core::LoadOptions::default(),
                 Some(&discrete_only),
+                None,
             )
             .unwrap(),
             Some("gb202-tp1-mapped".into())
@@ -8712,7 +8974,7 @@ mod tests {
             gpus: &[],
         };
         assert_eq!(
-            select_pool_deployment(&primary, &run_args, Some(&ctx)).unwrap(),
+            select_pool_deployment(&primary, &run_args, Some(&ctx), None).unwrap(),
             Some("gb202-tp1-pooled".into())
         );
     }
@@ -12678,6 +12940,7 @@ mod tests {
                 unit_bytes: 64 * 1024,
                 alignment: 2 * MIB,
                 maximum: 65536,
+                pin_in_device: false,
             }],
             state_row_name: "state".into(),
             state_row_unit_bytes: 4 * MIB,
