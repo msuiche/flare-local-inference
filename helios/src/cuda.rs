@@ -49,7 +49,8 @@ type MemoryMap = unsafe extern "C" fn(u64, usize, usize, u64, u64) -> c_int;
 type MemoryUnmap = unsafe extern "C" fn(u64, usize) -> c_int;
 type MemoryAccess = unsafe extern "C" fn(u64, usize, *const AccessDescriptor, usize) -> c_int;
 type Granularity = unsafe extern "C" fn(*mut usize, *const AllocationProperties, c_int) -> c_int;
-type MemcpyBatch = unsafe extern "C" fn(
+/// `cuMemcpyBatchAsync_v2` entry point, shared with the `AsyncTransfer` worker.
+pub(crate) type MemcpyBatch = unsafe extern "C" fn(
     *const u64,
     *const u64,
     *const usize,
@@ -88,11 +89,11 @@ const FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: c_int = 8;
 /// `CUmemcpyAttributes`: source access order, source and destination location
 /// hints as `CUmemLocation {type, id}`, and flags.
 #[repr(C)]
-struct CopyAttributes {
-    source_order: c_int,
-    source_location: [c_int; 2],
-    destination_location: [c_int; 2],
-    flags: c_uint,
+pub(crate) struct CopyAttributes {
+    pub(crate) source_order: c_int,
+    pub(crate) source_location: [c_int; 2],
+    pub(crate) destination_location: [c_int; 2],
+    pub(crate) flags: c_uint,
 }
 
 /// `CUDA_MEMCPY2D`.
@@ -142,7 +143,7 @@ struct AccessDescriptor {
 }
 
 /// `CU_MEMCPY_SRC_ACCESS_ORDER_STREAM`: the source is read in stream order.
-const SOURCE_ORDER_STREAM: c_int = 1;
+pub(crate) const SOURCE_ORDER_STREAM: c_int = 1;
 /// `CU_MEMHOSTREGISTER_PORTABLE`: the registration is visible to every context.
 const HOST_REGISTER_PORTABLE: c_uint = 0x1;
 
@@ -1703,6 +1704,13 @@ mod tests {
     fn copy_attributes_match_the_driver_layout() {
         assert_eq!(std::mem::size_of::<CopyAttributes>(), 24);
         assert_eq!(std::mem::align_of::<CopyAttributes>(), 4);
+        assert_eq!(std::mem::offset_of!(CopyAttributes, source_order), 0);
+        assert_eq!(std::mem::offset_of!(CopyAttributes, source_location), 4);
+        assert_eq!(
+            std::mem::offset_of!(CopyAttributes, destination_location),
+            12
+        );
+        assert_eq!(std::mem::offset_of!(CopyAttributes, flags), 20);
     }
 
     #[test]

@@ -354,6 +354,10 @@ macro_rules! driver {
             pub green_ctx: Option<GreenCtxDriver>,
             pub stream_write_value64:
                 Option<unsafe extern "C" fn(Handle, u64, u64, c_uint) -> c_int>,
+            /// `cuMemcpyBatchAsync_v2`; `None` on drivers older than CUDA 13.0.
+            pub(crate) memcpy_batch: Option<crate::cuda::MemcpyBatch>,
+            /// `cuStreamGetGreenCtx`; `None` on drivers that do not export it.
+            pub stream_get_green_ctx: Option<unsafe extern "C" fn(Handle, *mut Handle) -> c_int>,
             pub occupancy_max_potential_cluster_size:
                 Option<unsafe extern "C" fn(*mut c_int, Handle, *const LaunchConfig) -> c_int>,
             pub occupancy_max_active_clusters:
@@ -377,6 +381,14 @@ macro_rules! driver {
                         .get(b"cuStreamWriteValue64_v2\0")
                         .ok()
                         .map(|symbol| *symbol);
+                    let memcpy_batch = library
+                        .get(b"cuMemcpyBatchAsync_v2\0")
+                        .ok()
+                        .map(|symbol| *symbol);
+                    let stream_get_green_ctx = library
+                        .get(b"cuStreamGetGreenCtx\0")
+                        .ok()
+                        .map(|symbol| *symbol);
                     let occupancy_max_potential_cluster_size = library
                         .get(b"cuOccupancyMaxPotentialClusterSize\0")
                         .ok()
@@ -389,6 +401,8 @@ macro_rules! driver {
                         _library: library,
                         green_ctx,
                         stream_write_value64,
+                        memcpy_batch,
+                        stream_get_green_ctx,
                         occupancy_max_potential_cluster_size,
                         occupancy_max_active_clusters,
                         $($field,)*
