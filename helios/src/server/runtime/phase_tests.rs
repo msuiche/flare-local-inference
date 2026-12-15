@@ -8310,6 +8310,25 @@ fn local_copyout_rechecks_headroom_after_each_queued_pin() {
     assert_eq!(pins(&worker, first), 1);
     assert_eq!(pins(&worker, second), 0);
     assert_eq!(worker.deferred_copyouts, [second]);
+    // Queuing `first` mutated observational cached_pages_pinned/cached_pages_idle
+    // counters, which must not invalidate copyout_resources or spuriously retry
+    // `deferred_copyouts` before any real headroom changes.
+    assert_eq!(worker.scheduler.stats().cached_pages_pinned, 1);
+    let saved_resources = worker.copyout_resources;
+    assert_eq!(
+        saved_resources,
+        Some(CopyoutResources::capture(
+            &worker.scheduler,
+            worker.exports.len(),
+            &worker.parked,
+            &worker.pending,
+        ))
+    );
+    worker.service_store().unwrap();
+    assert_eq!(worker.copyout_resources, saved_resources);
+    assert_eq!(fake_store(&mut worker).stored.len(), 1);
+    assert_eq!(pins(&worker, second), 0);
+    assert_eq!(worker.deferred_copyouts, [second]);
     complete_store(&mut worker, first, true);
     worker.service_store().unwrap();
     assert_eq!(fake_store(&mut worker).stored.len(), 2);

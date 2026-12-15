@@ -2499,12 +2499,55 @@ impl Drop for ImagePreparation {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CopyoutResources {
     completed: crate::cache::Fence,
-    scheduler: crate::scheduler::SchedulerStats,
+    active_requests: usize,
+    free_slots: usize,
+    retiring_slots: usize,
+    free_pages: usize,
+    free_device_pages: usize,
+    free_host_pages: usize,
+    free_snapshots: usize,
+    snapshot_backing_pages: usize,
+    cached_checkpoints: usize,
+    cached_pages: usize,
+    inbound_waiting: usize,
+    checkpoint_anchor_guards: usize,
     exports: usize,
     next: Option<(usize, u32, bool)>,
+}
+
+impl CopyoutResources {
+    fn capture(
+        scheduler: &RequestScheduler,
+        exports: usize,
+        parked: &VecDeque<(Incoming, Parked<'_>)>,
+        pending: &VecDeque<Incoming>,
+    ) -> Self {
+        // Project only copy-out-relevant resource fields so observational gauges
+        // (such as cached_pages_pinned, request_kv_pages, reserved_kv_pages, or
+        // future telemetry fields) never spuriously re-trigger deferred_copyouts.
+        let stats = scheduler.stats();
+        Self {
+            completed: scheduler.completed(),
+            active_requests: stats.active_requests,
+            free_slots: stats.free_slots,
+            retiring_slots: stats.retiring_slots,
+            free_pages: stats.free_pages,
+            free_device_pages: stats.free_device_pages,
+            free_host_pages: stats.free_host_pages,
+            free_snapshots: stats.free_snapshots,
+            snapshot_backing_pages: stats.snapshot_backing_pages,
+            cached_checkpoints: stats.cached_checkpoints,
+            cached_pages: stats.cached_pages,
+            inbound_waiting: stats.inbound_waiting,
+            checkpoint_anchor_guards: stats.checkpoint_anchor_guards,
+            exports,
+            next: next_admission(scheduler, parked, pending)
+                .map(|next| (next.prompt_tokens, next.max_new_tokens, next.growable)),
+        }
+    }
 }
 
 struct Worker<'a> {
@@ -5853,13 +5896,12 @@ impl<'a> Worker<'a> {
                     .fetch_add(1, Ordering::Relaxed);
             }
         }
-        let resources = CopyoutResources {
-            completed: self.scheduler.completed(),
-            scheduler: self.scheduler.stats(),
-            exports: self.exports.len(),
-            next: next_admission(&self.scheduler, &self.parked, &self.pending)
-                .map(|next| (next.prompt_tokens, next.max_new_tokens, next.growable)),
-        };
+        let resources = CopyoutResources::capture(
+            &self.scheduler,
+            self.exports.len(),
+            &self.parked,
+            &self.pending,
+        );
         let retry_copyouts = retry || progress || self.copyout_resources != Some(resources);
         self.copyout_resources = Some(resources);
         let deferred_copyouts = std::mem::take(&mut self.deferred_copyouts);

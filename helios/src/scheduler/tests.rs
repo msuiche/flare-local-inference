@@ -4979,3 +4979,285 @@ fn reset_prefix_cache_reclaims_tiered_device_and_host_pages_consistently() {
     assert_eq!(s.stats().free_host_pages, 12);
     assert_eq!(s.stats().free_pages, 16);
 }
+
+
+#[test]
+fn request_kv_pages_and_pinned_idle_split_track_prefix_sharing_and_non_request_pins() {
+    let mut s = scheduler(4, 32, 8);
+
+    let publish = |s: &mut RequestScheduler, request: RequestSpec, fence_base: u64| {
+        let prompt_len = request.prompt.len() as i64;
+        let h = s.admit(request).unwrap();
+        let init = s.plan().unwrap();
+        s.commit(&init, Fence(fence_base)).unwrap();
+        s.complete(
+            Fence(fence_base),
+            &state_records(s, &init, fence_base),
+            Default::default(),
+        )
+        .unwrap();
+        let pf = s.plan().unwrap();
+        s.commit(&pf, Fence(fence_base + 1)).unwrap();
+        for out in s
+            .complete(
+                Fence(fence_base + 1),
+                &records(h, fence_base + 1, prompt_len, 1, 42, 1),
+                Default::default(),
+            )
+            .unwrap()
+        {
+            s.published_output(out.request, Fence(fence_base + 1))
+                .unwrap();
+        }
+        let snap = s.plan().unwrap();
+        s.commit(&snap, Fence(fence_base + 2)).unwrap();
+        s.complete(
+            Fence(fence_base + 2),
+            &state_records(s, &snap, fence_base + 2),
+            Default::default(),
+        )
+        .unwrap();
+        s.finish(h).unwrap().unwrap()
+    };
+
+    // 1. Publish root checkpoint cp1 (2 pages = 128 tokens) and child checkpoint cp2 (+1 page = 192 tokens).
+    let mut sp_root = spec(128, 1);
+    sp_root.prompt = (0..128u32).collect();
+    let cp1 = publish(&mut s, sp_root.clone(), 1);
+
+    let mut sp_child = spec(192, 1);
+    sp_child.prompt = (0..192u32).collect();
+    let _cp2 = publish(&mut s, sp_child.clone(), 10);
+
+    // Idle with cached checkpoints: request_kv_pages and reserved_kv_pages MUST be 0.
+    let st = s.stats();
+    assert_eq!(st.active_requests, 0);
+    assert_eq!(st.cached_pages, 3);
+    assert_eq!(st.cached_pages_pinned, 0);
+    assert_eq!(st.cached_pages_idle(), 3);
+    assert_eq!(st.request_kv_pages, 0);
+    assert_eq!(st.reserved_kv_pages, 0);
+
+    // 2. Non-request pin (e.g. host copy-out) pins cp1 in cache, while active usage stays 0.
+    s.pin_checkpoint(cp1).unwrap();
+    let st = s.stats();
+    assert_eq!(st.cached_pages_pinned, 2);
+    assert_eq!(st.cached_pages_idle(), 1);
+    assert_eq!(st.request_kv_pages, 0);
+    assert_eq!(st.reserved_kv_pages, 0);
+    s.unpin_checkpoint(cp1).unwrap();
+    assert_eq!(s.stats().cached_pages_pinned, 0);
+
+    // 3. Admit request A hitting cp1 (2 shared pages) + reserved suffix/output pages.
+    let mut sp_a = spec(192, 1);
+    sp_a.prompt = (0..128u32).chain(1000..1064u32).collect();
+    let h_a = s.admit(sp_a).unwrap();
+    let priv_a = s.request(h_a).unwrap().private_pages.len();
+    let res_a = s.request(h_a).unwrap().reserved_pages.len();
+    assert!(res_a > 0);
+    let st = s.stats();
+    assert_eq!(st.active_requests, 1);
+    assert_eq!(st.cached_pages_pinned, 2);
+    assert_eq!(st.cached_pages_idle(), 1);
+    assert_eq!(st.request_kv_pages, 2 + priv_a);
+    assert_eq!(st.reserved_kv_pages, res_a);
+
+    // 4. Admit request B hitting the EXACT SAME cp1 (fast-path shared-prefix dedup!).
+    let mut sp_b = spec(192, 1);
+    sp_b.prompt = (0..128u32).chain(2000..2064u32).collect();
+    let h_b = s.admit(sp_b).unwrap();
+    let priv_b = s.request(h_b).unwrap().private_pages.len();
+    let res_b = s.request(h_b).unwrap().reserved_pages.len();
+    let st = s.stats();
+    assert_eq!(st.active_requests, 2);
+    assert_eq!(st.cached_pages_pinned, 2);
+    assert_eq!(st.cached_pages_idle(), 1);
+    // Shared cp1 pages (2) counted ONCE across both A and B; reserved tracked separately.
+    assert_eq!(st.request_kv_pages, 2 + priv_a + priv_b);
+    assert_eq!(st.reserved_kv_pages, res_a + res_b);
+
+    // 5. Admit request C hitting descendant cp2 (3 pages, sharing cp1 ancestor with A and B -> multi_prefix walk!).
+    let mut sp_c = spec(256, 1);
+    sp_c.prompt = (0..192u32).chain(3000..3064u32).collect();
+    let h_c = s.admit(sp_c).unwrap();
+    let priv_c = s.request(h_c).unwrap().private_pages.len();
+    let res_c = s.request(h_c).unwrap().reserved_pages.len();
+    let st = s.stats();
+    assert_eq!(st.active_requests, 3);
+    assert_eq!(st.cached_pages_pinned, 3);
+    assert_eq!(st.cached_pages_idle(), 0);
+    // Union of cp1 (2) and cp2 (cp1 + 1) is 3 distinct shared pages!
+    assert_eq!(st.request_kv_pages, 3 + priv_a + priv_b + priv_c);
+    assert_eq!(st.reserved_kv_pages, res_a + res_b + res_c);
+
+    // 6. Cancel C: cp2 tail page becomes idle, cp1 stays pinned by A & B.
+    s.cancel(h_c).unwrap();
+    let st = s.stats();
+    assert_eq!(st.active_requests, 2);
+    assert_eq!(st.cached_pages_pinned, 2);
+    assert_eq!(st.cached_pages_idle(), 1);
+    assert_eq!(st.request_kv_pages, 2 + priv_a + priv_b);
+    assert_eq!(st.reserved_kv_pages, res_a + res_b);
+
+    // 7. Cancel A and B: active usage returns cleanly to 0 while cached checkpoints stay idle.
+    s.cancel(h_a).unwrap();
+    s.cancel(h_b).unwrap();
+    let st = s.stats();
+    assert_eq!(st.active_requests, 0);
+    assert_eq!(st.cached_pages, 3);
+    assert_eq!(st.cached_pages_pinned, 0);
+    assert_eq!(st.cached_pages_idle(), 3);
+    assert_eq!(st.request_kv_pages, 0);
+    assert_eq!(st.reserved_kv_pages, 0);
+}
+
+#[test]
+fn request_kv_pages_tracks_inbound_restore_tickets_existing_adoption_and_cancellation() {
+    // Part A: Shared inbound restore ticket with a GPU ancestor shared by an active GPU request.
+    let mut s = host_scheduler(4, 16, 8);
+    let mut sp_root = spec(64, 1);
+    sp_root.prompt = (0..64u32).collect();
+    let h_seed = s.admit(sp_root).unwrap();
+    init(&mut s, 1);
+    let seed_step = s.plan().unwrap();
+    s.commit(&seed_step, Fence(2)).unwrap();
+    s.complete(
+        Fence(2),
+        &records(h_seed, 2, 64, 1, 88, 2),
+        Default::default(),
+    )
+    .unwrap();
+    freeze(&mut s, h_seed, 3);
+    let cp_root = s.finish(h_seed).unwrap().unwrap();
+
+    // Active GPU request A pinned to cp_root (1 shared page) with reserved suffix pages.
+    let mut sp_a = spec(128, 1);
+    sp_a.prompt = (0..64u32).chain(500..564u32).collect();
+    let h_a = s.admit(sp_a).unwrap();
+    let priv_a = s.request(h_a).unwrap().private_pages.len();
+    let res_a = s.request(h_a).unwrap().reserved_pages.len();
+    assert_eq!(s.stats().request_kv_pages, 1 + priv_a);
+    assert_eq!(s.stats().reserved_kv_pages, res_a);
+
+    // Admit two inbound waiters sharing one 2-page restore ticket whose GPU parent is cp_root (1 page) + 1 tail page.
+    let mut sp_in1 = spec(129, 1);
+    sp_in1.prompt = (0..128u32).chain(std::iter::once(900)).collect();
+    let in1 = inbound(&mut s, sp_in1, 128);
+    let ticket = in1.ticket.unwrap();
+    assert_eq!(ticket.pages.len(), 1);
+    assert_eq!(s.cache().checkpoint(cp_root).unwrap().pin_count(), 2);
+    let priv_in1 = s.request(in1.handle).unwrap().private_pages.len();
+    let res_in1 = s.request(in1.handle).unwrap().reserved_pages.len();
+
+    let mut sp_in2 = spec(129, 1);
+    sp_in2.prompt = (0..128u32).chain(std::iter::once(901)).collect();
+    let in2 = inbound(&mut s, sp_in2, 128);
+    assert!(in2.ticket.is_none());
+    let priv_in2 = s.request(in2.handle).unwrap().private_pages.len();
+    let res_in2 = s.request(in2.handle).unwrap().reserved_pages.len();
+
+    // cp_root (1) deduplicated between GPU request A and inbound ticket parent; ticket tail (1) counted once across both waiters.
+    let st_during = s.stats();
+    assert_eq!(st_during.active_requests, 3);
+    assert_eq!(st_during.inbound_waiting, 2);
+    assert_eq!(
+        st_during.request_kv_pages,
+        1 + 1 + priv_a + priv_in1 + priv_in2
+    );
+    assert_eq!(st_during.reserved_kv_pages, res_a + res_in1 + res_in2);
+
+    // Completing inbound restore (PublishResult::Created) keeps both held and reserved counts continuous.
+    assert!(s.finish_inbound(ticket.key, true).unwrap().is_empty());
+    let st_after = s.stats();
+    assert_eq!(st_after.inbound_waiting, 0);
+    assert_eq!(st_after.request_kv_pages, st_during.request_kv_pages);
+    assert_eq!(st_after.reserved_kv_pages, st_during.reserved_kv_pages);
+
+    s.cancel(h_a).unwrap();
+    s.cancel(in1.handle).unwrap();
+    s.cancel(in2.handle).unwrap();
+    assert_eq!(s.stats().active_requests, 0);
+    assert_eq!(s.stats().request_kv_pages, 0);
+    assert_eq!(s.stats().reserved_kv_pages, 0);
+
+    // Part B: Cancelling all waiters on an inbound ticket drops held and reserved counts to 0 while parent remains pinned until finish_inbound.
+    let mut sp_orphan = spec(129, 1);
+    sp_orphan.prompt = (0..64u32).chain(700..765u32).collect();
+    let orphan = inbound(&mut s, sp_orphan, 128);
+    let orphan_ticket = orphan.ticket.unwrap();
+    assert_eq!(s.cache().checkpoint(cp_root).unwrap().pin_count(), 1);
+    assert_eq!(s.stats().request_kv_pages, 2);
+    assert!(s.stats().reserved_kv_pages > 0);
+    s.cancel(orphan.handle).unwrap();
+    let st_orphan = s.stats();
+    assert_eq!(st_orphan.active_requests, 0);
+    assert_eq!(st_orphan.request_kv_pages, 0);
+    assert_eq!(st_orphan.reserved_kv_pages, 0);
+    assert_eq!(st_orphan.cached_pages_pinned, 1);
+    assert!(s.finish_inbound(orphan_ticket.key, false).unwrap().is_empty());
+    assert_eq!(s.stats().cached_pages_pinned, 0);
+
+    // Part C: Inbound restore hitting PublishResult::Existing { ready: true } stays continuous.
+    let mut s2 = host_scheduler(2, 8, 4);
+    let cold = s2.admit(spec(64, 1)).unwrap();
+    let admitted = inbound(&mut s2, spec(64, 2), 64);
+    let ticket2 = admitted.ticket.unwrap();
+    init(&mut s2, 1);
+    let step = s2.plan().unwrap();
+    s2.commit(&step, Fence(2)).unwrap();
+    s2.complete(
+        Fence(2),
+        &records(cold, 2, 64, 1, 88, 2),
+        Default::default(),
+    )
+    .unwrap();
+    freeze(&mut s2, cold, 3);
+    let _existing = s2.finish(cold).unwrap().unwrap();
+    // Before finish_inbound: admitted holds 1 ticket page + reserved_pages (cold is finished).
+    let before_existing_held = s2.stats().request_kv_pages;
+    let before_existing_res = s2.stats().reserved_kv_pages;
+    assert_eq!(before_existing_held, 1);
+    assert!(before_existing_res > 0);
+    assert!(s2.finish_inbound(ticket2.key, true).unwrap().is_empty());
+    // After finish_inbound (Existing): admitted now references existing 1-page checkpoint + same reserved_pages.
+    assert_eq!(s2.stats().request_kv_pages, before_existing_held);
+    assert_eq!(s2.stats().reserved_kv_pages, before_existing_res);
+    s2.cancel(admitted.handle).unwrap();
+    assert_eq!(s2.stats().request_kv_pages, 0);
+    assert_eq!(s2.stats().reserved_kv_pages, 0);
+
+    // Part D: Mid-request Created boundary publication keeps request_kv_pages and reserved_kv_pages
+    // continuous while cached_pages_pinned rises; cancelling behind an outstanding GPU fence drops
+    // both to 0 immediately even while retiring_slots == 1.
+    let (mut s3, h3) = prefill_to_publication_boundary(130, 64);
+    let before_boundary = s3.stats();
+    assert_eq!(before_boundary.cached_pages_pinned, 0);
+    assert!(before_boundary.request_kv_pages > 0);
+    retain_prompt(&mut s3, 3);
+    let after_boundary = s3.stats();
+    assert_eq!(after_boundary.cached_pages_pinned, 1);
+    assert_eq!(after_boundary.request_kv_pages, before_boundary.request_kv_pages);
+    assert_eq!(after_boundary.reserved_kv_pages, before_boundary.reserved_kv_pages);
+    let step3 = s3.plan().unwrap();
+    s3.commit(&step3, Fence(4)).unwrap();
+    s3.cancel(h3).unwrap();
+    let retiring = s3.stats();
+    assert_eq!(retiring.active_requests, 0);
+    assert_eq!(retiring.retiring_slots, 1);
+    assert_eq!(retiring.request_kv_pages, 0);
+    assert_eq!(retiring.reserved_kv_pages, 0);
+
+    // Part E: Coalesced inbound restore failure retires all waiters and returns both counts to 0.
+    let mut s4 = host_scheduler(2, 8, 4);
+    let f1 = inbound(&mut s4, spec(65, 1), 64);
+    let fail_ticket = f1.ticket.unwrap();
+    let f2 = inbound(&mut s4, spec(66, 1), 64);
+    assert!(f2.ticket.is_none());
+    assert_eq!(s4.stats().request_kv_pages, 1);
+    assert!(s4.stats().reserved_kv_pages >= 2);
+    let returned = s4.finish_inbound(fail_ticket.key, false).unwrap();
+    assert_eq!(returned.len(), 2);
+    assert_eq!(s4.stats().active_requests, 0);
+    assert_eq!(s4.stats().request_kv_pages, 0);
+    assert_eq!(s4.stats().reserved_kv_pages, 0);
+}

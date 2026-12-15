@@ -2091,3 +2091,115 @@ fn preserved_boundary_anchor_blocks_cost_zero_compaction_while_normal_anchor_com
         "compacting a preserved boundary Anchor must advance inflation_l"
     );
 }
+
+#[test]
+fn pinned_and_idle_cached_pages_track_pins_compaction_and_eviction() {
+    let mut cache = cache();
+    assert_eq!(cache.stats().cached_pages, 0);
+    assert_eq!(cache.stats().pinned_cached_pages, 0);
+    assert_eq!(cache.stats().idle_cached_pages, 0);
+
+    // Publish root (2 pages) -> child (3 pages) -> grandchild (1 page).
+    let root = cache
+        .publish(&history(2, 1), &proposal(None, 128, &[0, 1], 0, 0))
+        .unwrap()
+        .id();
+    let child = cache
+        .publish(
+            &history(5, 1),
+            &proposal(Some(root), 320, &[2, 3, 4], 1, 0),
+        )
+        .unwrap()
+        .id();
+    let leaf = cache
+        .publish(
+            &history(6, 1),
+            &proposal(Some(child), 384, &[5], 2, 0),
+        )
+        .unwrap()
+        .id();
+
+    let st = cache.stats();
+    assert_eq!(st.cached_pages, 6);
+    assert_eq!(st.pinned_cached_pages, 0);
+    assert_eq!(st.idle_cached_pages, 6);
+
+    // Pinning leaf pins its entire ancestor chain (root + child + leaf = 6 pages).
+    cache.pin(leaf).unwrap();
+    let st = cache.stats();
+    assert_eq!(st.pinned_cached_pages, 6);
+    assert_eq!(st.idle_cached_pages, 0);
+
+    // Second pin on child must not double-count root or child pages.
+    cache.pin(child).unwrap();
+    let st = cache.stats();
+    assert_eq!(st.pinned_cached_pages, 6);
+    assert_eq!(st.idle_cached_pages, 0);
+
+    // Compacting un-directly-pinned root into child while pinned preserves pinned_cached_pages.
+    let compacted = cache.evict_checkpoint(root).unwrap();
+    assert!(compacted.heir == Some(child));
+    assert!(compacted.pages.is_empty());
+    let st = cache.stats();
+    assert_eq!(st.cached_pages, 6);
+    assert_eq!(st.pinned_cached_pages, 6);
+    assert_eq!(st.idle_cached_pages, 0);
+
+    // Unpinning leaf leaves child (with absorbed root = 5 pages) pinned and leaf (1 page) idle.
+    cache.unpin(leaf).unwrap();
+    let st = cache.stats();
+    assert_eq!(st.pinned_cached_pages, 5);
+    assert_eq!(st.idle_cached_pages, 1);
+
+    // Evicting idle leaf drops idle_cached_pages back to 0 without disturbing pinned child.
+    let evicted = cache.evict(EvictionTarget { pages: 1, snapshots: 0 });
+    assert_eq!(evicted.pages_scheduled, 1);
+    let st = cache.stats();
+    assert_eq!(st.cached_pages, 5);
+    assert_eq!(st.pinned_cached_pages, 5);
+    assert_eq!(st.idle_cached_pages, 0);
+
+    // Unpinning child makes all 5 remaining pages idle.
+    cache.unpin(child).unwrap();
+    let st = cache.stats();
+    assert_eq!(st.cached_pages, 5);
+    assert_eq!(st.pinned_cached_pages, 0);
+    assert_eq!(st.idle_cached_pages, 5);
+
+    // Compacting an unpinned single-child ancestor preserves pinned=0 and idle count.
+    let u_root = cache
+        .publish(&history(2, 500), &proposal(None, 128, &[20, 21], 4, 0))
+        .unwrap()
+        .id();
+    let u_child = cache
+        .publish(&history(3, 500), &proposal(Some(u_root), 192, &[22], 5, 0))
+        .unwrap()
+        .id();
+    assert_eq!(cache.stats().cached_pages, 8);
+    assert_eq!(cache.stats().pinned_cached_pages, 0);
+    assert_eq!(cache.stats().idle_cached_pages, 8);
+    let u_compacted = cache.evict_checkpoint(u_root).unwrap();
+    assert_eq!(u_compacted.heir, Some(u_child));
+    assert_eq!(cache.stats().cached_pages, 8);
+    assert_eq!(cache.stats().pinned_cached_pages, 0);
+    assert_eq!(cache.stats().idle_cached_pages, 8);
+    cache.evict_checkpoint(u_child).unwrap();
+    assert_eq!(cache.stats().cached_pages, 5);
+    assert_eq!(cache.stats().pinned_cached_pages, 0);
+    assert_eq!(cache.stats().idle_cached_pages, 5);
+
+    // Unready unpinned checkpoint counts as idle and reverses cleanly on cancel_publication.
+    let pending = cache
+        .publish(&history(2, 999), &proposal(None, 128, &[10, 11], 3, 5))
+        .unwrap()
+        .id();
+    let st = cache.stats();
+    assert_eq!(st.cached_pages, 7);
+    assert_eq!(st.pinned_cached_pages, 0);
+    assert_eq!(st.idle_cached_pages, 7);
+    cache.cancel_publication(pending).unwrap();
+    let st = cache.stats();
+    assert_eq!(st.cached_pages, 5);
+    assert_eq!(st.pinned_cached_pages, 0);
+    assert_eq!(st.idle_cached_pages, 5);
+}
