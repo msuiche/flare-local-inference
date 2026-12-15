@@ -10,6 +10,7 @@ pub mod admission;
 pub mod capabilities;
 pub mod catalog;
 pub mod contract;
+pub mod glp;
 pub(crate) mod inputs;
 mod packing;
 #[cfg(kani)]
@@ -25,6 +26,7 @@ use crate::{
 pub use admission::{Admission, AdmissionGrammar};
 pub use capabilities::{CoreCapabilities, ImageOutputVariant, Modality};
 pub use contract::PreparedContract;
+pub use glp::{GlpFile, read_glp, fold_site_layer_for_direction};
 pub use inputs::{InputStep, pack_inputs};
 pub use packing::Inputs;
 
