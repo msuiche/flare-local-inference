@@ -223,6 +223,36 @@ pub(super) fn prepare_validated_inference_with_prefix(
     previous_prefix: Option<&crate::frontend::RenderedPrefix>,
     capture_prefix: bool,
 ) -> Result<PreparedInference> {
+    prepare_inference_inner(frontend, processor, compiler, config, request, index, count_only,
+        input_store, previous_prefix, capture_prefix, false)
+}
+
+pub(super) fn prepare_for_tokenization(
+    frontend: &Frontend,
+    processor: Option<&ImageProcessor>,
+    compiler: &crate::grammar::GrammarCompiler,
+    config: &ModelConfig,
+    request: &super::inference::Request,
+    input_store: Option<&flare_selene::input::InputStore>,
+) -> Result<PreparedInference> {
+    prepare_inference_inner(frontend, processor, compiler, config, request, 0, true,
+        input_store, None, false, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_inference_inner(
+    frontend: &Frontend,
+    processor: Option<&ImageProcessor>,
+    compiler: &crate::grammar::GrammarCompiler,
+    config: &ModelConfig,
+    request: &super::inference::Request,
+    index: usize,
+    count_only: bool,
+    input_store: Option<&flare_selene::input::InputStore>,
+    previous_prefix: Option<&crate::frontend::RenderedPrefix>,
+    capture_prefix: bool,
+    allow_over_context: bool,
+) -> Result<PreparedInference> {
     use super::inference::{Constraint, RawPrompt};
     let opts = &request.options;
     if let Some(top) = opts.prompt_logprobs {
@@ -445,7 +475,7 @@ pub(super) fn prepare_validated_inference_with_prefix(
     // Token counts, warmups, and zero-limit completions resolve sampling values but never sample.
     let no_output = count_only || (raw.is_some() && opts.output_limit == Some(0));
     let mut max_new_tokens = if no_output {
-        if tokens.len() > config.limits.max_sequence_tokens {
+        if !allow_over_context && tokens.len() > config.limits.max_sequence_tokens {
             return Err(Error::admission(
                 AdmissionError::Context,
                 "prompt exceeds model context",

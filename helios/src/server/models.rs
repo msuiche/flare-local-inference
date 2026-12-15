@@ -39,6 +39,14 @@ pub(super) fn response_name<'a>(model: &'a ModelConfig, served_names: &'a [Strin
         .unwrap_or(&model.model_id)
 }
 
+pub(super) fn model_names(model: &ModelConfig, served_names: &[String]) -> Vec<String> {
+    std::iter::once(&model.model_id)
+        .chain(served_names)
+        .filter(|name| !name.is_empty())
+        .cloned()
+        .collect()
+}
+
 impl ModelCatalog {
     fn new(
         model: &ModelConfig,
@@ -52,11 +60,7 @@ impl ModelCatalog {
             .unwrap_or_default()
             .as_secs();
         let id = response_name(model, served_names);
-        let names = std::iter::once(&model.model_id)
-            .chain(served_names)
-            .filter(|name| !name.is_empty())
-            .cloned()
-            .collect();
+        let names = model_names(model, served_names).into_iter().collect();
         // One card represents the loaded model; its other names only resolve lookups.
         // Bootstrap validated these capacities before serving; a text-only core has none.
         let limits = model
@@ -393,20 +397,20 @@ async fn model_info(State(catalog): State<Arc<ModelCatalog>>) -> Json<Value> {
     Json(json!({"data": [&catalog.model_info]}))
 }
 
+pub(super) fn model_not_found_body(model: &str) -> Value {
+    json!({"error": {
+        "message": format!("The model `{model}` does not exist."),
+        "type": "invalid_request_error",
+        "param": "model",
+        "code": "model_not_found",
+    }})
+}
+
 async fn retrieve(State(catalog): State<Arc<ModelCatalog>>, Path(model): Path<String>) -> Response {
     if catalog.names.contains(&model) {
         Json(catalog.card.clone()).into_response()
     } else {
-        (
-            StatusCode::NOT_FOUND,
-            Json(json!({"error": {
-                "message": format!("The model `{model}` does not exist."),
-                "type": "invalid_request_error",
-                "param": "model",
-                "code": "model_not_found",
-            }})),
-        )
-            .into_response()
+        (StatusCode::NOT_FOUND, Json(model_not_found_body(&model))).into_response()
     }
 }
 

@@ -26,6 +26,7 @@ mod request;
 pub use request::{PreparedRequest, prepare as prepare_request};
 mod runtime;
 mod stops;
+mod tokenize;
 mod websocket;
 #[cfg(feature = "runtime-core")]
 mod session;
@@ -992,6 +993,7 @@ impl Drop for Server {
 /// Routes generation and model discovery behind API-key authentication; health
 /// and metrics expose no request content and stay unauthenticated.
 fn router(state: Arc<HttpState>, served_names: &[String], max_body_bytes: usize) -> Router {
+    let tokenizer_names: Arc<[String]> = models::model_names(state.runtime.config(), served_names).into();
     Router::new()
         .merge(models::router(
             state.runtime.config(),
@@ -1001,6 +1003,7 @@ fn router(state: Arc<HttpState>, served_names: &[String], max_body_bytes: usize)
         ))
         .route("/v1/images/generations", post(images::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/images/edits", post(images::edit).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
+        .route("/tokenize", post(tokenize::handle).layer(Extension(tokenizer_names)).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/chat/completions", post(http::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/completions", post(http::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/messages", post(http::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))

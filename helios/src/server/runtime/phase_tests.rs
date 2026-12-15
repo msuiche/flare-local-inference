@@ -75,6 +75,10 @@ impl Fixture {
     }
 
     fn with_template(template: &[u8], special_tokens: &[&str], text_tokens: &[&str]) -> Self {
+        Self::with_template_and_bos(template, special_tokens, text_tokens, false)
+    }
+
+    fn with_template_and_bos(template: &[u8], special_tokens: &[&str], text_tokens: &[&str], bos: bool) -> Self {
         static SERIAL: AtomicUsize = AtomicUsize::new(0);
         let directory = std::env::temp_dir().join(format!(
             "flare-worker-phase-{}-{}",
@@ -103,6 +107,15 @@ impl Fixture {
             )
             .unwrap();
         let eos = tokenizer.token_to_id("<eos>").unwrap();
+        if bos {
+            tokenizer.add_special_tokens([tokenizers::AddedToken::from("<bos>", true)]).unwrap();
+            let id = tokenizer.token_to_id("<bos>").unwrap();
+            let processor = tokenizers::processors::template::TemplateProcessing::builder()
+                .try_single("<bos> $A").unwrap()
+                .special_tokens(vec![("<bos>", id)])
+                .build().unwrap();
+            tokenizer.with_post_processor(Some(processor));
+        }
         let asset = |name: &str, bytes: &[u8]| {
             let path = directory.join(name);
             std::fs::write(&path, bytes).unwrap();
@@ -12472,6 +12485,287 @@ async fn send_http_generate(
         Extension(ingress),
         request,
     ))
+}
+
+#[tokio::test]
+async fn tokenize_matches_prepared_chat_prompt() {
+    use crate::model::contract::{ToolParser, ToolParserKind};
+    use axum::{
+        Extension,
+        body::{Body, to_bytes},
+        extract::State,
+        http::{Request, StatusCode},
+    };
+    use serde_json::json;
+
+    let mut fixture = Fixture::with_template(
+        br#"{%- for m in messages -%}
+            {%- if 'JSON schema:' in m.content -%}cccccc{%- else -%}a{%- endif -%}{%- mark -%}
+        {%- endfor -%}
+        {%- if tools -%}bbb{%- endif -%}
+        {%- if enable_thinking == false -%}dd{%- endif -%}"#,
+        &["<eos>", "<tool_call>", "</tool_call>", "</function>"],
+        &["{", "}", "\"", ":", "1"],
+    );
+    fixture.config.contract.frontend.tools = Some(ToolParser {
+        kind: ToolParserKind::QwenCoder,
+        wrapping_newlines: 0,
+        tag_separator: String::new(),
+        open: String::new(),
+        close: String::new(),
+    });
+    let (sender, receiver) = mpsc::sync_channel(4);
+    let state = http_state_for(fixture, sender, None, &[]);
+    let (model, grammar) = state.text_runtime().unwrap();
+    let messages = json!([{"role":"user","content":"a"}]);
+    let tools = json!([{
+        "type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}
+    }]);
+    let response_format = json!({
+        "type": "json_schema", "json_schema": {"name": "answer", "schema": {"type": "object"}}
+    });
+    let cases = [
+        (json!({"messages":messages}), 1),
+        (json!({"messages":messages,"response_format":response_format}), 7),
+        (json!({"messages":messages,"tools":tools}), 4),
+        (json!({"messages":messages,"tools":tools,"tool_choice":"none"}), 1),
+        (json!({"messages":messages,"reasoning_effort":"none"}), 3),
+    ];
+    for (body, expected_count) in cases {
+        let response = super::super::tokenize::handle(
+            State(state.clone()),
+            Extension(Arc::from([model.config().model_id.clone()])),
+            Extension(Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap())),
+            Request::post("/tokenize")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await;
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        let actual: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}: {actual}");
+        let decoded =
+            super::super::protocol::decode(super::super::protocol::Protocol::Chat, body.clone(), false)
+                .unwrap();
+        let chat = super::super::request::prepare_inference_cached(
+            &state.frontend,
+            None,
+            grammar,
+            model.config(),
+            &decoded.request,
+            0,
+            true,
+            model.input_store(),
+        )
+        .unwrap_or_else(|error| panic!("chat preparation failed for {body}: {error}"));
+        assert_eq!(actual["tokens"], json!(chat.prompt.tokens), "{body}");
+        assert_eq!(actual["count"], json!(expected_count), "{body}");
+    }
+    assert!(matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)));
+}
+
+#[tokio::test]
+async fn tokenize_continuation_and_strict_tool_validation() {
+    use axum::{Extension, body::{Body, to_bytes}, extract::State, http::{Request, StatusCode}};
+    use crate::model::contract::{ToolParser, ToolParserKind};
+    let mut alphabet = tokenizers::pre_tokenizers::byte_level::ByteLevel::alphabet()
+        .into_iter().filter(|ch| !matches!(ch, 'a' | 'b' | 'c' | 'd' | 'x'))
+        .map(|ch| ch.to_string()).collect::<Vec<_>>();
+    alphabet.sort();
+    let alphabet_refs = alphabet.iter().map(String::as_str).collect::<Vec<_>>();
+    let mut fixture = Fixture::with_template(
+        br#"{% for m in messages %}{{ m.content }}{% mark %}{% endfor %}{% if add_generation_prompt %}b{% endif %}"#,
+        &["<eos>", "<tool_call>", "</tool_call>", "</function>"], &alphabet_refs,
+    );
+    fixture.config.limits.max_sequence_tokens = 1;
+    fixture.config.contract.frontend.tools = Some(ToolParser {
+        kind: ToolParserKind::QwenCoder, wrapping_newlines: 0,
+        tag_separator: String::new(), open: String::new(), close: String::new(),
+    });
+    let (sender, receiver) = mpsc::sync_channel(4);
+    let state = http_state_for(fixture, sender, None, &[]);
+    let messages = serde_json::json!([{"role":"assistant","content":"aaa"}]);
+    let user = serde_json::json!([{"role":"user","content":"aaa"}]);
+    let tool = |schema| serde_json::json!([{"type":"function","function":{
+        "name":"lookup","strict":true,"parameters":schema
+    }}]);
+    let cases = [
+        (serde_json::json!({"messages":messages,"chat_template_kwargs":{"continue_final_message":true}}), StatusCode::OK),
+        (serde_json::json!({"messages":messages,"continue_final_message":"content"}), StatusCode::OK),
+        (serde_json::json!({"messages":messages,"continue_final_message":true,"add_generation_prompt":true}), StatusCode::BAD_REQUEST),
+        (serde_json::json!({"messages":messages,"continue_final_message":true,"response_format":{"type":"json_object"}}), StatusCode::BAD_REQUEST),
+        (serde_json::json!({"messages":user,"tools":tool(serde_json::json!({"type":"object","properties":{},"required":[],"additionalProperties":false}))}), StatusCode::OK),
+        (serde_json::json!({"messages":user,"tools":tool(serde_json::json!({"type":"object"}))}), StatusCode::BAD_REQUEST),
+        (serde_json::json!({"messages":user,"truncate_prompt_tokens":1}), StatusCode::BAD_REQUEST),
+        (serde_json::json!({"messages":user,"media_io_kwargs":{"image":{"timeout":1}}}), StatusCode::BAD_REQUEST),
+    ];
+    for (body, expected) in cases {
+        let response = super::super::tokenize::handle(
+            State(state.clone()), Extension(Arc::from([state.runtime.config().model_id.clone()])),
+            Extension(Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap())),
+            Request::post("/tokenize").body(Body::from(body.to_string())).unwrap(),
+        ).await;
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 65536).await.unwrap();
+        let actual: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(status, expected, "{body}: {actual}");
+        if status == StatusCode::OK {
+            assert!(actual["count"].as_u64().unwrap() > 1, "{body}: {actual}");
+            assert_eq!(actual["max_model_len"], 1);
+        }
+    }
+    assert!(receiver.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn tokenize_chat_rejects_special_tokens_even_with_bos_template() {
+    use axum::{Extension, body::{Body, to_bytes}, extract::State, http::{Request, StatusCode}};
+    for bos in [false, true] {
+        let fixture = Fixture::with_template_and_bos(
+            b"{% mark %}{{ messages[0].content }}", &["<eos>"], &[], bos,
+        );
+        let (sender, receiver) = mpsc::sync_channel(4);
+        let state = http_state_for(fixture, sender, None, &[]);
+        let (model, grammar) = state.text_runtime().unwrap();
+        let call = |body: serde_json::Value| {
+            let state = state.clone();
+            let names = Extension(Arc::from([state.runtime.config().model_id.clone()]));
+            async move {
+                let ingress = Extension(Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap()));
+                super::super::tokenize::handle(
+                    State(state), names, ingress,
+                    Request::post("/tokenize").body(Body::from(body.to_string())).unwrap(),
+                ).await
+            }
+        };
+        let response = call(serde_json::json!({"messages":[{"role":"user","content":"aaa"}],"add_special_tokens":true})).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(value["error"]["message"].as_str().unwrap().contains("add_special_tokens"), "{value}");
+        // Chat matches the shared preparation pipeline exactly: no BOS is
+        // prepended even when the tokenizer post-processor injects one.
+        let body = serde_json::json!({"messages":[{"role":"user","content":"aaa"}],"add_special_tokens":false});
+        let response = call(body.clone()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let decoded = super::super::protocol::decode(
+            super::super::protocol::Protocol::Chat, body, false).unwrap();
+        let chat = super::super::request::prepare_inference_cached(
+            &state.frontend, None, grammar, model.config(), &decoded.request, 0, true,
+            model.input_store()).unwrap();
+        assert_eq!(value["tokens"], serde_json::json!(chat.prompt.tokens), "{value}");
+        // Raw control on the same fixture: the post-processor is live, so a
+        // chat path that had run it would have gained a leading BOS.
+        for add in [true, false] {
+            let response = call(serde_json::json!({"prompt":"ab","add_special_tokens":add})).await;
+            let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(value["count"].as_u64().unwrap(), 2 + u64::from(add && bos), "{value}");
+        }
+        assert!(receiver.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn tokenize_caps_over_context_prompts_and_enforces_rejected_tokens() {
+    use axum::{Extension, body::{Body, to_bytes}, extract::State, http::{Request, StatusCode}};
+    let mut fixture = Fixture::with_template(b"{% mark %}{{ messages[0].content }}", &["<eos>"], &[]);
+    fixture.config.limits.max_sequence_tokens = 1;
+    // Fixture vocabulary: a=0, b=1, c=2, d=3, x=4.
+    fixture.config.contract.frontend.rejected_tokens = vec![1];
+    let (sender, receiver) = mpsc::sync_channel(4);
+    let state = http_state_for(fixture, sender, None, &[]);
+    let cases = [
+        // Exactly four times the context stays countable; one more does not.
+        (r#"{"prompt":"acdx","add_special_tokens":false}"#, StatusCode::OK, None),
+        (r#"{"prompt":"acdxa","add_special_tokens":false}"#, StatusCode::BAD_REQUEST, Some("tokenization limit")),
+        // The raw path is the only one the frontend contract guards itself.
+        (r#"{"prompt":"cab","add_special_tokens":false}"#, StatusCode::BAD_REQUEST, Some("outside the prepared frontend contract")),
+    ];
+    for (body, expected, message) in cases {
+        let response = super::super::tokenize::handle(
+            State(state.clone()), Extension(Arc::from([state.runtime.config().model_id.clone()])),
+            Extension(Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap())),
+            Request::post("/tokenize").body(Body::from(body)).unwrap(),
+        ).await;
+        assert_eq!(response.status(), expected, "{body}");
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        if let Some(message) = message {
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(value["error"]["message"].as_str().unwrap().contains(message), "{body}: {value}");
+        }
+    }
+    assert!(receiver.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn tokenize_router_validates_requests_and_authentication() {
+    use std::io::{Read, Write};
+    let (sender, receiver) = mpsc::sync_channel(4);
+    let mut fixture = Fixture::new();
+    fixture.config.limits.max_sequence_tokens = 1;
+    let state = http_state_for(fixture, sender, Some("serving-key".into()), &[]);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let counted = state.clone();
+    let router = super::super::router(state, &["alias".into()], 65536);
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+    let result = tokio::task::spawn_blocking(move || {
+        let cases = [
+            ("", r#"{"prompt":"aaa"}"#, 401, Some("authentication_error")),
+            ("Authorization: Bearer serving-key\r\n", r#"{"model":"missing","prompt":"a"}"#, 404, Some("model_not_found")),
+            ("Authorization: Bearer serving-key\r\n", r#"{"prompt":"a","messages":[]}"#, 400, None),
+            ("Authorization: Bearer serving-key\r\n", r#"{"prompt":"a","truncation":true}"#, 400, None),
+            ("Authorization: Bearer serving-key\r\n", r#"{"prompt":"a","max_length":1}"#, 400, None),
+            ("Authorization: Bearer serving-key\r\n", r#"{"prompt":"a","chat_template":"x"}"#, 400, None),
+            ("Authorization: Bearer serving-key\r\n", r#"{"prompt":"a","mm_processor_kwargs":{"x":1}}"#, 400, None),
+            ("Authorization: Bearer serving-key\r\n", r#"{"prompt":"a","media_io_kwargs":{"image":{"timeout":1}}}"#, 400, None),
+            ("Authorization: Bearer serving-key\r\n", r#"{"prompt":"a","unknown":true}"#, 400, None),
+            ("Authorization: Bearer serving-key\r\n", r#"{"model":"alias","prompt":"aaa","return_token_strs":true}"#, 200, None),
+        ];
+        for (auth, body, expected, code) in cases {
+            let mut stream = std::net::TcpStream::connect(address).unwrap();
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            write!(stream, "POST /tokenize HTTP/1.1\r\nHost: localhost\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            let (head, body) = response.split_once("\r\n\r\n").unwrap();
+            let status: u16 = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+            assert_eq!(status, expected, "{body}");
+            let value: serde_json::Value = serde_json::from_str(body).unwrap();
+            if let Some(code) = code { assert_eq!(value["error"]["code"], code); }
+            if status == 200 {
+                assert_eq!(value["max_model_len"], 1);
+                assert!(value["count"].as_u64().unwrap() > 1, "{value}");
+                assert_eq!(value["tokens"].as_array().unwrap().len(), value["token_strs"].as_array().unwrap().len());
+            }
+        }
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut encoder, br#"{"prompt":"aaa"}"#).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let mut stream = std::net::TcpStream::connect(address).unwrap();
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        write!(stream, "POST /tokenize HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer serving-key\r\nContent-Encoding: gzip\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", compressed.len()).unwrap();
+        stream.write_all(&compressed).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        assert_eq!(head.split_whitespace().nth(1).unwrap(), "200", "{body}");
+        assert!(body.contains("\"count\":3"), "{body}");
+        // Every request that reached the handler counted: all cases except
+        // the unauthenticated one, which the router layer rejects first.
+        assert_eq!(
+            counted.runtime.metrics().http_requests[super::super::metrics::Metrics::HTTP_REQUEST_TOKENIZE]
+                .load(std::sync::atomic::Ordering::Relaxed),
+            10
+        );
+        assert!(receiver.try_recv().is_err());
+    }).await;
+    server.abort();
+    result.unwrap();
 }
 
 async fn wait_for_admitted(worker: &mut Worker<'_>, count: usize) {

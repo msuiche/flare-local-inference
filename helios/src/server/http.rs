@@ -78,9 +78,9 @@ fn rejection_details(state: &HttpState, failure: Error) -> (StatusCode, String) 
     };
     (status(&failure), message)
 }
-type DecodedJsonBody<'a> = std::result::Result<(Value, Cow<'a, [u8]>), (StatusCode, String)>;
+pub(super) type DecodedJsonBody<'a> = std::result::Result<(Value, Cow<'a, [u8]>), (StatusCode, String)>;
 
-fn decode_json_body<'a>(bytes: &'a [u8], encoding: &str, limit: usize) -> DecodedJsonBody<'a> {
+pub(super) fn decode_json_body<'a>(bytes: &'a [u8], encoding: &str, limit: usize) -> DecodedJsonBody<'a> {
     let invalid = |e: std::io::Error| {
         (
             StatusCode::BAD_REQUEST,
@@ -190,7 +190,7 @@ impl PreparationError {
     }
 }
 
-fn preparation_error(error: Error) -> PreparationError {
+pub(super) fn preparation_error(error: Error) -> PreparationError {
     match error {
         Error::Admission(AdmissionError::Invalid(_)) => {
             PreparationError::Http(StatusCode::BAD_REQUEST, error.to_string())
