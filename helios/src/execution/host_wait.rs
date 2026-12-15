@@ -6,7 +6,8 @@
 
 //! Host-side waits on a memory word for Linux aarch64 cores: CPU feature detection, the generic
 //! timer, and `WFET`/`WFE` parks armed on a word's exclusive monitor. Shared by the graph
-//! executor's frame-completion wait and the RoCE proxy's idle doorbell wait.
+//! executor's frame-completion wait, the RoCE proxy's idle doorbell wait and the Engram readers'
+//! waits for the request flag and the host target's free word.
 
 use std::sync::OnceLock;
 
@@ -115,14 +116,18 @@ pub(crate) unsafe fn wait_change_wfe(word: *const u32, old: u32) {
 #[cfg(all(test, feature = "runtime-core"))]
 mod gpu_store_tests {
     //! A GPU store to a mapped host word must end a `WFET` park in progress, as the graph
-    //! executor's frame wait and the RoCE proxy's doorbell wait rely on (checked on GB10).
+    //! executor's frame wait, the RoCE proxy's doorbell wait and the Engram readers' waits rely on
+    //! (checked on GB10).
     //!
     //! The test thread parks repeatedly, as the proxy does, in an instrumented copy of the
     //! sequence of `wait_change_wfet` (32-bit parks) or `wait_change_wfet_u64` (64-bit parks). It
     //! reports whether the compare exited early; otherwise it reads the counter right before
     //! `WFET`, loads the watched word right after it, then reads the counter again (`ISB` before
     //! each counter read, no stores between `LDXR` and `WFET`). A CUDA stream waits on a gate
-    //! word, then writes the next value to the low 32 bits of the target word. A thread pinned to
+    //! word, then writes the next value to the target word: the low 32 bits for 32-bit parks
+    //! (`cuStreamWriteValue32`), the whole 64-bit word for 64-bit parks (`cuStreamWriteValue64`).
+    //! The Engram request flag is published by an 8-byte store from a kernel, which this test does
+    //! not reproduce. A thread pinned to
     //! another CPU opens the gate after a 500 us guard delay and reads the counter right before and
     //! right after its store. Target trials park on the target word; control trials park the same
     //! way on a word nobody writes while the GPU writes the target. Parks are classified after the
@@ -330,6 +335,10 @@ mod gpu_store_tests {
         let _restore = RestoreAffinity(cpus.clone());
         assert!(pin(&cpus[..1]), "could not pin the parking thread");
         let driver = Driver::load().unwrap();
+        let Some(write64) = driver.stream_write_value64 else {
+            eprintln!("skipped: the 64-bit trials need cuStreamWriteValue64_v2");
+            return;
+        };
         let mut context = std::ptr::null_mut();
         // SAFETY: Driver signatures match cuda.h and the output pointers are valid.
         unsafe {
@@ -372,12 +381,27 @@ mod gpu_store_tests {
                     let old = word(target).load(Ordering::Acquire);
                     let old_target = word64(target).load(Ordering::Acquire);
                     mapped.last.set(gate_value);
-                    // SAFETY: the mapped words stay allocated until `mapped` drains the stream.
+                    // SAFETY: the mapped words stay allocated until `mapped` drains the stream;
+                    // `write64` matches cuStreamWriteValue64_v2 and `stream` is live.
                     unsafe {
                         stream.wait_value(gate_device, gate_value).unwrap();
-                        stream
-                            .write_value(target_device, old.wrapping_add(1))
-                            .unwrap();
+                        if wide {
+                            driver
+                                .check(
+                                    "cuStreamWriteValue64_v2",
+                                    write64(
+                                        stream.raw_handle() as _,
+                                        target_device as u64,
+                                        old_target.wrapping_add(1),
+                                        0,
+                                    ),
+                                )
+                                .unwrap();
+                        } else {
+                            stream
+                                .write_value(target_device, old.wrapping_add(1))
+                                .unwrap();
+                        }
                     }
                     let (watched, watched_old) = if control_trial {
                         (word64(untouched), 0)

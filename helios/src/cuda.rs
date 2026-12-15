@@ -886,6 +886,17 @@ impl Stream {
         self.is_green_ctx
     }
 
+    /// The raw `CUstream`, for tests that issue driver calls `Stream` does not wrap.
+    #[cfg(all(
+        test,
+        feature = "runtime-core",
+        target_arch = "aarch64",
+        target_os = "linux"
+    ))]
+    pub(crate) fn raw_handle(&self) -> usize {
+        self.handle
+    }
+
     pub(crate) fn open(context: usize, expected_device: i32) -> Result<Self> {
         let driver = Self::bind(context, expected_device)?;
         let mut handle = std::ptr::null_mut();

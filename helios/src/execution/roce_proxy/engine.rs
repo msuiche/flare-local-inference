@@ -1861,14 +1861,13 @@ impl<B: VerbsBackend> ProxyCore<B> {
         pin_high_capacity_cpus();
 
         let max_seq = self.seq_abi.max_seq();
-        // Idle doorbell wait. A mesh transport (no CPU ring relay, no hardware-hairpin pacing) on a
-        // Linux aarch64 core with FEAT_WFxT parks in WFET with the exclusive monitor armed on the
-        // doorbell word, at the doorbell's width, instead of polling it: the GPU's store of the
-        // next sequence to the coherent pinned region clears the monitor and wakes the core (the
-        // `host_wait` GPU test checks this on GB10 with 4-byte stream writes into 4- and 8-byte
-        // watched words), and a 1 ms absolute deadline bounds each park, including the one in
-        // progress when `stop` clears `running`. With Linux's event stream enabled, parks also end
-        // at its period.
+        // Idle doorbell wait. A mesh transport (no CPU ring relay, no hardware-hairpin pacing) on
+        // a Linux aarch64 core with FEAT_WFxT and a generic timer of at least 1 kHz parks in WFET
+        // with the exclusive monitor armed on the doorbell word, at the doorbell's width, instead
+        // of polling it. The proxy parks between doorbell checks with a nominal 1 ms counter
+        // deadline. A GPU doorbell store or a Linux event-stream event may end a park early. On
+        // GB10 the `host_wait` GPU test observed candidate wakes with matching-width 32- and
+        // 64-bit stream writes.
         // Ring transports keep polling because their idle loop forwards neighbors' mailbox
         // traffic, which never touches the doorbell; hairpin-paced transports keep polling because
         // their pacing has not been measured with parking. `ring` and `hairpin_pacing` are fixed

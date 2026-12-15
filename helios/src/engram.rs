@@ -556,13 +556,22 @@ impl Requests {
                 rows,
                 ..
             } => {
+                // SAFETY: in serving, `flag` is the last 8-byte slot of the table's request mailbox,
+                // a mapped pinned host buffer of the bound graph that `Transfers` resolves with
+                // `Stream::host_address` and checks against the staged capacity; the graph outlives
+                // every queued job. That memory is Normal and CPU-coherent with the GPU. Tests pass
+                // a live AtomicU64.
                 let ready = unsafe { &*(flag as *const AtomicU64) };
                 let mut spins = 0u32;
-                while ready.load(Ordering::Acquire) != sequence {
+                loop {
+                    let seen = ready.load(Ordering::Acquire);
+                    if seen == sequence {
+                        break;
+                    }
                     if cancelled.load(Ordering::Acquire) {
                         return Err("n-gram request cancelled".into());
                     }
-                    wait_backoff(&mut spins);
+                    wait_published_u64(ready, seen, &mut spins);
                 }
                 out.clear();
                 out.extend_from_slice(unsafe {
@@ -592,6 +601,113 @@ fn wait_backoff(spins: &mut u32) {
     } else {
         thread::yield_now();
     }
+}
+
+/// Timer deadline of one `WFET` park in `wait_published_*`, in microseconds. Each park targets
+/// this deadline and may return early; callers recheck readiness, cancellation and retirement on
+/// return, subject to scheduling.
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+const PUBLISHED_WAIT_LIMIT_US: u64 = 100;
+
+/// Counter ticks of one `WFET` park in `wait_published_*`, or 0 when the readers yield instead:
+/// parking needs FEAT_WFxT and a generic timer of at least 10 kHz (a `PUBLISHED_WAIT_LIMIT_US`
+/// deadline of zero ticks would end every park at once). CNTFRQ is 32 bits wide, so the product
+/// cannot overflow.
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+fn published_park_ticks() -> u64 {
+    use crate::execution::host_wait;
+    if !host_wait::wfxt_available() {
+        return 0;
+    }
+    host_wait::frequency() * PUBLISHED_WAIT_LIMIT_US / 1_000_000
+}
+
+/// Test-only count of the `wait_published_*` steps a thread takes after the spin phase.
+#[cfg(test)]
+#[derive(Default)]
+struct PublishedProbe {
+    steps: AtomicU64,
+    /// Steps that took the `WFET` branch.
+    parks: AtomicU64,
+}
+
+#[cfg(test)]
+thread_local! {
+    static PUBLISHED_PROBE: std::cell::RefCell<Option<Arc<PublishedProbe>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Applies `count` to the current thread's `PublishedProbe`, if a test installed one.
+#[cfg(test)]
+fn probe_published(count: impl Fn(&PublishedProbe) -> u64) {
+    PUBLISHED_PROBE.with(|probe| {
+        if let Some(probe) = probe.borrow().as_deref() {
+            count(probe);
+        }
+    });
+}
+
+/// Shared step of `wait_published_u64` and `wait_published_u32`. Spins like `wait_backoff` first.
+/// After that, on Linux aarch64 with FEAT_WFxT and a generic timer of at least 10 kHz, it calls
+/// `park` with the absolute deadline of one `WFET` park on the caller's word; elsewhere it yields.
+#[inline]
+fn published_wait_step(spins: &mut u32, park: impl FnOnce(u64)) {
+    if *spins < SPIN_ROUNDS {
+        std::hint::spin_loop();
+        *spins += 1;
+        return;
+    }
+    #[cfg(test)]
+    probe_published(|probe| probe.steps.fetch_add(1, Ordering::Relaxed));
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    {
+        let ticks = published_park_ticks();
+        if ticks != 0 {
+            #[cfg(test)]
+            probe_published(|probe| probe.parks.fetch_add(1, Ordering::Relaxed));
+            park(crate::execution::host_wait::ticks().saturating_add(ticks));
+            return;
+        }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
+    let _ = park;
+    thread::yield_now();
+}
+
+/// One wait step for a 64-bit word the graph publishes from the GPU, after the caller saw `seen`.
+/// Past the spin phase, where `published_park_ticks` allows it, it parks in `WFET` with the
+/// exclusive monitor armed on `word`; the park returns at once if the whole word already differs
+/// from `seen`, and otherwise when a store may have changed it or the deadline
+/// (`PUBLISHED_WAIT_LIMIT_US`) passes. Elsewhere it yields. It never decides readiness: the
+/// caller reloads the word with Acquire and rechecks cancellation after every step.
+#[inline]
+fn wait_published_u64(word: &AtomicU64, seen: u64, spins: &mut u32) {
+    published_wait_step(spins, |deadline| {
+        // SAFETY: `word` borrows a live AtomicU64, so it stays allocated for the call and is
+        // naturally aligned; the callers document why it is Normal, CPU-coherent memory. The
+        // step calls this only when WFxT is available. The park only delays the caller's next
+        // Acquire load; the graph's publication protocol still orders the GPU's stores.
+        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+        unsafe {
+            crate::execution::host_wait::wait_change_wfet_u64(word.as_ptr(), seen, deadline)
+        };
+        #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
+        let _ = (word, seen, deadline);
+    });
+}
+
+/// `wait_published_u64` for a 32-bit word.
+#[inline]
+fn wait_published_u32(word: &AtomicU32, seen: u32, spins: &mut u32) {
+    published_wait_step(spins, |deadline| {
+        // SAFETY: as in `wait_published_u64`, for a live, naturally aligned AtomicU32.
+        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+        unsafe {
+            crate::execution::host_wait::wait_change_wfet(word.as_ptr(), seen, deadline)
+        };
+        #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
+        let _ = (word, seen, deadline);
+    });
 }
 
 /// Rows warmed per advisory disk micro-batch before re-checking for a ready real gather.
@@ -971,6 +1087,9 @@ fn wait_host_target_free(
     retired: Option<&AtomicBool>,
 ) -> Result<()> {
     let expected = sequence as u32;
+    // SAFETY: in serving, `free_word_ptr` is the address of a host target's `free_word`, a mapped
+    // `PinnedHost` word kept alive by the `Arc` in the target and in `Transfer::host_free`; that
+    // memory is Normal and CPU-coherent with the GPU. Tests pass a live AtomicU32.
     let flag = unsafe { &*(free_word_ptr as *const AtomicU32) };
     let mut spins = 0u32;
     loop {
@@ -981,7 +1100,7 @@ fn wait_host_target_free(
         if stop.load(Ordering::Acquire) || retired.is_some_and(|r| r.load(Ordering::Acquire)) {
             return Err("n-gram request cancelled".into());
         }
-        wait_backoff(&mut spins);
+        wait_published_u32(flag, seen, &mut spins);
     }
 }
 
@@ -3002,6 +3121,119 @@ mod tests {
         flag.store(0, Ordering::Release);
         cancelled.store(true, Ordering::Release);
         assert!(request().read(&cancelled).is_err());
+    }
+
+    /// Runs `wait` on its own thread with a `PublishedProbe` installed. Once the waiter has taken
+    /// two wait steps after the spin phase, so at least one whole step ran on its still unchanged
+    /// word, runs `act` and returns the wait's result with the probe. If the waiter never gets
+    /// there or does not return within 10 s of `act`, runs `release` (which cancels and stores the
+    /// awaited value) and fails without joining, so a stuck waiter cannot hang the suite.
+    fn wait_past_spin_then<T: Send + 'static>(
+        wait: impl FnOnce() -> T + Send + 'static,
+        act: impl FnOnce(),
+        release: impl FnOnce(),
+    ) -> (T, Arc<PublishedProbe>) {
+        let probe = Arc::new(PublishedProbe::default());
+        let installed = Arc::clone(&probe);
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            PUBLISHED_PROBE.with(|slot| *slot.borrow_mut() = Some(installed));
+            let _ = sender.send(wait());
+        });
+        let start = std::time::Instant::now();
+        while probe.steps.load(Ordering::Relaxed) < 2 {
+            if start.elapsed() > Duration::from_secs(10) {
+                release();
+                panic!("the waiter did not reach a post-spin wait step within 10 s");
+            }
+            thread::yield_now();
+        }
+        act();
+        match receiver.recv_timeout(Duration::from_secs(10)) {
+            Ok(result) => (result, probe),
+            Err(_) => {
+                release();
+                panic!("the wait did not return within 10 s");
+            }
+        }
+    }
+
+    #[test]
+    fn published_word_waits_park_and_observe_stores_cancellation_and_retirement() {
+        // Where the readers park, the step that ran on the unchanged word must have parked in WFET.
+        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+        let parks_expected = published_park_ticks() != 0;
+        #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
+        let parks_expected = false;
+        let check_parks = |probe: &PublishedProbe| {
+            assert!(
+                !parks_expected || probe.parks.load(Ordering::Relaxed) > 0,
+                "no WFET park"
+            );
+        };
+
+        // The waiter threads are not joined when a case fails, so their data must outlive them.
+        let ids: &'static [i64; 3] = &[5, 8, 13];
+        let flag: &'static AtomicU64 = Box::leak(Box::new(AtomicU64::new(3)));
+        let cancelled: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+        let published = 3u64 | (1u64 << 32);
+        let request = move |sequence| Requests::Device {
+            address: ids.as_ptr() as usize,
+            flag: flag as *const AtomicU64 as usize,
+            sequence,
+            rows: ids.len(),
+            advisory: None,
+        };
+        let cancel = move || cancelled.store(true, Ordering::Release);
+        let release = move |sequence| {
+            cancel();
+            flag.store(sequence, Ordering::Release);
+        };
+
+        // A publication that changes only the upper half of the flag.
+        let (read, probe) = wait_past_spin_then(
+            move || request(published).read(cancelled),
+            || flag.store(published, Ordering::Release),
+            || release(published),
+        );
+        assert_eq!(read.unwrap(), *ids);
+        check_parks(&probe);
+
+        // Cancellation while the reader waits; nothing stores to the flag.
+        let (read, probe) = wait_past_spin_then(
+            move || request(published + 1).read(cancelled),
+            cancel,
+            || release(published + 1),
+        );
+        assert!(read.is_err());
+        check_parks(&probe);
+
+        let free_word: &'static AtomicU32 = Box::leak(Box::new(AtomicU32::new(1)));
+        let stop: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+        let retired: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+        let free_ptr = free_word.as_ptr() as usize;
+        let release = move |value| {
+            stop.store(true, Ordering::Release);
+            free_word.store(value, Ordering::Release);
+        };
+
+        // The free word reaches the target.
+        let (freed, probe) = wait_past_spin_then(
+            move || wait_host_target_free(free_ptr, 2, stop, Some(retired)),
+            || free_word.store(2, Ordering::Release),
+            || release(2),
+        );
+        freed.unwrap();
+        check_parks(&probe);
+
+        // Retirement while the reader waits; nothing stores to the free word.
+        let (freed, probe) = wait_past_spin_then(
+            move || wait_host_target_free(free_ptr, 3, stop, Some(retired)),
+            || retired.store(true, Ordering::Release),
+            || release(3),
+        );
+        assert!(freed.is_err());
+        check_parks(&probe);
     }
 
     #[test]
