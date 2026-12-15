@@ -670,7 +670,7 @@ impl NativeResources {
     }
 }
 
-fn fixed_bytes(core: &Core, integrated: bool) -> Result<u64> {
+pub(super) fn fixed_bytes(core: &Core, integrated: bool) -> Result<u64> {
     core
         .allocations
         .iter()
@@ -1864,6 +1864,7 @@ pub(super) fn plan_engram_host_memory(
 pub(super) struct PrefixCachePlan {
     pub(super) codec_profile: Option<[u8; 32]>,
     pub(super) device_bytes: u64,
+    pub(super) offload_host: u64,
     pub(super) tier_host: u64,
     pub(super) host_future: u64,
 }
@@ -2009,6 +2010,7 @@ pub(super) fn plan_prefix_cache_overhead(
     Ok(PrefixCachePlan {
         codec_profile,
         device_bytes,
+        offload_host,
         tier_host,
         host_future,
     })
@@ -2269,6 +2271,33 @@ fn planned_host_future(offload_host: u64, input_window: u64, source_window: u64)
         .ok_or_else(|| invalid("CPU image input windows overflow host memory"))
 }
 
+#[cfg(feature = "images")]
+fn source_window_bytes(
+    contract: &crate::model::PreparedContract,
+    input_window: u64,
+    context: u64,
+) -> Result<u64> {
+    if input_window == 0 {
+        Ok(0)
+    } else if contract.vision.enabled() {
+        let context_tokens = usize::try_from(context)
+            .map_err(|_| invalid("prepared context ceiling exceeds usize"))?;
+        crate::frontend::images::ImageLimits::for_vision(&contract.vision, context_tokens)?
+            .source_retention_bytes()
+    } else {
+        crate::frontend::images::ImageLimits::default().source_retention_bytes()
+    }
+}
+
+#[cfg(not(feature = "images"))]
+fn source_window_bytes(
+    _contract: &crate::model::PreparedContract,
+    _input_window: u64,
+    _context: u64,
+) -> Result<u64> {
+    Ok(0)
+}
+
 /// Effective chain page count for pool-only host capture sizing.
 fn capture_chain_pages(pages: u64, max_sequence_pages: NonZeroU64) -> u64 {
     pages.min(max_sequence_pages.get())
@@ -2427,6 +2456,193 @@ pub(super) fn capacities(
     // Snapshot virtual rows alias KV backing; they do not consume another physical budget.
     cached = cached.min(snapshot_rows_for_pages(cores, execution, low)?);
     Ok((execution + cached, low, cached))
+}
+
+/// Cache geometry and non-cache headroom derived from the selected cores and serving options
+/// for offline memory planning (`--plan-memory`).
+pub(super) struct CacheSizingSummary {
+    /// Core serving reserve plus [`HEADROOM_BYTES`], subtracted from each rank's free memory.
+    pub reserve: u64,
+    /// Tokens per physical page on each rank.
+    pub page_tokens: u64,
+    pub contract: crate::model::PreparedContract,
+    /// Continuation rows one active request needs across the selected graphs.
+    pub width: u64,
+    /// Ordinary host memory for serialized prepared inputs; zero without image inputs.
+    pub input_window: u64,
+    /// Device bytes each rank sets aside for host prefix cache transfer streams, intake, and GPU
+    /// codec workspace.
+    pub offload_bytes: u64,
+    /// Host bytes the prefix cache occupies: retention memory, intake slots, input index, and
+    /// codec scratch (excluding `input_window`).
+    pub offload_host: u64,
+}
+
+pub(super) fn cache_sizing(
+    cores: &[Core],
+    server_config: &serde_json::Value,
+    options: &LoadOptions,
+    active: usize,
+) -> Result<CacheSizingSummary> {
+    let reserve = headroom(server_config)?;
+    let mut contract: crate::model::PreparedContract =
+        serde_json::from_value(server_config["model_contract"].clone())
+            .map_err(|error| invalid(format!("invalid prepared storage contract: {error}")))?;
+    let has_kv_planes = cores.iter().any(|core| {
+        core.allocations
+            .iter()
+            .any(|a| a.sizing.as_ref().is_some_and(|s| s.capacity == 1))
+    });
+    let raw_page_tokens = server_config["page_tokens"].as_u64().unwrap_or(0);
+    let zero_kv = !has_kv_planes && raw_page_tokens == 0 && contract.cache.page_tokens == 0;
+    if zero_kv {
+        if options.prefix_cache.enabled()
+            || options.prefix_cache.compression != crate::offload::KvCompression::Off
+        {
+            return Err(invalid(
+                "prefix cache offload is not supported for models without a KV cache",
+            ));
+        }
+        if options.kv_cache_limit != KvCacheLimit::Memory {
+            return Err(invalid(
+                "KV cache limits are not supported for models without a KV cache",
+            ));
+        }
+    }
+    let page_tokens = if zero_kv {
+        0
+    } else {
+        NonZeroU64::new(raw_page_tokens)
+            .ok_or_else(|| invalid("model requires physical page geometry"))?
+            .get()
+    };
+    let execution = cores
+        .first()
+        .and_then(|core| core.execution.as_ref())
+        .ok_or_else(|| invalid("model core has no serving contract"))?;
+    contract
+        .graphs
+        .retain(|g| execution.graphs.iter().any(|graph| graph.name == g.graph));
+    let width = execution
+        .graphs
+        .iter()
+        .map(|graph| {
+            contract
+                .graph(&graph.name)
+                .map(|g| g.state_rows_per_request as u64)
+        })
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .max()
+        .unwrap_or(1);
+    let input_window = crate::offload::input_staging_bytes(&contract, |name| {
+        execution
+            .buffers
+            .iter()
+            .find(|buffer| buffer.name == name)
+            .map(|buffer| buffer.nbytes)
+    })?;
+    let context = server_config["max_sequence_tokens"]
+        .as_u64()
+        .ok_or_else(|| invalid("model requires a prepared context ceiling"))?;
+    let (max_seq_pages, minimum_pages) = if zero_kv {
+        (None, 0)
+    } else {
+        let ceiling = page_ceiling(options.kv_cache_limit, context, active as u64, &contract)?;
+        let max_seq_pages = NonZeroU64::new(context)
+            .map(|c| max_sequence_pages(c, contract.cache.page_tokens))
+            .transpose()?;
+        (
+            max_seq_pages,
+            minimum_kv_pages(active as u64, page_tokens, ceiling)?,
+        )
+    };
+    let cfg = &options.prefix_cache;
+    cfg.validate_compression()
+        .map_err(|error| invalid(error.to_string()))?;
+    let mut geometry = if cfg.enabled() {
+        let codec_layout = if cfg.compression != crate::offload::KvCompression::Off {
+            Some(contract.cache.codec_layout.as_ref().ok_or_else(|| {
+                invalid(
+                    "checkpoint compression requested, but the core was exported without a codec layout",
+                )
+            })?)
+        } else {
+            None
+        };
+        let execution_rows = execution_row_count(active as u64, width)?;
+        cores
+            .iter()
+            .map(|core| {
+                cache_geometry(
+                    core,
+                    contract.cache.page_tokens as u64,
+                    execution_rows,
+                    1,
+                    codec_layout,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+    for g in &mut geometry {
+        g.placement = cfg.compression;
+    }
+    let source_window = source_window_bytes(&contract, input_window, context)?;
+    let prefix_plan = plan_prefix_cache_overhead(
+        cfg,
+        &geometry,
+        cores.len(),
+        active,
+        input_window,
+        source_window,
+        None,
+        false,
+        max_seq_pages,
+        minimum_pages,
+        |future| Ok(flare_selene::offload::host_pool_budget(future)?),
+    )?;
+    Ok(CacheSizingSummary {
+        reserve,
+        page_tokens,
+        contract,
+        width,
+        input_window,
+        offload_bytes: prefix_plan.device_bytes,
+        offload_host: prefix_plan.offload_host,
+    })
+}
+
+/// What bounded the agreed page count: the KV cache limit, the prepared virtual extent, or memory.
+pub(super) fn limiting_factor(
+    cores: &[Core],
+    ceiling: Option<PageLimit>,
+    pages: u64,
+    mode: KvCacheLimit,
+) -> String {
+    let virtual_pages = cores
+        .iter()
+        .flat_map(|p| &p.allocations)
+        .filter_map(|a| a.sizing.as_ref().filter(|s| s.capacity == 1))
+        .map(|s| s.maximum)
+        .min()
+        .unwrap_or(0);
+    if ceiling.is_some_and(|limit| pages == limit.maximum) {
+        mode.to_string()
+    } else if pages == virtual_pages {
+        "prepared extent".into()
+    } else {
+        "memory".into()
+    }
+}
+
+/// Physical bytes one rank's cache takes: its execution rows plus `pages` KV pages, each plane
+/// rounded to its allocation granularity. Snapshot rows alias page backing and add nothing.
+pub(super) fn rank_cache_bytes(core: &Core, execution: u64, pages: u64) -> Result<u64> {
+    row_backing_bytes(core, execution)?
+        .checked_add(bytes(core, 1, pages)?)
+        .ok_or_else(|| invalid("cache footprint overflow"))
 }
 
 impl NativeModel {
@@ -2744,19 +2960,7 @@ impl NativeModel {
         for g in &mut geometry {
             g.placement = cfg.compression;
         }
-        #[cfg(feature = "images")]
-        let source_window = if input_window == 0 {
-            0
-        } else if contract.vision.enabled() {
-            let context_tokens = usize::try_from(context)
-                .map_err(|_| invalid("prepared context ceiling exceeds usize"))?;
-            crate::frontend::images::ImageLimits::for_vision(&contract.vision, context_tokens)?
-                .source_retention_bytes()?
-        } else {
-            crate::frontend::images::ImageLimits::default().source_retention_bytes()?
-        };
-        #[cfg(not(feature = "images"))]
-        let source_window = 0;
+        let source_window = source_window_bytes(&contract, input_window, context)?;
         let prefix_plan = match plan_prefix_cache_overhead(
             cfg,
             &geometry,

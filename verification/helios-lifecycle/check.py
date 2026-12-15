@@ -1133,8 +1133,9 @@ def main():
                      "            return Ok(None);\n"
                      "        };\n"
                      "        Ok(self\n"
-                     "            .apply_snapshot_quote(&quote)?\n"
-                     "            .and_then(|rows| rows.first().copied()))",
+                     "            .apply_fresh_snapshot_quote(&quote)?\n"
+                     "            .first()\n"
+                     "            .copied())",
                      "        loop {\n"
                      "            if let Some(id) = self.reserve_snapshot(0) {\n"
                      "                return Ok(Some(id));\n"

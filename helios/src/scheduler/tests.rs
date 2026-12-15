@@ -803,7 +803,7 @@ fn waiting_prefills_do_not_simulate_checkpoint_storage() {
     assert!(scheduler.slots.iter().filter_map(|slot| slot.request.as_ref()).all(|r| r.consumed_tokens >= 1024));
 }
 
-fn init(scheduler: &mut RequestScheduler, fence: u64) {
+pub(super) fn init(scheduler: &mut RequestScheduler, fence: u64) {
     let step = scheduler.plan().unwrap();
     assert!(matches!(step.kind, GraphKind::Init | GraphKind::Restore));
     scheduler.commit(&step, Fence(fence)).unwrap();
@@ -3019,14 +3019,8 @@ fn prefill_capacities_step_after_doubling_and_end_at_the_chunk() {
     let capacities = |chunk| super::prefill_capacities(chunk).collect::<Vec<_>>();
     assert_eq!(capacities(64), [64]);
     assert_eq!(capacities(1000), [256, 512, 1000]);
-    assert_eq!(
-        capacities(4096),
-        [256, 512, 1024, 2048, 3072, 4096]
-    );
-    assert_eq!(
-        capacities(8192),
-        [256, 512, 1024, 2048, 4096, 6144, 8192]
-    );
+    assert_eq!(capacities(4096), [256, 512, 1024, 2048, 3072, 4096]);
+    assert_eq!(capacities(8192), [256, 512, 1024, 2048, 4096, 6144, 8192]);
 }
 
 fn history(tokens: usize) -> PrefixHistory {
@@ -4629,9 +4623,9 @@ fn core_capacity_bounds_catalog_and_request_profiles() {
         let handle = scheduler.admit(spec(1, 32)).unwrap();
         let request = scheduler.request(handle).unwrap();
         assert_eq!(request.acceptance.curve(0, false).len(), capacity - 1);
-        let powered = scheduler.powered_curve(request, false);
+        let powered = scheduler.powered_curve(request, 1, false);
         assert_eq!(powered.len(), capacity - 1);
-        assert_eq!(scheduler.expected_speculative_tokens(request, capacity),
+        assert_eq!(scheduler.expected_speculative_tokens(request, 1, capacity),
             1.0 + powered.iter().sum::<f64>());
     }
 }

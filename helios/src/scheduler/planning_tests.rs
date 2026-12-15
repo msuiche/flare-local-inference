@@ -146,7 +146,7 @@ fn host_cohort_ranking_matches_greedy_reallocation() {
         let (values, _, _) = scheduler.lane_values(scheduler.window_remaining().unwrap());
         let available: Vec<_> = (0..active).rev().collect();
         for optimistic in [false, true] {
-            let ranking = scheduler.host_prefix_ranking(&available, 7, 8, &values, optimistic);
+            let ranking = scheduler.host_prefix_ranking(&available, active, 7, 8, &values, optimistic);
             for packed in [active, active * 2, active * 4] {
                 let mut lengths = [0; REQUEST_LANES];
                 let mut frontier = std::collections::BinaryHeap::new();
@@ -159,6 +159,54 @@ fn host_cohort_ranking_matches_greedy_reallocation() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn host_ranking_scratch_reuse_matches_fresh_scratch_across_changing_cohorts() {
+    let mut scheduler = planning_scheduler(16, PrefixAllocation::Host);
+    let (values, age, _) = scheduler.lane_values(scheduler.window_remaining().unwrap());
+    let mut reused = Vec::new();
+    scheduler.packed_round_candidates(&mut reused, &values, age, false);
+    assert!(!reused.is_empty());
+    let initial_high_water = scheduler.rounds_scratch.borrow().host_rankings_allocated();
+    assert!(initial_high_water > 0);
+
+    // Cancel half the active slots so the next planning step has a strictly smaller cohort
+    // and different acceptance profiles; reused `HostPrefixRanking` entries must not retain
+    // stale probabilities, slot ranks, or rank-to-slot entries from removed lanes.
+    let cancelled: Vec<_> = scheduler
+        .slots
+        .iter()
+        .enumerate()
+        .filter_map(|(slot, entry)| (slot % 2 == 0).then(|| entry.request.as_ref().map(|r| r.handle)))
+        .flatten()
+        .collect();
+    for handle in cancelled {
+        scheduler.cancel(handle).unwrap();
+    }
+    let (values_after, age_after, _) = scheduler.lane_values(scheduler.window_remaining().unwrap());
+    let mut with_reuse = Vec::new();
+    scheduler.packed_round_candidates(&mut with_reuse, &values_after, age_after, true);
+    assert_eq!(
+        scheduler.rounds_scratch.borrow().host_rankings_allocated(),
+        initial_high_water,
+        "host_rankings high-water allocation should be reused in place"
+    );
+
+    // Compare against a completely fresh `RoundsScratch`.
+    *scheduler.rounds_scratch.borrow_mut() = rounds::RoundsScratch::default();
+    let mut fresh = Vec::new();
+    scheduler.packed_round_candidates(&mut fresh, &values_after, age_after, true);
+    assert_eq!(with_reuse.len(), fresh.len());
+    for (a, b) in with_reuse.iter().zip(&fresh) {
+        assert_eq!(a.mask, b.mask);
+        assert_eq!(a.batch, b.batch);
+        assert_eq!(a.capacity, b.capacity);
+        assert_eq!(a.packed_token_capacity, b.packed_token_capacity);
+        assert_eq!(a.duration_ns, b.duration_ns);
+        assert_eq!(a.host_lengths, b.host_lengths);
+        assert_eq!(a.rate.score.to_bits(), b.rate.score.to_bits());
     }
 }
 

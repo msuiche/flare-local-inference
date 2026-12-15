@@ -802,6 +802,7 @@ impl RequestScheduler {
             page_snapshot_refs: Vec::new(),
             freeable_prefix_scratch: std::cell::RefCell::new(Vec::new()),
             projection_scratch: std::cell::RefCell::new(cache_memory::ProjectionScratch::default()),
+            rounds_scratch: std::cell::RefCell::new(rounds::RoundsScratch::default()),
             retired: Vec::new(),
             submissions: BTreeMap::new(),
             completed: Fence(0),
@@ -836,6 +837,8 @@ impl RequestScheduler {
             compacted_ancestors: HashMap::new(),
             pinned_eviction_pressure: false,
             admissions: 0,
+            ttft_interleave: 0,
+            ttft_owe_oldest: false,
         })
     }
 

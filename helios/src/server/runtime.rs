@@ -16,6 +16,9 @@ use std::{
 
 use tokio::sync::{mpsc as async_mpsc, oneshot};
 
+#[cfg(all(feature = "runtime-core", target_os = "linux"))]
+mod cost_cache;
+
 use crate::{
     AdmissionError, Error, ExecutionError, Failure, Result, Shutdown,
     cache::ConditioningEvent,
@@ -1471,6 +1474,51 @@ impl ModelRuntime {
         diffusion_policy: crate::scheduler::DiffusionPolicyConfig,
         log_to_stderr: bool,
     ) -> std::result::Result<Self, super::StartFailure> {
+        unsafe {
+            Self::start_with_graph_cost_cache(
+                manifest,
+                config,
+                queue_capacity,
+                event_capacity,
+                frontend,
+                peers,
+                policy,
+                diffusion_policy,
+                log_to_stderr,
+                None,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn start_with_graph_cost_cache(
+        manifest: ExecutionManifest,
+        config: ModelConfig,
+        queue_capacity: usize,
+        event_capacity: usize,
+        frontend: Arc<crate::frontend::Frontend>,
+        peers: Option<crate::execution::RankPeers>,
+        policy: crate::scheduler::PolicyConfig,
+        diffusion_policy: crate::scheduler::DiffusionPolicyConfig,
+        log_to_stderr: bool,
+        graph_cost_cache: Option<super::GraphCostCacheLocation>,
+    ) -> std::result::Result<Self, super::StartFailure> {
+        #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+        let graph_cost_cache = match &peers {
+            None => graph_cost_cache.map(|location| (location, vec![manifest.device])),
+            Some(crate::execution::RankPeers::Threads(ranks)) => {
+                let devices: Vec<i32> = std::iter::once(manifest.device)
+                    .chain(ranks.iter().map(|r| r.device))
+                    .collect();
+                graph_cost_cache.map(|location| (location, devices))
+            }
+            Some(crate::execution::RankPeers::Processes(_)) => None,
+        };
+        #[cfg(not(all(feature = "runtime-core", target_os = "linux")))]
+        let graph_cost_cache: Option<(super::GraphCostCacheLocation, Vec<i32>)> = {
+            let _ = graph_cost_cache;
+            None
+        };
         let engram = collect_engram_stats(&manifest, peers.as_ref());
         let async_transfer_health = collect_async_transfer_health(&manifest, peers.as_ref());
         let persistent_worker = manifest
@@ -1493,6 +1541,8 @@ impl ModelRuntime {
             async_transfer_health,
             persistent_worker,
             input_store,
+            log_to_stderr,
+            graph_cost_cache,
             move |manifest, worker_metrics| {
                 validate_rank_process_offload(peers.as_ref(), manifest.offload.as_ref())?;
                 // Open the host prefix store before RankExecutor::new starts any
@@ -1573,6 +1623,8 @@ impl ModelRuntime {
             Vec::new(),
             None,
             None,
+            false,
+            None,
             move |manifest, _| Ok((make_executor(manifest)?, None)),
         )
     }
@@ -1590,6 +1642,8 @@ impl ModelRuntime {
         async_transfer_health: Vec<crate::execution::AsyncTransferHealth>,
         persistent_worker: Option<crate::execution::PersistentWorkerReader>,
         input_store: Option<flare_selene::input::InputStore>,
+        log_to_stderr: bool,
+        graph_cost_cache: Option<(super::GraphCostCacheLocation, Vec<i32>)>,
         make_executor: F,
     ) -> std::result::Result<Self, super::StartFailure>
     where
@@ -1601,6 +1655,8 @@ impl ModelRuntime {
             + Send
             + 'static,
     {
+        #[cfg(not(all(feature = "runtime-core", target_os = "linux")))]
+        let _ = (log_to_stderr, graph_cost_cache);
         crate::model::catalog::validate(&config, &manifest)?;
         super::observation::initialize_clock();
         if queue_capacity == 0 || queue_capacity > 1024 || !(2..=4096).contains(&event_capacity) {
@@ -1793,6 +1849,42 @@ impl ModelRuntime {
                 } else {
                     None
                 };
+                #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+                let graph_cost_cache = graph_cost_cache.and_then(|((root, core), rank_devices)| {
+                    match cost_cache::Cache::new(
+                        root,
+                        core,
+                        &rank_devices,
+                        &worker_config,
+                        executor.manifest(),
+                    ) {
+                        Ok(cache) => {
+                            let restored = match cache.load(&mut scheduler) {
+                                Ok(n) => {
+                                    if n > 0 && log_to_stderr {
+                                        eprintln!("Scheduler graph costs restored: {n}");
+                                    }
+                                    n
+                                }
+                                Err(error) => {
+                                    if log_to_stderr {
+                                        eprintln!(
+                                            "warning: scheduler graph cost cache: {error}"
+                                        );
+                                    }
+                                    0
+                                }
+                            };
+                            Some((cache, restored))
+                        }
+                        Err(error) => {
+                            if log_to_stderr {
+                                eprintln!("warning: scheduler graph cost cache: {error}");
+                            }
+                            None
+                        }
+                    }
+                });
                 let mut worker = Worker::new(
                     &worker_config,
                     &frontend,
@@ -1806,6 +1898,10 @@ impl ModelRuntime {
                     queue_capacity,
                 );
                 worker.omni = omni_diffusion;
+                #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+                if let Some((cache, _restored)) = graph_cost_cache {
+                    worker.attach_cost_cache(cache);
+                }
                 worker.attach_store(store);
                 worker.attach_health(&worker_health);
                 worker.attach_sleep_transitioning(&worker_sleep_transitioning);
@@ -1846,6 +1942,20 @@ impl ModelRuntime {
                 );
                 worker.close_store(&mut shutdown);
                 if shutdown.drained {
+                    #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+                    if error.is_none() && shutdown.error.is_none() {
+                        if let Some(cache) = worker.take_cost_cache() {
+                            match cache.save(&worker.scheduler) {
+                                Ok(n) if n > 0 && log_to_stderr => {
+                                    eprintln!("Scheduler graph costs saved: {n}")
+                                }
+                                Err(error) if log_to_stderr => {
+                                    eprintln!("warning: scheduler graph cost cache: {error}")
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                     let _ = worker.scheduler.release_after_shutdown(&shutdown);
                     worker.update_metrics();
                 }
@@ -2420,6 +2530,8 @@ struct Worker<'a> {
     inputs: Option<crate::model::Inputs>,
     queue_capacity: usize,
     store: Option<Box<dyn flare_selene::HostStore>>,
+    store_pooled: bool,
+    store_in_flight: bool,
     deferred_stores: Vec<(crate::cache::CheckpointId, flare_selene::StoreReason)>,
     queue_retry_seq: HashMap<crate::cache::CheckpointId, u64>,
     next_queue_retry_seq: u64,
@@ -2442,6 +2554,16 @@ struct Worker<'a> {
     can_toggle_grammar_in_place: bool,
     store_outbound_in_flight: usize,
     offload_background_urgent: bool,
+    #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+    graph_cost_cache: Option<cost_cache::Cache>,
+    #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+    last_saved_cost_revision: u64,
+    #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+    idle_since: Option<std::time::Instant>,
+    #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+    cost_cache_retry_after: Option<std::time::Instant>,
+    #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+    cost_cache_backoff: std::time::Duration,
 }
 
 fn close_store(store: Option<Box<dyn flare_selene::HostStore>>, shutdown: &mut Shutdown) {
@@ -2497,6 +2619,8 @@ impl<'a> Worker<'a> {
             draining_for_sleep: false,
             queue_capacity,
             store: None,
+            store_pooled: false,
+            store_in_flight: false,
             deferred_stores: Vec::new(),
             queue_retry_seq: HashMap::new(),
             next_queue_retry_seq: 0,
@@ -2520,6 +2644,16 @@ impl<'a> Worker<'a> {
                 || sampling_graphs_bind_grammar_enabled(config),
             store_outbound_in_flight: 0,
             offload_background_urgent: false,
+            #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+            graph_cost_cache: None,
+            #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+            last_saved_cost_revision: 0,
+            #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+            idle_since: None,
+            #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+            cost_cache_retry_after: None,
+            #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+            cost_cache_backoff: std::time::Duration::from_secs(10),
         }
     }
 
@@ -2609,7 +2743,10 @@ impl<'a> Worker<'a> {
                 progress = true;
             }
             progress |= self.publish()?;
-            progress |= self.service_store()?;
+            let defer_store = self.store.is_some() && !self.store_needs_pre_plan();
+            if self.store.is_some() && !defer_store {
+                progress |= self.service_store()?;
+            }
             progress |= self.admit_waiting(Some(executor))?;
             let (step, planned) = self.plan_unified()?;
             progress |= planned;
@@ -2626,6 +2763,9 @@ impl<'a> Worker<'a> {
                     }
                 };
                 progress |= submitted;
+            }
+            if defer_store {
+                progress |= self.service_store()?;
             }
             if progress {
                 self.update_metrics();
@@ -2652,8 +2792,17 @@ impl<'a> Worker<'a> {
                     }),
                 }
             });
-            if !progress {
+            if progress {
+                #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+                {
+                    self.idle_since = None;
+                }
+            } else {
                 if executor.outstanding() > 0 {
+                    #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+                    {
+                        self.idle_since = None;
+                    }
                     // A park already yielded to the kernel or hardware wait; only fall back to
                     // cooperative spin-yield when the executor did not park.
                     if !executor.park() {
@@ -2664,8 +2813,17 @@ impl<'a> Worker<'a> {
                     self.scheduler.assert_idle()?;
                     let wait = self.idle_wait();
                     match self.receiver.recv_timeout(wait) {
-                        Ok(message) => self.enqueue_message(message),
-                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Ok(message) => {
+                            #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+                            {
+                                self.idle_since = None;
+                            }
+                            self.enqueue_message(message);
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+                            self.maybe_flush_cost_cache_idle();
+                        }
                         Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
                     }
                 }
@@ -3157,6 +3315,8 @@ impl<'a> Worker<'a> {
     }
 
     fn attach_store(&mut self, store: Option<Box<dyn flare_selene::HostStore>>) {
+        self.store_pooled = store.as_ref().is_some_and(|store| store.pooled());
+        self.store_in_flight = false;
         if store.is_some() {
             self.scheduler.enable_publications();
             self.scheduler.enable_evictions();
@@ -3188,6 +3348,84 @@ impl<'a> Worker<'a> {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// True iff `service_store()` may pin/unpin checkpoints or wake an inbound request before
+    /// `plan()`/`submit()`. When false, `service_store()` can safely run immediately after
+    /// `submit()` overlapped behind GPU execution with identical scheduler semantics.
+    fn store_needs_pre_plan(&self) -> bool {
+        self.store.is_some()
+            && (self.store_pooled
+                || self.store_in_flight
+                || !self.exports.is_empty()
+                || !self.deferred_stores.is_empty()
+                || !self.deferred_copyouts.is_empty()
+                || self.scheduler.has_pending_publications()
+                || self.scheduler.has_inbound_waiting())
+    }
+
+    #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+    fn attach_cost_cache(&mut self, cache: cost_cache::Cache) {
+        self.graph_cost_cache = Some(cache);
+        self.last_saved_cost_revision = self.scheduler.graph_cost_revision();
+        self.cost_cache_retry_after = None;
+        self.cost_cache_backoff = std::time::Duration::from_secs(10);
+    }
+
+    #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+    fn take_cost_cache(&mut self) -> Option<cost_cache::Cache> {
+        self.graph_cost_cache.take()
+    }
+
+    /// Atomically persist newly measured graph durations once the server has been
+    /// completely idle for 2 seconds, with exponential backoff on `save()` errors so idle
+    /// polling never busy-loops at 500 Hz.
+    #[cfg(all(feature = "runtime-core", target_os = "linux"))]
+    fn maybe_flush_cost_cache_idle(&mut self) {
+        const IDLE_FLUSH_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+        const INITIAL_BACKOFF: std::time::Duration = std::time::Duration::from_secs(10);
+        const MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(300);
+        let Some(cache) = self.graph_cost_cache.as_ref() else {
+            return;
+        };
+        if !self.pending.is_empty()
+            || !self.parked.is_empty()
+            || self.active.iter().any(Option::is_some)
+            || self.omni.as_ref().is_some_and(|omni| {
+                !omni.waiting.is_empty() || omni.active.iter().any(Option::is_some)
+            })
+            || self.scheduler.diffusion_active_count() > 0
+            || self.scheduler.diffusion_retiring_count() > 0
+        {
+            self.idle_since = None;
+            return;
+        }
+        let revision = self.scheduler.graph_cost_revision();
+        if revision == self.last_saved_cost_revision {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if self.cost_cache_retry_after.is_some_and(|retry| now < retry) {
+            return;
+        }
+        let since = *self.idle_since.get_or_insert(now);
+        if now.saturating_duration_since(since) < IDLE_FLUSH_GRACE {
+            return;
+        }
+        match cache.save(&self.scheduler) {
+            Ok(_) => {
+                self.last_saved_cost_revision = revision;
+                self.idle_since = None;
+                self.cost_cache_retry_after = None;
+                self.cost_cache_backoff = INITIAL_BACKOFF;
+            }
+            Err(_) => {
+                let backoff = self.cost_cache_backoff.max(INITIAL_BACKOFF);
+                self.cost_cache_retry_after = Some(now + backoff);
+                self.cost_cache_backoff = (backoff * 2).min(MAX_BACKOFF);
+                self.idle_since = None;
             }
         }
     }
@@ -3614,6 +3852,9 @@ impl<'a> Worker<'a> {
                 }
             };
             incoming.blocked = None;
+            if self.scheduler.request(handle)?.phase == RequestPhase::Inbound {
+                self.store_in_flight = true;
+            }
             self.scheduler.set_arrival(
                 handle,
                 incoming.arrival_ns,
@@ -5912,7 +6153,9 @@ impl<'a> Worker<'a> {
             .retain(|id, _| active_queue_retries.contains(id) || seen_copyouts.contains(id));
         self.deferred_stores = waiting;
         // Store gauges change without events, so they are refreshed every pass.
-        self.metrics.store(store.stats());
+        let stats = store.stats();
+        self.store_in_flight = stats.inbound_in_flight > 0 || stats.outbound_in_flight > 0;
+        self.metrics.store(stats);
         for handle in requeued {
             self.requeue(handle, false);
         }

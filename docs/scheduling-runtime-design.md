@@ -598,17 +598,32 @@ Correctness relies on read-side KV masking:
 | `adaptation_ms` | 100 | Service-price adaptation time |
 | `estimate_ttl_ns` | 30,000,000,000 | Timing freshness interval (30 s) |
 | `adaptive_verification_alpha` | 1 | Exponent on prefix-survival estimates (`> 0`) |
+| `adaptive_verification_alpha_by_batch` | `[]` | Optional ascending `(max_batch, alpha)` schedule overriding `adaptive_verification_alpha` per physical batch |
 | `checkpoint_extra_work_fraction` | 0.05 | Fraction (`0..=1`) of prefill/decode time budgeted for optional checkpoint splits and copies |
+| `ttft_target_ms` | 0 (`interactive`: 50) | First-token wait threshold (ms) after which an overdue prompt forces the next round (`0` disables) |
+| `ttft_max_chunk` | 0 | Maximum prefill chunk size on a TTFT-forced round (`0` allows largest prepared) |
+| `ttft_decode_interleave` | 1 | Non-forced rounds permitted between two forced rounds of one overdue prompt |
+| `ttft_order` | `oldest` | Overdue prompt tie-break: `oldest` (arrival order) or `shortest` (fewest remaining chunks, alternating back to oldest) |
+| `prefill_tail_merge` | `false` | Absorb a tiny final message tail (`<= chunk/16`, clamped 64–512 tokens) across a message-checkpoint boundary into the preceding chunk when `!preserve_message_anchor` |
+| `prefill_tail_balance` | `false` | Rebalance the penultimate chunk of a single-request non-terminal prefill across two balanced page-aligned catalog chunks when `chunk_size >= 12288` and `chunk_size < remaining < chunk_size + min(4096, chunk_size / 4)` (preserving atomic `prefill_spans`, checkpoint cuts, and interactive age-priced streams) |
+| `prefill_merge_min_rows` | 0 | Merge interior message pieces shorter than `ROWS` into the following piece when starting from the request's own checkpoint (`0` disables) |
 | `coalescing_horizon_tokens` | 64 | Output-token horizon for decode-batch coalescing bonus on queued prefills |
 
-Coefficients express throughput/cadence preferences, not latency guarantees
+Coefficients express throughput/cadence preferences, not hard latency guarantees
 (zero disables a term). `flare run` defaults to `--scheduler-policy balanced`;
 `--scheduler-policy throughput` selects both `PolicyConfig::throughput()`
 (zeroing `delivery_fairness` and `decode_age_price` while keeping token
 fairness, output-token value, and terminal terms) and
 `DiffusionPolicyConfig::throughput()` (zeroing `delivery_fairness` and
-`step_age_price`). `--scheduler-terminal-value`, `--scheduler-terminal-age-price`,
-and `--mtp-adaptive-verification-alpha` override those fields ([CLI design](cli-design.md)).
+`step_age_price`); `--scheduler-policy interactive` keeps `balanced`
+coefficients with `ttft_target_ms = 50`. All policy fields can be overridden
+via `--scheduler-*` and `--mtp-adaptive-verification-alpha`
+([CLI design](cli-design.md)). On Linux, authenticated single-device and
+local-TP deployments persist measured graph duration priors (including separate
+shallow/deep speculative context bins and prefill/mixed context slopes) under
+`~/.cache/flare/scheduler-costs` (disable explicitly via
+`--no-scheduler-cost-cache`) and restore them as stale priors across restarts so
+the scheduler avoids cold-start mispredictions.
 
 `DiffusionPolicyConfig` (`helios/src/scheduler/diffusion.rs`, mirrored by
 `DiffusionUtilityConfig` in `scripts/scheduling_sim/diffusion.py`) sets the

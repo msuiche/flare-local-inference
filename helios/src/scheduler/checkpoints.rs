@@ -540,58 +540,63 @@ impl<'a> IntervalPrefillPricer<'a> {
                         }
                     }
                     if let Some((win_cap, _, win_aff, win_in_terminal)) = best {
-                        let win_inv_cap = 1.0 / win_cap as f64;
-                        let win_intercept = win_aff.intercept_ns * win_inv_cap;
-                        let win_slope = win_aff.slope_per_pos_ns * win_inv_cap;
-                        let mut limit_pos = bound;
-                        for entry in self.catalog {
-                            if entry.capacity == win_cap
-                                || (self.has_terminal_catalog
-                                    && cur_deferred
-                                    && !entry.has_terminal)
-                            {
+                        let next_deferred =
+                            self.has_terminal_catalog && (cur_deferred || win_in_terminal);
+                        // Guard multi-chunk striding whenever this chunk transitions
+                        // `cur_deferred` (matching `PrefillCoverCatalog::bulk_cover_with_tail_ns`):
+                        // fall through to execute one chunk and update `cur_deferred` before
+                        // computing crossover bounds under the post-transition eligible set.
+                        if next_deferred == cur_deferred {
+                            let win_inv_cap = 1.0 / win_cap as f64;
+                            let win_intercept = win_aff.intercept_ns * win_inv_cap;
+                            let win_slope = win_aff.slope_per_pos_ns * win_inv_cap;
+                            let mut limit_pos = bound;
+                            for entry in self.catalog {
+                                if entry.capacity == win_cap
+                                    || (self.has_terminal_catalog
+                                        && cur_deferred
+                                        && !entry.has_terminal)
+                                {
+                                    continue;
+                                }
+                                let other = entry.non_terminal.unwrap().full_chunk_affine();
+                                let other_inv_cap = 1.0 / entry.capacity as f64;
+                                let other_slope = other.slope_per_pos_ns * other_inv_cap;
+                                if other_slope < win_slope {
+                                    let diff_intercept =
+                                        other.intercept_ns * other_inv_cap - win_intercept;
+                                    let diff_slope = win_slope - other_slope;
+                                    if diff_intercept <= 0.0 {
+                                        limit_pos = start;
+                                        break;
+                                    }
+                                    let cross = (diff_intercept / diff_slope).floor();
+                                    if cross < limit_pos as f64 {
+                                        limit_pos = cross.max(start as f64) as usize;
+                                    }
+                                }
+                            }
+                            let chunks = limit_pos.saturating_sub(start) / win_cap;
+                            if chunks > 0 {
+                                #[cfg(test)]
+                                tests::STRIDE_RUNS.set(tests::STRIDE_RUNS.get() + 1);
+                                let step_ns = if let Some(nanos) = win_aff.exact_constant_ns {
+                                    nanos.checked_mul(chunks as u64)?
+                                } else {
+                                    let m = chunks as f64;
+                                    let sum = m * win_aff.intercept_ns
+                                        + win_aff.slope_per_pos_ns
+                                            * (m * start as f64
+                                                + win_cap as f64 * (m * (m - 1.0) * 0.5));
+                                    if !sum.is_finite() || sum >= u64::MAX as f64 {
+                                        return None;
+                                    }
+                                    sum.floor().max(m) as u64
+                                };
+                                total = total.checked_add(step_ns)?;
+                                start += chunks * win_cap;
                                 continue;
                             }
-                            let other = entry.non_terminal.unwrap().full_chunk_affine();
-                            let other_inv_cap = 1.0 / entry.capacity as f64;
-                            let other_slope = other.slope_per_pos_ns * other_inv_cap;
-                            if other_slope < win_slope {
-                                let diff_intercept =
-                                    other.intercept_ns * other_inv_cap - win_intercept;
-                                let diff_slope = win_slope - other_slope;
-                                if diff_intercept <= 0.0 {
-                                    limit_pos = start;
-                                    break;
-                                }
-                                let cross = (diff_intercept / diff_slope).floor();
-                                if cross < limit_pos as f64 {
-                                    limit_pos = cross.max(start as f64) as usize;
-                                }
-                            }
-                        }
-                        let chunks = limit_pos.saturating_sub(start) / win_cap;
-                        if chunks > 0 {
-                            #[cfg(test)]
-                            tests::STRIDE_RUNS.set(tests::STRIDE_RUNS.get() + 1);
-                            let step_ns = if let Some(nanos) = win_aff.exact_constant_ns {
-                                nanos.checked_mul(chunks as u64)?
-                            } else {
-                                let m = chunks as f64;
-                                let sum = m * win_aff.intercept_ns
-                                    + win_aff.slope_per_pos_ns
-                                        * (m * start as f64
-                                            + win_cap as f64 * (m * (m - 1.0) * 0.5));
-                                if !sum.is_finite() || sum >= u64::MAX as f64 {
-                                    return None;
-                                }
-                                sum.floor().max(m) as u64
-                            };
-                            total = total.checked_add(step_ns)?;
-                            start += chunks * win_cap;
-                            if self.has_terminal_catalog && win_in_terminal {
-                                cur_deferred = true;
-                            }
-                            continue;
                         }
                     }
                 }
@@ -1314,24 +1319,40 @@ impl RequestScheduler {
         (accounting, unknown, budget)
     }
 
-    pub(super) fn estimated_checkpoint_cut(&self, request: &LiveRequest) -> Option<usize> {
-        let (accounting, _, _) = self.checkpoint_selection_cached(request, false);
+    fn next_checkpoint_cut(
+        &self,
+        request: &LiveRequest,
+        accounting: &CheckpointAccounting,
+    ) -> Option<usize> {
         let start = Self::prefill_cursor(request);
+        let rows = self.policy.prefill_merge_min_rows;
+        let min_end = if rows > 0 && start as u64 == request.prefix_tokens {
+            start.saturating_add(rows)
+        } else {
+            0
+        };
+        let kept = if self.policy.prefill_tail_merge && !request.preserve_message_anchor {
+            None
+        } else {
+            request.message_boundaries.last().copied()
+        };
         accounting
             .cuts
             .iter()
-            .find(|cut| cut.endpoint > start)
             .map(|cut| cut.endpoint)
+            .find(|&end| {
+                end > start && (end >= min_end || Some(end) == kept || end == request.prompt_tokens)
+            })
+    }
+
+    pub(super) fn estimated_checkpoint_cut(&self, request: &LiveRequest) -> Option<usize> {
+        let (accounting, _, _) = self.checkpoint_selection_cached(request, false);
+        self.next_checkpoint_cut(request, &accounting)
     }
 
     pub(super) fn checkpoint_cut(&self, request: &LiveRequest) -> Option<usize> {
         let (accounting, _, _) = self.checkpoint_selection(request);
-        let start = Self::prefill_cursor(request);
-        accounting
-            .cuts
-            .iter()
-            .find(|cut| cut.endpoint > start)
-            .map(|cut| cut.endpoint)
+        self.next_checkpoint_cut(request, &accounting)
     }
 
     pub(super) fn plan_checkpoints(&self, step: &ScheduledStep) -> Vec<CapturePlan> {
@@ -1540,17 +1561,24 @@ impl RequestScheduler {
                 None
             };
             if destination.is_none() {
-                let mut quote = plan.quote.clone();
-                if cut.role == RetentionRole::Anchor {
+                let fresh_anchor = cut.role == RetentionRole::Anchor;
+                let quote = if fresh_anchor {
                     let rank = RetentionRank {
                         use_epoch: accounting.demand_epoch,
                         role: cut.role,
                         consumed_tokens: cut.endpoint as u64,
                     };
-                    quote = self.quote_snapshots(1, 0, rank);
-                }
+                    self.quote_snapshots(1, 0, rank)
+                } else {
+                    plan.quote.clone()
+                };
                 if let Some(quote) = quote {
-                    if let Some(mut rows) = self.apply_snapshot_quote(&quote)? {
+                    let rows = if fresh_anchor {
+                        Some(self.apply_fresh_snapshot_quote(&quote)?)
+                    } else {
+                        self.apply_snapshot_quote(&quote)?
+                    };
+                    if let Some(mut rows) = rows {
                         if plan.reserve_guard {
                             let guard = rows.remove(0);
                             self.request_mut(handle)?.anchor_guard = Some(guard);
@@ -1569,9 +1597,8 @@ impl RequestScheduler {
                     consumed_tokens: plan.anchor as u64,
                 };
                 if let Some(quote) = self.quote_snapshots(1, 0, rank) {
-                    if let Some(rows) = self.apply_snapshot_quote(&quote)? {
-                        self.request_mut(handle)?.anchor_guard = rows.first().copied();
-                    }
+                    let rows = self.apply_fresh_snapshot_quote(&quote)?;
+                    self.request_mut(handle)?.anchor_guard = rows.first().copied();
                 }
             }
             if let Some(snapshot) = destination {
@@ -1706,7 +1733,7 @@ impl RequestScheduler {
         let gain_ns = self.checkpoint_span_prefill_ns(request.prefix_tokens, request.consumed_tokens);
         let quote = self.quote_snapshots_with_budget(1, 0, rank, Some(gain_ns));
         let rows = match quote {
-            Some(quote) => self.apply_snapshot_quote(&quote)?,
+            Some(quote) => Some(self.apply_fresh_snapshot_quote(&quote)?),
             None => None,
         };
         let snapshot = rows.and_then(|rows| rows.first().copied());
@@ -5842,6 +5869,38 @@ mod tests {
     }
 
     #[test]
+    fn prefill_tail_merge_depends_solely_on_preserve_message_anchor() {
+        let mut scheduler = super::super::tests::scheduler(2, 128, 4);
+        linear_costs(&mut scheduler);
+        scheduler
+            .configure_policy(PolicyConfig {
+                prefill_tail_merge: true,
+                ..PolicyConfig::default()
+            })
+            .unwrap();
+
+        // With `preserve_message_anchor = false`, a tiny 64-token tail past message boundary
+        // 960 merges into the 1024-token chunk (`prefill_work = 1024`).
+        let mut mergeable = super::super::tests::spec(1024, 3);
+        mergeable.message_boundaries = vec![960];
+        mergeable.preserve_message_anchor = false;
+        let h_merge = scheduler.admit(mergeable).unwrap();
+        let req_merge = scheduler.request(h_merge).unwrap();
+        assert_eq!(scheduler.prefill_work_from(req_merge, 0, 1024, Some(960)), 1024);
+        scheduler.cancel(h_merge).unwrap();
+
+        // With `preserve_message_anchor = true`, the interior message anchor at 960 is
+        // never merged across (`prefill_work = 960`).
+        let mut preserved = super::super::tests::spec(1024, 3);
+        preserved.message_boundaries = vec![960];
+        preserved.preserve_message_anchor = true;
+        let h_pres = scheduler.admit(preserved).unwrap();
+        let req_pres = scheduler.request(h_pres).unwrap();
+        assert_eq!(scheduler.prefill_work_from(req_pres, 0, 1024, Some(960)), 960);
+        scheduler.cancel(h_pres).unwrap();
+    }
+
+    #[test]
     fn measured_snapshot_cost_retains_terminal_captures_after_long_decode_or_idle() {
         let mut scheduler = super::super::tests::scheduler(2, 128, 4);
         linear_costs(&mut scheduler);
@@ -6922,11 +6981,11 @@ mod tests {
         observe_prefill(&mut sched, 256, 256, 0, 25_600);
         observe_prefill(&mut sched, 256, 64, 0, 6_400);
         observe_prefill(&mut sched, 256, 256, 4096, 25_600);
-        // 512: cheaper at pos=0 (46_080 ns = 90 ns/tok), steeper depth slope so it crosses 256
-        // around pos=256 (< 512), making `all_affine` yield `chunks == 0` at start=0.
+        // 512: cheaper at pos=0 (46_080 ns = 90 ns/tok), steeper depth slope (20 ns/pos) so it
+        // crosses 256 around pos=256 (< 512), making `all_affine` yield `chunks == 0` at start=0.
         observe_prefill(&mut sched, 512, 512, 0, 46_080);
         observe_prefill(&mut sched, 512, 128, 0, 11_520);
-        observe_prefill(&mut sched, 512, 512, 1024, 46_080 + 20_480);
+        observe_prefill(&mut sched, 512, 512, 4096, 46_080 + 81_920);
         measure(&mut sched, GraphKind::TerminalPrefill, 512, 60_000);
 
         let catalog = sched.prefill_catalog_costs_for(false);
@@ -6936,10 +6995,10 @@ mod tests {
             .expect("affine partial terminal catalog must price");
         // Starting with 512 at pos=0 sets `cur_deferred = true`, forcing every remaining chunk
         // to use 512 (ending with terminal 512) rather than crossing over to non-terminal 256.
-        let deferred_from_512 = catalog[1].non_terminal.unwrap().predict(512, 0)
-            + cover.solve_dp(512, end, 0.0)[0][1];
-        let illegal_with_256 = catalog[1].non_terminal.unwrap().predict(512, 0)
-            + cover.solve_dp(512, end, 0.0)[0][0];
+        let deferred_from_512 =
+            catalog[1].non_terminal.unwrap().predict(512, 0) + cover.solve_dp(512, end, 0.0)[0][1];
+        let illegal_with_256 =
+            catalog[1].non_terminal.unwrap().predict(512, 0) + cover.solve_dp(512, end, 0.0)[0][0];
         assert!(
             deferred_from_512 > illegal_with_256 + 10_000,
             "test setup must separate legal deferred-512 cost ({deferred_from_512}) from illegal 256 crossover ({illegal_with_256})"
@@ -7301,5 +7360,56 @@ mod tests {
         }
         assert!(pricer4.rem_tail_entries.is_empty());
         assert!(pricer4.suffix_entries.is_empty());
+    }
+
+    #[test]
+    fn interval_prefill_all_affine_respects_cur_deferred_transition_guard() {
+        // Partial terminal catalog (`prefill = [256, 512]`, `terminal = [512]`,
+        // `terminal_prefill_window = 256`) with `all_affine = true` where `512` is cheaper at
+        // `pos = 0` (`90 ns/tok`) and would cross flat non-terminal `256` (`100 ns/tok`) at
+        // `pos = 1024` (after chunk 1). Because chunk 1 transitions `cur_deferred: false -> true`,
+        // `all_affine` must stop before striding across the transition, let chunk 1 update
+        // `cur_deferred = true`, and then stride `[512, bound)` in one run without letting
+        // now-ineligible non-terminal `256` clip `limit_pos`.
+        let mut sched = scheduler_with_prefill_variant(GraphKind::TerminalPrefill, &[512]);
+        sched.prefill_graphs(&[256, 512]).unwrap();
+        assert_eq!(sched.terminal_prefill_window(), 256);
+        sched
+            .advance_to(sched.now_ns + sched.policy.estimate_ttl_ns + 1)
+            .unwrap();
+        // 256 (non-terminal): flat 100 ns/tok (25_600 ns at all depths).
+        observe_prefill(&mut sched, 256, 256, 0, 25_600);
+        observe_prefill(&mut sched, 256, 64, 0, 6_400);
+        observe_prefill(&mut sched, 256, 256, 4096, 25_600);
+        // 512 (terminal): 90 ns/tok at pos=0 (46_080 ns), slope 5 ns/pos -> crosses 256 at pos=1024.
+        observe_prefill(&mut sched, 512, 512, 0, 46_080);
+        observe_prefill(&mut sched, 512, 128, 0, 11_520);
+        observe_prefill(&mut sched, 512, 512, 4096, 46_080 + 20_480);
+        measure(&mut sched, GraphKind::TerminalPrefill, 512, 60_000);
+
+        let catalog = sched.prefill_catalog_costs_for(false);
+        let window = sched.terminal_prefill_window();
+        let cover = policy::PrefillCoverCatalog::from_catalog_costs(&catalog, window).unwrap();
+        let end = 10_240usize;
+        STRIDE_RUNS.set(0);
+        let got = RequestScheduler::interval_prefill_ns_for(&[], &[], &catalog, window, 0, end)
+            .expect("all_affine partial terminal catalog must price");
+        let strides = STRIDE_RUNS.get();
+        assert_eq!(
+            strides, 1,
+            "transition guard should step chunk 0 once and stride [512, bound) in a single run"
+        );
+        let expected_dp =
+            catalog[1].non_terminal.unwrap().predict(512, 0) + cover.solve_dp(512, end, 0.0)[0][1];
+        let illegal_with_256 =
+            catalog[1].non_terminal.unwrap().predict(512, 0) + cover.solve_dp(512, end, 0.0)[0][0];
+        assert!(
+            expected_dp > illegal_with_256 + 10_000,
+            "test must separate deferred-512 ({expected_dp}) from illegal 256 ({illegal_with_256})"
+        );
+        assert!(
+            got.abs_diff(expected_dp) <= 16,
+            "all_affine transition guard must match exact deferred DP (got={got}, expected={expected_dp}, illegal={illegal_with_256})"
+        );
     }
 }

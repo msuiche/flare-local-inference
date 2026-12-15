@@ -66,8 +66,21 @@ impl RefreshState {
     }
 
     pub fn validate_completion<K: Copy>(&self, origin: PlanOrigin<K>, timing: ExecutionTiming) -> Result<()> {
-        if origin.is_probe()
-            && (timing.queued || (cost::observed_duration_ns(timing).is_none() && timing.wall_ns == 0)) {
+        self.validate_completion_for(origin, timing, false)
+    }
+
+    /// When `allow_queued_gpu` is true (pipelined `Speculative` probes), accept
+    /// `timing.queued == true` provided per-frame CUDA event timing (`gpu_ns > 0`) is present;
+    /// reject queued wall-only intervals that lack isolated GPU event measurements.
+    pub fn validate_completion_for<K: Copy>(
+        &self,
+        origin: PlanOrigin<K>,
+        timing: ExecutionTiming,
+        allow_queued_gpu: bool,
+    ) -> Result<()> {
+        let has_gpu_timing = cost::observed_duration_ns(timing).is_some();
+        let queued_disallowed = timing.queued && !(allow_queued_gpu && has_gpu_timing);
+        if origin.is_probe() && (queued_disallowed || (!has_gpu_timing && timing.wall_ns == 0)) {
             return Err("probe completion requires an isolated measured interval".into());
         }
         Ok(())

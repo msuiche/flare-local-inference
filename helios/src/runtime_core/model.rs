@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::{collections::HashSet, num::NonZeroU64, ops::ControlFlow, thread};
 
 pub struct NativeModel {
+    core_envelope_digest: [u8; 32],
     pub(super) ranks: Vec<NativeResources>,
     _core_files: Vec<std::sync::Arc<std::fs::File>>,
     pub(super) server_config: serde_json::Value,
@@ -58,6 +59,7 @@ fn highest_fitting_slots(
 
 /// Authenticated metadata and pinned input files shared by startup catalog selections.
 struct LoadCatalog {
+    core_envelope_digest: [u8; 32],
     cores: Vec<Core>,
     files: FilesRef,
     config: serde_json::Value,
@@ -65,6 +67,17 @@ struct LoadCatalog {
     roce: Vec<Option<RoceSpec>>,
     peer_memory: Vec<protobuf::wire::PeerMemory>,
     engram: Option<protobuf::wire::Engram>,
+    options: LoadOptions,
+    prepared_active: usize,
+}
+
+struct StagedCatalog {
+    prepared: crate::model::PreparedContract,
+    peer_readers: Vec<std::collections::HashMap<u64, Vec<usize>>>,
+    engram: Vec<(crate::engram::Index, Vec<usize>)>,
+    engram_tokens: Vec<usize>,
+    has_scale_planes: bool,
+    staging_bytes: u64,
 }
 
 /// The rank this host serves of a model whose ranks run on separate hosts.
@@ -482,24 +495,34 @@ impl NativeModel {
             },
         }
     }
+}
 
-    /// Load as [`NativeModel::load`] does, sizing caches through `agree`.
-    ///
-    /// # Safety
-    /// All rank bundles must be trusted and obey the CUDA execution contract.
-    pub unsafe fn load_agreeing(
+pub(super) struct Staged {
+    pub cores: Vec<Core>,
+    pub cluster: Option<ClusterRank>,
+    pub server_config: serde_json::Value,
+    pub active: usize,
+    pub engram: Vec<(crate::engram::Index, Vec<usize>)>,
+    pub has_scale_planes: bool,
+    pub staging_bytes: u64,
+    pub options: LoadOptions,
+}
+
+impl LoadCatalog {
+    fn open(
         authorized: AuthorizedCore,
         devices: &[i32],
         options: &LoadOptions,
         progress: &StartupProgress,
-        agree: &mut dyn CacheAgreement,
-    ) -> Result<Self> {
+    ) -> Result<(Self, crate::startup::Phase)> {
         authorized.require_loadable()?;
+        let core_envelope_digest = authorized.envelope_digest();
+        let options = options.clone();
         let device_labels = options.device_labels.as_deref().unwrap_or(devices);
         if device_labels.len() != devices.len() {
             return Err(invalid("GPU label count must match selected devices"));
         }
-        let mut phase = progress.phase("Prepare model", None);
+        let phase = progress.phase("Prepare model", None);
         let (mut descriptor, mut legacy_bundles, mut ready_cores, files) = match authorized.kind {
             AuthorizedKind::Legacy { archive, index } => {
                 let (descriptor, bundles) = super::protection::LoadedModelDescriptor::from_legacy(index);
@@ -639,7 +662,8 @@ impl NativeModel {
         }
         server_config["assets"] = assets.into();
         let prepared_active = options.select(&mut cores, &mut server_config)?;
-        let mut catalog = LoadCatalog {
+        let catalog = Self {
+            core_envelope_digest,
             cores,
             files,
             config: server_config,
@@ -647,18 +671,262 @@ impl NativeModel {
             roce,
             peer_memory: descriptor.peer_memory,
             engram: descriptor.engram,
+            options,
+            prepared_active,
         };
-        let mut active = prepared_active;
+        Ok((catalog, phase))
+    }
+
+    fn stage(&mut self, devices: &[i32], phase: crate::startup::Phase) -> Result<StagedCatalog> {
+        let Self {
+            cores,
+            files,
+            config: server_config,
+            cluster,
+            peer_memory,
+            engram: tables,
+            options,
+            ..
+        } = self;
+        let files = &*files;
+        let table_count = tables.as_ref().map_or(0, |catalog| catalog.tables.len());
+        let mut engram: Vec<(crate::engram::Index, Vec<usize>)> = Vec::new();
+        if let Some(catalog) = tables.as_ref() {
+            for (local, core) in cores.iter().enumerate() {
+                let (rank, world) = cluster
+                    .as_ref()
+                    .map_or((local, cores.len()), |c| (c.rank, c.world));
+                let index = super::engram::decode(
+                    catalog.clone(),
+                    files,
+                    std::slice::from_ref(core),
+                    rank,
+                    world,
+                )?;
+                if let Some((_, ranks)) = engram
+                    .iter_mut()
+                    .find(|(existing, _)| existing.shares_delivery_with(&index))
+                {
+                    ranks.push(local);
+                } else {
+                    engram.push((index, vec![local]));
+                }
+            }
+        }
+        if options
+            .embedding_table_cache_bytes
+            .is_some_and(|bytes| bytes != 0)
+            && engram.is_empty()
+        {
+            return Err(invalid(
+                "embedding row cache requires an embedding table catalog",
+            ));
+        }
+        let has_scale_planes = engram
+            .iter()
+            .flat_map(|(index, _)| &index.tables)
+            .any(|table| table.planes.scales.is_some());
+        options.validate_embedding_resident_scales(!engram.is_empty(), has_scale_planes)?;
+        let engram_tokens = engram.iter().map(|(_, ranks)| {
+            ranks.iter().flat_map(|rank| cores[*rank].execution.as_ref().unwrap().graphs.iter())
+                .filter(|graph| crate::execution::GraphKind::try_from(graph.kind.as_str())
+                    .is_ok_and(crate::engram::consumes))
+                .map(|graph| super::protobuf::size(graph.packed_tokens()))
+                .collect::<Result<Vec<_>>>()?.into_iter().max()
+                .ok_or_else(|| invalid("embedding tables lack a consuming graph"))
+        }).collect::<Result<Vec<_>>>()?;
+        let staging_bytes = engram.iter().zip(&engram_tokens).try_fold(0u64,
+            |total, ((index, ranks), tokens)| {
+                total
+                    .checked_add(crate::engram::staging_bytes(index, *tokens, ranks.len())?)
+                    .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))
+            })?;
+        let prepared: crate::model::PreparedContract =
+            serde_json::from_value(server_config["model_contract"].clone())
+                .map_err(|error| invalid(format!("invalid prepared contract: {error}")))?;
+        if prepared
+            .graphs
+            .iter()
+            .flat_map(|g| &g.embedding_tables)
+            .any(|table| *table as usize >= table_count)
+        {
+            return Err(invalid("graph requires an absent embedding-table resource"));
+        }
+        let state_rows = server_config["state_rows"]
+            .as_u64()
+            .filter(|rows| *rows > 0 && *rows < i32::MAX as u64)
+            .ok_or_else(|| invalid("model configuration requires a shared state-row pool"))?;
+        for core in cores.iter() {
+            core.validate()?;
+            let pool = core
+                .execution
+                .as_ref()
+                .unwrap()
+                .buffers
+                .iter()
+                .find(|buffer| buffer.name == "state_pool")
+                .ok_or_else(|| invalid("rank lacks continuation pool geometry"))?;
+            if pool.dtype != "uint8"
+                || pool.shape.len() != 2
+                || pool.shape[0] != state_rows + 1
+                || pool.shape[1] == 0
+                || pool.strides != [pool.shape[1], 1]
+                || pool.nbytes != pool.shape[0].checked_mul(pool.shape[1]).unwrap_or(0)
+            {
+                return Err(invalid(
+                    "rank continuation pool differs from its serving capacity",
+                ));
+            }
+            let reference = pool
+                .reference
+                .as_ref()
+                .filter(|r| r.offset == 0)
+                .ok_or_else(|| invalid("continuation storage must start at its allocation base"))?;
+            if !core.allocations.iter().any(|a| {
+                a.name == reference.allocation
+                    && a.sizing.as_ref().is_some_and(|s| {
+                        s.capacity == 0
+                            && s.unit_bytes == pool.shape[1]
+                            && s.maximum >= pool.shape[0]
+                    })
+            }) {
+                return Err(invalid(
+                    "continuation storage requires a matching runtime-sized allocation",
+                ));
+            }
+            let capacity = core
+                .execution
+                .as_ref()
+                .unwrap()
+                .buffers
+                .iter()
+                .find(|b| b.name == "memory_capacity")
+                .filter(|b| {
+                    b.dtype == "int64" && b.shape == [2] && b.strides == [1] && b.nbytes == 16
+                })
+                .and_then(|b| b.reference.as_ref())
+                .ok_or_else(|| invalid("model requires a runtime memory capacity binding"))?;
+            if !core.allocations.iter().any(|a| {
+                a.name == capacity.allocation
+                    && a.sizing.is_none()
+                    && capacity
+                        .offset
+                        .checked_add(16)
+                        .is_some_and(|n| n <= a.nbytes as u64)
+            }) {
+                return Err(invalid(
+                    "runtime memory capacity must fit a fixed allocation",
+                ));
+            }
+        }
+        let mut allocations = Vec::new();
+        let mut ranges = Vec::new();
+        for core in cores.iter_mut() {
+            // Peer allocations name storage another rank owns and are checked against the model index below.
+            for allocation in core
+                .allocations
+                .iter()
+                .filter(|a| !matches!(a.memory, Memory::Peer))
+            {
+                let address = allocation
+                    .address
+                    .ok_or_else(|| invalid("model allocations require recorded addresses"))?;
+                let end = address
+                    .checked_add(allocation.extent() as u64)
+                    .ok_or_else(|| invalid("allocation range overflow"))?;
+                allocations.push((address, end));
+            }
+            for reservation in core.reservations.drain(..) {
+                ranges.push((
+                    reservation.address,
+                    reservation.address + reservation.nbytes as u64,
+                ));
+            }
+        }
+        allocations.sort_unstable();
+        if allocations.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+            return Err(invalid("rank allocation addresses overlap"));
+        }
+        ranges.sort_unstable();
+        let mut merged: Vec<Reservation> = Vec::new();
+        for (start, end) in ranges {
+            if let Some(previous) = merged
+                .last_mut()
+                .filter(|r| start <= r.address + r.nbytes as u64)
+            {
+                previous.nbytes = (end.max(previous.address + previous.nbytes as u64)
+                    - previous.address) as usize;
+            } else {
+                merged.push(Reservation {
+                    address: start,
+                    nbytes: (end - start) as usize,
+                });
+            }
+        }
+        cores[0].reservations = merged;
+        validate_peer_memory(cores, peer_memory)?;
+        let peer_readers = actual_peer_readers(cores, peer_memory);
+        phase.finish(format!(
+            "{} rank{}",
+            devices.len(),
+            if devices.len() == 1 { "" } else { "s" }
+        ));
+        Ok(StagedCatalog {
+            prepared,
+            peer_readers,
+            engram,
+            engram_tokens,
+            has_scale_planes,
+            staging_bytes,
+        })
+    }
+}
+
+impl Staged {
+    /// Resolve `authorized` for `devices` under `options`, reporting the "Prepare model" phase.
+    pub(super) fn prepare(
+        authorized: AuthorizedCore,
+        devices: &[i32],
+        options: &LoadOptions,
+        progress: &StartupProgress,
+    ) -> Result<Self> {
+        let (mut catalog, phase) = LoadCatalog::open(authorized, devices, options, progress)?;
+        let staged = catalog.stage(devices, phase)?;
+        Ok(Self {
+            cores: catalog.cores,
+            cluster: catalog.cluster,
+            server_config: catalog.config,
+            active: catalog.prepared_active,
+            engram: staged.engram,
+            has_scale_planes: staged.has_scale_planes,
+            staging_bytes: staged.staging_bytes,
+            options: catalog.options,
+        })
+    }
+}
+
+impl NativeModel {
+    /// Load as [`NativeModel::load`] does, sizing caches through `agree`.
+    ///
+    /// # Safety
+    /// All rank bundles must be trusted and obey the CUDA execution contract.
+    pub unsafe fn load_agreeing(
+        authorized: AuthorizedCore,
+        devices: &[i32],
+        options: &LoadOptions,
+        progress: &StartupProgress,
+        agree: &mut dyn CacheAgreement,
+    ) -> Result<Self> {
+        let (mut catalog, mut phase) = LoadCatalog::open(authorized, devices, options, progress)?;
+        let mut active = catalog.prepared_active;
         loop {
             match unsafe {
                 Self::load_catalog(
                     &mut catalog,
                     devices,
-                    options,
                     progress,
                     agree,
                     active,
-                    prepared_active,
                     phase,
                 )
             }? {
@@ -860,210 +1128,38 @@ impl NativeModel {
     unsafe fn load_catalog(
         catalog: &mut LoadCatalog,
         devices: &[i32],
-        options: &LoadOptions,
         progress: &StartupProgress,
         agree: &mut dyn CacheAgreement,
         active: usize,
-        prepared_active: usize,
         phase: crate::startup::Phase,
     ) -> Result<ControlFlow<Self, usize>> {
+        let StagedCatalog {
+            prepared,
+            peer_readers,
+            mut engram,
+            engram_tokens,
+            has_scale_planes,
+            staging_bytes,
+        } = catalog.stage(devices, phase)?;
         let LoadCatalog {
+            core_envelope_digest,
             cores,
             files,
             config: server_config,
             cluster,
             roce,
-            peer_memory,
-            engram: tables,
+            options,
+            prepared_active,
+            ..
         } = catalog;
+        let core_envelope_digest = *core_envelope_digest;
+        let prepared_active = *prepared_active;
         let files = &*files;
         let device_labels = options.device_labels.as_deref().unwrap_or(devices);
-        let table_count = tables.as_ref().map_or(0, |catalog| catalog.tables.len());
-        let mut engram: Vec<(crate::engram::Index, Vec<usize>)> = Vec::new();
-        if let Some(catalog) = tables.as_ref() {
-            for (local, core) in cores.iter().enumerate() {
-                let (rank, world) = cluster
-                    .as_ref()
-                    .map_or((local, cores.len()), |c| (c.rank, c.world));
-                let index = super::engram::decode(
-                    catalog.clone(),
-                    files,
-                    std::slice::from_ref(core),
-                    rank,
-                    world,
-                )?;
-                if let Some((_, ranks)) = engram
-                    .iter_mut()
-                    .find(|(existing, _)| existing.shares_delivery_with(&index))
-                {
-                    ranks.push(local);
-                } else {
-                    engram.push((index, vec![local]));
-                }
-            }
-        }
         let embedding_table_storage = options.embedding_table_storage.unwrap_or_default();
-        if options
-            .embedding_table_cache_bytes
-            .is_some_and(|bytes| bytes != 0)
-            && engram.is_empty()
-        {
-            return Err(invalid(
-                "embedding row cache requires an embedding table catalog",
-            ));
-        }
-        let has_scale_planes = engram
-            .iter()
-            .flat_map(|(index, _)| &index.tables)
-            .any(|table| table.planes.scales.is_some());
-        options.validate_embedding_resident_scales(!engram.is_empty(), has_scale_planes)?;
-        let engram_tokens = engram.iter().map(|(_, ranks)| {
-            ranks.iter().flat_map(|rank| cores[*rank].execution.as_ref().unwrap().graphs.iter())
-                .filter(|graph| crate::execution::GraphKind::try_from(graph.kind.as_str())
-                    .is_ok_and(crate::engram::consumes))
-                .map(|graph| super::protobuf::size(graph.packed_tokens()))
-                .collect::<Result<Vec<_>>>()?.into_iter().max()
-                .ok_or_else(|| invalid("embedding tables lack a consuming graph"))
-        }).collect::<Result<Vec<_>>>()?;
-        let staging_bytes = engram.iter().zip(&engram_tokens).try_fold(0u64,
-            |total, ((index, ranks), tokens)| {
-                total
-                    .checked_add(crate::engram::staging_bytes(index, *tokens, ranks.len())?)
-                    .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))
-            })?;
-        let prepared: crate::model::PreparedContract =
-            serde_json::from_value(server_config["model_contract"].clone())
-                .map_err(|error| invalid(format!("invalid prepared contract: {error}")))?;
-        if prepared
-            .graphs
-            .iter()
-            .flat_map(|g| &g.embedding_tables)
-            .any(|table| *table as usize >= table_count)
-        {
-            return Err(invalid("graph requires an absent embedding-table resource"));
-        }
-        let state_rows = server_config["state_rows"]
-            .as_u64()
-            .filter(|rows| *rows > 0 && *rows < i32::MAX as u64)
-            .ok_or_else(|| invalid("model configuration requires a shared state-row pool"))?;
-        for core in cores.iter() {
-            core.validate()?;
-            let pool = core
-                .execution
-                .as_ref()
-                .unwrap()
-                .buffers
-                .iter()
-                .find(|buffer| buffer.name == "state_pool")
-                .ok_or_else(|| invalid("rank lacks continuation pool geometry"))?;
-            if pool.dtype != "uint8"
-                || pool.shape.len() != 2
-                || pool.shape[0] != state_rows + 1
-                || pool.shape[1] == 0
-                || pool.strides != [pool.shape[1], 1]
-                || pool.nbytes != pool.shape[0].checked_mul(pool.shape[1]).unwrap_or(0)
-            {
-                return Err(invalid(
-                    "rank continuation pool differs from its serving capacity",
-                ));
-            }
-            let reference = pool
-                .reference
-                .as_ref()
-                .filter(|r| r.offset == 0)
-                .ok_or_else(|| invalid("continuation storage must start at its allocation base"))?;
-            if !core.allocations.iter().any(|a| {
-                a.name == reference.allocation
-                    && a.sizing.as_ref().is_some_and(|s| {
-                        s.capacity == 0
-                            && s.unit_bytes == pool.shape[1]
-                            && s.maximum >= pool.shape[0]
-                    })
-            }) {
-                return Err(invalid(
-                    "continuation storage requires a matching runtime-sized allocation",
-                ));
-            }
-            let capacity = core
-                .execution
-                .as_ref()
-                .unwrap()
-                .buffers
-                .iter()
-                .find(|b| b.name == "memory_capacity")
-                .filter(|b| {
-                    b.dtype == "int64" && b.shape == [2] && b.strides == [1] && b.nbytes == 16
-                })
-                .and_then(|b| b.reference.as_ref())
-                .ok_or_else(|| invalid("model requires a runtime memory capacity binding"))?;
-            if !core.allocations.iter().any(|a| {
-                a.name == capacity.allocation
-                    && a.sizing.is_none()
-                    && capacity
-                        .offset
-                        .checked_add(16)
-                        .is_some_and(|n| n <= a.nbytes as u64)
-            }) {
-                return Err(invalid(
-                    "runtime memory capacity must fit a fixed allocation",
-                ));
-            }
-        }
-        let mut allocations = Vec::new();
-        let mut ranges = Vec::new();
-        for core in cores.iter_mut() {
-            // Peer allocations name storage another rank owns and are checked against the model index below.
-            for allocation in core
-                .allocations
-                .iter()
-                .filter(|a| !matches!(a.memory, Memory::Peer))
-            {
-                let address = allocation
-                    .address
-                    .ok_or_else(|| invalid("model allocations require recorded addresses"))?;
-                let end = address
-                    .checked_add(allocation.extent() as u64)
-                    .ok_or_else(|| invalid("allocation range overflow"))?;
-                allocations.push((address, end));
-            }
-            for reservation in core.reservations.drain(..) {
-                ranges.push((
-                    reservation.address,
-                    reservation.address + reservation.nbytes as u64,
-                ));
-            }
-        }
-        allocations.sort_unstable();
-        if allocations.windows(2).any(|pair| pair[0].1 > pair[1].0) {
-            return Err(invalid("rank allocation addresses overlap"));
-        }
-        ranges.sort_unstable();
-        let mut merged: Vec<Reservation> = Vec::new();
-        for (start, end) in ranges {
-            if let Some(previous) = merged
-                .last_mut()
-                .filter(|r| start <= r.address + r.nbytes as u64)
-            {
-                previous.nbytes = (end.max(previous.address + previous.nbytes as u64)
-                    - previous.address) as usize;
-            } else {
-                merged.push(Reservation {
-                    address: start,
-                    nbytes: (end - start) as usize,
-                });
-            }
-        }
-        cores[0].reservations = merged;
-        validate_peer_memory(cores, peer_memory)?;
-        let peer_readers = actual_peer_readers(cores, peer_memory);
         let mut va_guard = Some(super::va_guard::acquire(cores));
         // Distribution and verification can fill shared DRAM before CUDA creates its context.
         Files::release_page_cache(files);
-        phase.finish(format!(
-            "{} rank{}",
-            devices.len(),
-            if devices.len() == 1 { "" } else { "s" }
-        ));
         // Windows direct reads can stall while any buffered handle remains open.
         // Keep every shard's write/delete exclusion through unbuffered guards;
         // the buffered startup readers close when loading returns.
@@ -1100,6 +1196,7 @@ impl NativeModel {
             Vec::new()
         };
         let mut model = Self {
+            core_envelope_digest,
             _core_files: core_files,
             ranks: Vec::new(),
             server_config: server_config.clone(),
@@ -2221,6 +2318,9 @@ fn settle_overlap_results<T, U>(
 }
 
 impl NativeModel {
+    pub fn core_envelope_digest(&self) -> [u8; 32] {
+        self.core_envelope_digest
+    }
 
     /// Initialize and start any declared `Execution.async_transfers` channels across local ranks
     /// so startup tuning graphs observe populated pool geometry and live copy channels.
@@ -3093,6 +3193,7 @@ mod tests {
             _core_files: Vec::new(),
             ranks: Vec::new(),
             server_config: serde_json::Value::Null,
+            core_envelope_digest: [0; 32],
             engram: Vec::new(),
             offload: Default::default(),
             copy_gate: None,
