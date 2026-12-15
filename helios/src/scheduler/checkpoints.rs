@@ -1107,10 +1107,17 @@ impl RequestScheduler {
         tests::SELECTIONS.set(tests::SELECTIONS.get() + 1);
         let mut accounting = request.checkpoints.clone();
         let start = Self::prefill_cursor(request);
+        let is_forced_prompt_endpoint = |cut: &Cut| {
+            request.capture_prompt_endpoint
+                && cut.role == RetentionRole::Endpoint
+                && cut.endpoint == request.prompt_tokens
+                && cut.split_ns == 0
+                && cut.copy_ns == 0
+        };
         if accounting
             .cuts
             .iter()
-            .any(|cut| cut.role != RetentionRole::Anchor)
+            .any(|cut| cut.role != RetentionRole::Anchor && !is_forced_prompt_endpoint(cut))
             || accounting.cuts.iter().any(|cut| {
                 cut.role == RetentionRole::Anchor
                     && cut.endpoint > start
@@ -1205,6 +1212,17 @@ impl RequestScheduler {
                 copy_ns: 0,
             });
         }
+        if request.capture_prompt_endpoint
+            && start < request.prompt_tokens
+            && anchor != request.prompt_tokens
+        {
+            accounting.cuts.push(Cut {
+                endpoint: request.prompt_tokens,
+                role: RetentionRole::Endpoint,
+                split_ns: 0,
+                copy_ns: 0,
+            });
+        }
         if fraction == 0.0 {
             return (accounting, false, false);
         }
@@ -1227,6 +1245,7 @@ impl RequestScheduler {
             .collect();
         if start < request.prompt_tokens
             && request.prompt_tokens != anchor
+            && !request.capture_prompt_endpoint
             && self.budget_interior_anchor(request)
         {
             candidates.push((request.prompt_tokens, RetentionRole::Endpoint));
@@ -1624,13 +1643,18 @@ impl RequestScheduler {
         handle: RequestHandle,
         capture: ArmedCapture,
     ) -> Result<bool> {
-        if capture.role == RetentionRole::Anchor {
+        let request = self.request(handle)?;
+        if capture.role == RetentionRole::Anchor
+            || (request.capture_prompt_endpoint
+                && capture.role == RetentionRole::Endpoint
+                && capture.endpoint == request.prompt_tokens as u64)
+        {
             return Ok(true);
         }
         if self.costs.measured_duration(GraphKind::Snapshot, 1).is_none() {
             return Ok(false);
         }
-        let accounting = &self.request(handle)?.checkpoints;
+        let accounting = &request.checkpoints;
         let Some(prefill) = accounting.initial_prefill_ns else {
             return Ok(false);
         };
@@ -7410,6 +7434,81 @@ mod tests {
         assert!(
             got.abs_diff(expected_dp) <= 16,
             "all_affine transition guard must match exact deferred DP (got={got}, expected={expected_dp}, illegal={illegal_with_256})"
+        );
+    }
+
+    #[test]
+    fn forced_prompt_endpoint_does_not_latch_cold_multi_chunk_message_budgeting() {
+        let mut scheduler = super::super::tests::scheduler(1, 128, 16);
+        scheduler.prefill_graphs(&[128, 256, 512]).unwrap();
+        let mut spec = super::super::tests::spec(1024, 3);
+        spec.message_boundaries = vec![128, 256, 512, 896];
+        spec.preserve_message_anchor = true;
+        let handle = scheduler.admit(spec).unwrap();
+        scheduler.require_prompt_endpoint_checkpoint(handle).unwrap();
+
+        // Chunk 0 with unmeasured prefill cost: forced prompt-end Endpoint is selected alongside
+        // the preserved interior Anchor, and checkpoint_copy_allowed permits the forced capture.
+        linear_costs(&mut scheduler);
+        measure(&mut scheduler, GraphKind::Prefill, 512, 0);
+        measure(&mut scheduler, GraphKind::Snapshot, 1, 0);
+        let (cold_sel, cold_unknown, _) =
+            scheduler.checkpoint_selection(scheduler.request(handle).unwrap());
+        assert!(cold_unknown);
+        assert_eq!(
+            cold_sel
+                .cuts
+                .iter()
+                .map(|cut| (cut.endpoint, cut.role))
+                .collect::<Vec<_>>(),
+            vec![(896, RetentionRole::Anchor), (1024, RetentionRole::Endpoint)]
+        );
+        let forced_capture = ArmedCapture {
+            snapshot: SnapshotId(0),
+            endpoint: 1024,
+            role: RetentionRole::Endpoint,
+            copy_ns: 0,
+            fence: Fence(1),
+        };
+        assert!(scheduler.checkpoint_copy_allowed(handle, forced_capture).unwrap());
+        let non_endpoint_capture = ArmedCapture {
+            endpoint: 512,
+            role: RetentionRole::Message,
+            ..forced_capture
+        };
+        assert!(!scheduler
+            .checkpoint_copy_allowed(handle, non_endpoint_capture)
+            .unwrap());
+        let non_endpoint_role_at_prompt_end = ArmedCapture {
+            role: RetentionRole::Message,
+            ..forced_capture
+        };
+        assert!(!scheduler
+            .checkpoint_copy_allowed(handle, non_endpoint_role_at_prompt_end)
+            .unwrap());
+
+        // Persist chunk 0 accounting (matching commit_checkpoint_plans) before measurements arrive.
+        scheduler.request_mut(handle).unwrap().checkpoints = cold_sel;
+        scheduler.request_mut(handle).unwrap().consumed_tokens = 256;
+
+        // Once prefill and snapshot durations are measured, chunk 1+ must re-evaluate and budget
+        // remaining earlier Message cuts (512) rather than latching on the forced prompt endpoint.
+        linear_costs(&mut scheduler);
+        let (warm_sel, warm_unknown, warm_budget) =
+            scheduler.checkpoint_selection(scheduler.request(handle).unwrap());
+        assert!(!warm_unknown);
+        assert!(!warm_budget);
+        assert_eq!(
+            warm_sel
+                .cuts
+                .iter()
+                .map(|cut| (cut.endpoint, cut.role))
+                .collect::<Vec<_>>(),
+            vec![
+                (512, RetentionRole::Message),
+                (896, RetentionRole::Anchor),
+                (1024, RetentionRole::Endpoint),
+            ]
         );
     }
 }

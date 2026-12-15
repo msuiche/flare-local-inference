@@ -294,6 +294,23 @@ fn finalize_cached_response(
     )))
 }
 
+fn abort_choices(
+    decoders: &mut [output::Decoder<'_, crate::output::OutputPipeline>],
+    generations: &[Option<Generation>],
+    failed_index: usize,
+) {
+    for (i, decoder) in decoders.iter_mut().enumerate() {
+        decoder.abort(crate::output::Termination::ExecutionError);
+        if let Some(generation) = &generations[i] {
+            if i == failed_index {
+                generation.fail_output();
+            } else {
+                generation.cancel();
+            }
+        }
+    }
+}
+
 pub(super) async fn start_generation(
     state: Arc<HttpState>,
     protocol: Protocol,
@@ -421,27 +438,39 @@ pub(super) async fn start_generation(
         .map_err(preparation_error)?;
         let capture_prefix = protocol == Protocol::Responses && is_websocket;
         let warmup_only = protocol == Protocol::Responses && !decoded.generate;
+        let choices = decoded.request.choices;
+        let prompt_count = size / choices;
         let mut prepared = Vec::with_capacity(size);
-        for index in 0..size {
-            prepared.push(
-                request::prepare_validated_inference_with_prefix(
-                    &prepare_state.frontend,
-                    prepare_state.images.as_deref(),
-                    grammar,
-                    model.config(),
-                    &decoded.request,
-                    index,
-                    count || warmup_only,
-                    model.input_store(),
-                    if index == 0 {
-                        previous_prefix.as_deref()
-                    } else {
-                        None
-                    },
-                    capture_prefix && index == 0,
-                )
-                .map_err(preparation_error)?,
-            );
+        for prompt_index in 0..prompt_count {
+            let base_index = prompt_index * choices;
+            let first = request::prepare_validated_inference_with_prefix(
+                &prepare_state.frontend,
+                prepare_state.images.as_deref(),
+                grammar,
+                model.config(),
+                &decoded.request,
+                base_index,
+                count || warmup_only,
+                model.input_store(),
+                if base_index == 0 {
+                    previous_prefix.as_deref()
+                } else {
+                    None
+                },
+                capture_prefix && base_index == 0,
+            )
+            .map_err(preparation_error)?;
+            let base_seed = first.prompt.sampling.seed;
+            let clones: Vec<_> = (1..choices)
+                .map(|choice_offset| {
+                    first.clone_for_choice(
+                        base_seed.wrapping_add(choice_offset as u64),
+                        protocol == Protocol::Chat,
+                    )
+                })
+                .collect();
+            prepared.push(first);
+            prepared.extend(clones);
         }
         Ok((
             decoded,
@@ -563,7 +592,7 @@ pub(super) async fn start_generation(
     let submitted = if prompts.is_empty() {
         Ok(vec![])
     } else {
-        let observation = (continuous_usage || (observation.token_ids && size == 1))
+        let observation = (continuous_usage || (observation.token_ids && protocol == Protocol::Chat))
             .then_some(observation.timestamps);
         model.generate_for_output(prompts, observation)
     };
@@ -658,9 +687,9 @@ pub(super) async fn start_generation(
                 decoder
             })
             .collect();
-        let mut raw_tokens = Vec::new();
-        let mut timestamps = Vec::new();
-        let mut reused_total = 0;
+        let mut raw_tokens = vec![Vec::new(); size];
+        let mut timestamps = vec![Vec::new(); size];
+        let mut role_emitted = vec![false; size];
         // Prompt cached usage reads each prompt's first choice (`step_by(choices)`).
         // Track only representative first choices whose `first_token` is still pending.
         let mut pending_cached: Vec<usize> = if continuous_usage {
@@ -672,8 +701,8 @@ pub(super) async fn start_generation(
             Vec::new()
         };
         if streaming && protocol == Protocol::Chat {
-            // Chat has one choice and rejects streamed prompt logprobs, so no
-            // output queue needs draining before the first raw token is ready.
+            // Chat rejects streamed prompt logprobs, so no output queue needs
+            // draining before choice 0's first raw token is ready.
             if let Some(generation) = generations[0].as_mut() {
                 let first_token = generation
                     .wait_for_first_token_with_admission(|| {
@@ -689,8 +718,7 @@ pub(super) async fn start_generation(
                         pending_cached.clear();
                     }
                     Err(error) => {
-                        decoders[0].abort(crate::output::Termination::ExecutionError);
-                        generation.fail_output();
+                        abort_choices(&mut decoders, &generations, 0);
                         let frame = encoder.failure(&error);
                         yield Delivery::Failed(error, frame);
                         return;
@@ -704,6 +732,9 @@ pub(super) async fn start_generation(
             }
             yield Delivery::Frame(frame);
         }
+        if streaming && protocol == Protocol::Chat && !role_emitted.is_empty() {
+            role_emitted[0] = true;
+        }
         for (i, echo) in echoes.into_iter().enumerate() {
             if decoded.echo && !echo.is_empty() {
                 match encoder.apply(i, vec![crate::output::Event::Content(echo)]) {
@@ -713,10 +744,7 @@ pub(super) async fn start_generation(
                         }
                     }
                     Err(e) => {
-                        decoders[i].abort(crate::output::Termination::ExecutionError);
-                        if let Some(generation) = &generations[i] {
-                            generation.fail_output();
-                        }
+                        abort_choices(&mut decoders, &generations, i);
                         let frame = encoder.failure(&e);
                         yield Delivery::Failed(e, frame);
                         return;
@@ -725,6 +753,10 @@ pub(super) async fn start_generation(
             }
         }
         for i in zero {
+            if streaming && protocol == Protocol::Chat && !role_emitted[i] {
+                role_emitted[i] = true;
+                yield Delivery::Frame(encoder.start_choice(i));
+            }
             let frames = if warmup_only {
                 Ok(encoder.finish_warmup())
             } else {
@@ -791,7 +823,7 @@ pub(super) async fn start_generation(
                 Poll::Pending
             })
             .await;
-            if encoder.tool_limit_reached
+            if encoder.tool_limit_reached(index)
                 && !matches!(&event, GenerationEvent::Finished { .. }
                     | GenerationEvent::AdmissionRejected(_) | GenerationEvent::Error(_))
             {
@@ -832,15 +864,19 @@ pub(super) async fn start_generation(
                         encoder.report_reasoning_tokens(index, decoders[index].reasoning_tokens());
                     }
                     if observation.token_ids {
-                        raw_tokens.push(token);
+                        raw_tokens[index].push(token);
                         if let Some(timestamp) = timestamp_ns {
-                            timestamps.push(timestamp);
+                            timestamps[index].push(timestamp);
                         }
                     }
                     if protocol == Protocol::Chat && observation.token_ids {
+                        if streaming && !role_emitted[index] {
+                            role_emitted[index] = true;
+                            yield Delivery::Frame(encoder.start_choice(index));
+                        }
                         let mut data = super::observed_chunk(
                             &id, created, &state.response_model,
-                            token, timestamp_ns, observation.include_usage);
+                            index, token, timestamp_ns, observation.include_usage);
                         if continuous_usage {
                             data["usage"] = encoder.usage_value();
                         }
@@ -859,9 +895,8 @@ pub(super) async fn start_generation(
                     stop_sequence,
                     ..
                 } => {
-                    reused_total += reused_prompt_tokens;
                     let result = decoders[index]
-                        .finish(if encoder.tool_limit_reached { crate::output::Termination::Cancelled } else { termination })
+                        .finish(if encoder.tool_limit_reached(index) { crate::output::Termination::Cancelled } else { termination })
                         .and_then(|events| encoder.apply(index, events))
                         .and_then(|mut frames| {
                             if let Some(generation) = &generations[index] {
@@ -878,7 +913,10 @@ pub(super) async fn start_generation(
                                 reused_prompt_tokens,
                                 stop_sequence,
                             )?;
-                            if protocol == Protocol::Chat {
+                            if protocol == Protocol::Chat
+                                && final_frames.iter().any(|frame| frame.done)
+                            {
+                                let cached = encoder.cached_tokens();
                                 for frame in &mut final_frames {
                                     if !frame.done
                                         && frame.data["choices"][0]["finish_reason"].is_string()
@@ -886,7 +924,7 @@ pub(super) async fn start_generation(
                                         observation.finish(
                                             &mut frame.data,
                                             &encoder.usage_value(),
-                                            reused_prompt_tokens,
+                                            cached,
                                             (ingress_ns, enqueue_ns),
                                             true,
                                         );
@@ -918,7 +956,7 @@ pub(super) async fn start_generation(
                 }
                 GenerationEvent::AdmissionRejected(e) | GenerationEvent::Error(e) => Err(e),
             };
-            if encoder.tool_limit_reached {
+            if encoder.tool_limit_reached(index) {
                 if let Some(generation) = &generations[index] {
                     generation.cancel();
                 }
@@ -928,15 +966,20 @@ pub(super) async fn start_generation(
                     if let Some(cached) = cached_ready {
                         yield Delivery::Cached(cached);
                     }
+                    if streaming
+                        && protocol == Protocol::Chat
+                        && !frames.is_empty()
+                        && !role_emitted[index]
+                    {
+                        role_emitted[index] = true;
+                        yield Delivery::Frame(encoder.start_choice(index));
+                    }
                     for frame in frames {
                         yield Delivery::Frame(frame)
                     }
                 }
                 Err(e) => {
-                    decoders[index].abort(crate::output::Termination::ExecutionError);
-                    if let Some(generation) = &generations[index] {
-                        generation.fail_output();
-                    }
+                    abort_choices(&mut decoders, &generations, index);
                     let frame = encoder.failure(&e);
                     yield Delivery::Failed(e, frame);
                     return;
@@ -947,15 +990,19 @@ pub(super) async fn start_generation(
         if protocol == Protocol::Chat {
             if let Some(ids) = prompt_ids {
                 response["prompt_token_ids"] = json!(ids);
-                response["choices"][0]["token_ids"] = json!(raw_tokens);
+                for (i, tokens) in raw_tokens.into_iter().enumerate() {
+                    response["choices"][i]["token_ids"] = json!(tokens);
+                }
             }
             if observation.timestamps {
-                response["choices"][0]["token_timestamps_ns"] = json!(timestamps);
+                for (i, stamps) in timestamps.into_iter().enumerate() {
+                    response["choices"][i]["token_timestamps_ns"] = json!(stamps);
+                }
             }
             observation.finish(
                 &mut response,
                 &encoder.usage_value(),
-                reused_total,
+                encoder.cached_tokens(),
                 (ingress_ns, enqueue_ns),
                 false,
             );

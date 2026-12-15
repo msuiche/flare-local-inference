@@ -488,7 +488,9 @@ exact frontend endpoints against `checkpoint_extra_work_fraction`
 (`checkpoints.rs`, `cache_memory.rs`) using retained prefill/snapshot-copy
 durations (skipping unmeasured extras while keeping the anchor, allowing at
 most one zero-priced terminal discovery capture when snapshot-copy cost is
-unmeasured, and earning terminal budget from productive completed decode). For
+unmeasured, adding an uncharged prompt-end capture for an intra-batch
+shared-prompt fan-out leader when snapshot capacity is nonzero, and earning
+terminal budget from productive completed decode). For
 packed multi-request prefill steps, `plan_checkpoints` advances a read-only
 snapshot pool simulation (`SnapshotQuotePool`) sequentially across lanes so
 each lane quotes disjoint destinations against preceding lanes' simulated
@@ -631,7 +633,7 @@ Correctness relies on read-side KV masking:
 | `estimate_ttl_ns` | 30,000,000,000 | Timing freshness interval (30 s) |
 | `adaptive_verification_alpha` | 1 | Exponent on prefix-survival estimates (`> 0`) |
 | `adaptive_verification_alpha_by_batch` | `[]` | Optional ascending `(max_batch, alpha)` schedule overriding `adaptive_verification_alpha` per physical batch |
-| `checkpoint_extra_work_fraction` | 0.05 | Fraction (`0..=1`) of prefill/decode time budgeted for optional checkpoint splits and copies |
+| `checkpoint_extra_work_fraction` | 0.05 | Fraction (`0..=1`) of prefill/decode time budgeted for optional checkpoint splits and copies (mandatory anchors and intra-batch fan-out leader prompt-end captures are uncharged) |
 | `ttft_target_ms` | 0 (`interactive`: 50) | First-token wait threshold (ms) after which an overdue prompt forces the next round (`0` disables) |
 | `ttft_max_chunk` | 0 | Maximum prefill chunk size on a TTFT-forced round (`0` allows largest prepared) |
 | `ttft_decode_interleave` | 1 | Non-forced rounds permitted between two forced rounds of one overdue prompt |

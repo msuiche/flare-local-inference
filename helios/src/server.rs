@@ -1967,6 +1967,7 @@ mod admission_tests {
     }
 }
 
+#[cfg(test)]
 fn chunk(
     id: &str,
     created: u64,
@@ -1975,7 +1976,19 @@ fn chunk(
     finish: Value,
     include_usage: bool,
 ) -> Value {
-    let mut value = json!({"id":id,"object":"chat.completion.chunk","created":created,"model":model,"choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
+    chunk_for_index(id, created, model, 0, delta, finish, include_usage)
+}
+
+fn chunk_for_index(
+    id: &str,
+    created: u64,
+    model: &str,
+    index: usize,
+    delta: Value,
+    finish: Value,
+    include_usage: bool,
+) -> Value {
+    let mut value = json!({"id":id,"object":"chat.completion.chunk","created":created,"model":model,"choices":[{"index":index,"delta":delta,"finish_reason":finish}]});
     if include_usage {
         value["usage"] = Value::Null;
     }
@@ -1986,11 +1999,12 @@ fn observed_chunk(
     id: &str,
     created: u64,
     model: &str,
+    index: usize,
     token: u32,
     timestamp_ns: Option<u64>,
     include_usage: bool,
 ) -> Value {
-    let mut value = chunk(id, created, model, json!({}), Value::Null, include_usage);
+    let mut value = chunk_for_index(id, created, model, index, json!({}), Value::Null, include_usage);
     value["choices"][0]["token_ids"] = json!([token]);
     if let Some(timestamp) = timestamp_ns {
         value["choices"][0]["token_timestamps_ns"] = json!([timestamp]);
@@ -2101,13 +2115,15 @@ mod observation_tests {
         );
         assert!(ordinary.get("usage").is_none());
         assert!(ordinary["choices"][0].get("token_ids").is_none());
-        let observed = observed_chunk("x", 1, "model", 248046, Some(42), true);
+        let observed = observed_chunk("x", 1, "model", 2, 248046, Some(42), true);
+        assert_eq!(observed["choices"][0]["index"], 2);
         assert_eq!(observed["choices"][0]["delta"], json!({}));
         assert_eq!(observed["choices"][0]["token_ids"], json!([248046]));
         assert_eq!(observed["choices"][0]["token_timestamps_ns"], json!([42]));
         assert!(observed["choices"][0]["finish_reason"].is_null());
         assert!(observed["usage"].is_null());
-        let ids_only = observed_chunk("x", 1, "model", 7, None, false);
+        let ids_only = observed_chunk("x", 1, "model", 0, 7, None, false);
+        assert_eq!(ids_only["choices"][0]["index"], 0);
         assert!(ids_only["choices"][0].get("token_timestamps_ns").is_none());
     }
 

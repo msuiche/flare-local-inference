@@ -57,8 +57,19 @@ overhead against that allowance while its single anchor snapshot copy remains
 uncharged. Earlier complete-message boundaries compete in reverse message order,
 followed by a distinct prompt end (omitted from checkpoint selection and
 zero-decode terminal capture when an interior anchor is preserved for an
-open-reasoning prompt), with no capture-count cap or fixed
+open-reasoning prompt, except when the request is the prefill leader of an
+intra-batch shared-prompt fan-out group), with no capture-count cap or fixed
 per-request snapshot share.
+
+When a multi-choice or multi-prompt batch shares an identical multi-token
+prompt and snapshot capacity is nonzero, the worker serializes followers
+without `prompt_logprobs` behind the first matching request and requires a
+zero-charged prompt-end `Endpoint` capture on that leader even when an interior
+anchor is preserved, `scheduler_checkpoint_extra_work_fraction` is `0`, or
+snapshot-copy duration is not yet measured; followers then admit into
+`Restore -> Resume` once the leader's prompt prefill and prompt-end snapshot
+finish (or proceed independently if the leader exits early or snapshot capacity
+cannot retain the prompt-end row).
 
 Extra captures share that request-local work allowance, charging the extra
 predicted prefill time from splitting their enclosing interval plus

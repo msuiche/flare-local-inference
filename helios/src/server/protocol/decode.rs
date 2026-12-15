@@ -892,7 +892,7 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
         })
         .transpose()?
         .unwrap_or(1);
-    if protocol != Protocol::Completions && choices != 1 {
+    if !matches!(protocol, Protocol::Completions | Protocol::Chat) && choices != 1 {
         return Err("n must be 1".into());
     }
     if present(&body, "best_of") && body["best_of"].as_u64() != Some(choices as u64) {

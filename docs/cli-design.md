@@ -219,7 +219,11 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   `output.content.start == OutputStart::Reasoning`, otherwise only when its
   predicted split fits uncached-prefill allowance (falling back to prompt end,
   or best-effort last eligible message when timing estimates are absent and
-  fraction > 0); zero snapshot capacity disables all cuts. A distinct terminal
+  fraction > 0); zero snapshot capacity disables all cuts. An intra-batch
+  shared-prompt fan-out leader adds an uncharged prompt-end capture when
+  snapshot capacity is nonzero so waiting siblings restore directly into
+  generation even when the fraction is `0`, snapshot-copy duration is
+  unmeasured, or an interior anchor is preserved. A distinct terminal
   endpoint earns allowance from completed decode (at most one zero-priced
   discovery copy before snapshot cost is measured). Advanced utility, TTFT-guard,
   and prefill-merge overrides (each omitted value keeps the active policy's

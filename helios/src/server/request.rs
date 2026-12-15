@@ -51,6 +51,9 @@ fn prepare_inner(
         return Err("requested model is not loaded".into());
     }
     let decoded = super::protocol::decode(super::protocol::Protocol::Chat, body, false)?;
+    if decoded.request.choices != 1 {
+        return Err("n must be 1 for single-request preparation".into());
+    }
     let prepared = prepare_inference(
         frontend,
         processor,
@@ -75,6 +78,24 @@ pub(super) struct PreparedInference {
     pub echo: String,
     pub prefix: Option<crate::frontend::RenderedPrefix>,
     pub sampling_clamps: SamplingClamps,
+}
+
+impl PreparedInference {
+    pub(super) fn clone_for_choice(&self, seed: u64, omit_prompt_logprobs: bool) -> Self {
+        let mut prompt = self.prompt.clone();
+        prompt.sampling.seed = seed;
+        if omit_prompt_logprobs {
+            prompt.prompt_logprobs = false;
+        }
+        Self {
+            prompt,
+            output: self.output.clone(),
+            rendered_prompt: self.rendered_prompt.clone(),
+            echo: self.echo.clone(),
+            prefix: None,
+            sampling_clamps: self.sampling_clamps,
+        }
+    }
 }
 
 pub(super) fn prepare_inference(

@@ -665,6 +665,7 @@ impl TextGrammar {
 
 /// Per-generation parser. Advance once per sampled completion before uploading
 /// the following mask; prompt tokens and consumed pending tokens do not advance it.
+#[derive(Clone)]
 pub struct RequestGrammar {
     matcher: Matcher,
     mask: Vec<i32>,

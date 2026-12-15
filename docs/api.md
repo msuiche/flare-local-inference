@@ -80,18 +80,20 @@ alternatives (`flare.max_top_logprobs`; requesting more returns HTTP 400).
   logprob fields (HTTP 400).
 - **Chat token observation (`return_token_ids`, `return_token_timestamps`).**
   Flags accept boolean or null (`null == false`). `return_token_ids: true` adds
-  top-level `prompt_token_ids` and `choices[0].token_ids` in JSON, and in SSE
-  emits `prompt_token_ids` on the first chunk plus one metadata-only chunk
-  (`delta: {}`, `choices[0].token_ids: [id]`) per generated token (including
-  EOS and stop-omitted tokens). `return_token_timestamps: true` (requires
-  `return_token_ids: true`) adds `choices[0].token_timestamps_ns` (monotonic
-  nanoseconds since native startup, recorded immediately after
-  `scheduler.complete` before grammar/stop/parsing; unobserved requests read no
-  per-token clock) and top-level `performance` (`ingress_ns`, `enqueue_ns`,
-  `reused_prompt_tokens`; observed terminal responses also carry
-  `reused_prompt_tokens`). `stream_options.include_usage: true` emits a final
+  top-level `prompt_token_ids` and per-choice `choices[i].token_ids` in JSON,
+  and in SSE emits `prompt_token_ids` on the first chunk plus one metadata-only
+  chunk (`delta: {}`, `choices[0].index: i`, `choices[0].token_ids: [id]`) per
+  generated token (including EOS and stop-omitted tokens).
+  `return_token_timestamps: true` (requires `return_token_ids: true`) adds
+  per-choice `choices[i].token_timestamps_ns` (monotonic nanoseconds since
+  native startup, recorded immediately after `scheduler.complete` before
+  grammar/stop/parsing; unobserved requests read no per-token clock) and
+  top-level `performance` (`ingress_ns`, `enqueue_ns`, `reused_prompt_tokens`;
+  observed terminal responses also carry `reused_prompt_tokens` from choice 0's
+  prompt admission lookup). `stream_options.include_usage: true` emits a final
   usage-only chunk (`choices: []`) before `[DONE]` (preceding chunks carry
-  `usage: null`); without it, observed terminal chunks keep usage details.
+  `usage: null`); without it, the final observed terminal chunk before `[DONE]`
+  keeps usage details.
 
 ### Prompt log probabilities
 
@@ -653,9 +655,23 @@ empty summary; opaque encrypted-only histories are rejected. Plaintext
   messages accept prior reasoning via `reasoning_content`, `thinking`, or
   `reasoning` (in precedence order) and nested `reasoning.effort` when top-level
   `reasoning_effort` is absent/null.
+- **Multiple chat choices (`n`).** `POST /v1/chat/completions` accepts positive
+  integer `n` (`best_of`, when present, must equal `n`), returning `choices[0..n]`
+  with advancing seed (`seed + choice_index`, wrapping on `u64` overflow),
+  independent per-choice `parallel_tool_calls: false` stop enforcement, and
+  independent per-choice streaming role-header chunks
+  (`delta: {"role": "assistant", "content": ""}`).
+  Prompt preparation runs once per prompt entry (cloning across `n` choices),
+  and when the scheduler has snapshot capacity, intra-batch shared-prompt
+  siblings wait for choice 0's prompt prefill and prompt-end checkpoint before
+  restoring directly into generation (`prompt_logprobs` runs only on choice 0
+  for Chat so siblings reuse its scored prompt checkpoint). `/v1/messages` and
+  `/v1/responses` require `n == 1`.
 - **Usage.** Counts native prompt and generated tokens including controls:
-  Chat/Completions include `prompt_tokens_details.cached_tokens` (plus
-  `multimodal_tokens.image`), Chat adds `completion_tokens_details.reasoning_tokens`,
+  Chat/Completions count each input prompt once (even when `n > 1`), report
+  `prompt_tokens_details.cached_tokens` from each prompt's first choice
+  admission lookup (plus `multimodal_tokens.image`), and sum generated tokens
+  across all choices. Chat adds `completion_tokens_details.reasoning_tokens`,
   Responses includes `input_tokens_details.cached_tokens` and
   `output_tokens_details.reasoning_tokens`, and Anthropic splits prompt across
   `cache_read_input_tokens` + `input_tokens` (`cache_creation_input_tokens: 0`;
@@ -669,7 +685,7 @@ empty summary; opaque encrypted-only histories are rejected. Plaintext
   OpenAI/Anthropic schemas) on the final HTTP, SSE, or `/v1/responses` WebSocket
   response (including `parallel_tool_calls: false` and
   `disable_parallel_tool_use: true` tool-limit stops; zero-token completions,
-  multi-prompt or `n > 1` `/v1/completions` requests, cancelled/failed responses,
+  multi-prompt or `n > 1` Chat/Completions requests, cancelled/failed responses,
   and runtime-unobserved responses omit `timings`). Chat and Completions streams
   carry it on the usage chunk if requested, otherwise on the finish chunk.
   Messages uses `message_delta`; Responses HTTP SSE and WebSocket use
@@ -688,9 +704,12 @@ empty summary; opaque encrypted-only histories are rejected. Plaintext
 `POST /v1/completions` accepts string, string array, token-ID array, or array
 of token-ID arrays (empty text needs BOS; empty token arrays fail) without chat
 templates or parsers. `n` generates choices indexed `prompt_index * n +
-choice_index` with advancing seed (`best_of == n`; rejects `suffix`, `tools`,
-`tool_choice`, `thinking_token_budget`). `max_tokens: 0` tokenizes/echoes
-without GPU submission unless prompt scoring is requested.
+choice_index` with advancing seed (`seed + choice_index`, wrapping on `u64`
+overflow; `best_of == n`; rejects `suffix`, `tools`, `tool_choice`,
+`thinking_token_budget`), preparing each prompt entry once across its `n`
+choices and sharing intra-batch prompt prefill across identical multi-token
+prompts when the scheduler has snapshot capacity. `max_tokens: 0`
+tokenizes/echoes without GPU submission unless prompt scoring is requested.
 
 ## Image generation and editing
 

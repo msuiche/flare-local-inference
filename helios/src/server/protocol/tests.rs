@@ -809,7 +809,7 @@ fn disabled_parallel_calls_stop_before_the_second_call_is_emitted() {
                         Event::Content("after second".into()),
                     ]);
                     let frames = enc.apply(0, first).unwrap();
-                    assert_eq!(enc.tool_limit_reached, !parallel);
+                    assert_eq!(enc.tool_limit_reached(0), !parallel);
                     if !parallel {
                         assert!(!format!("{frames:?}").contains("second"));
                         assert!(enc.apply(0, vec![Event::Content("ignored".into())]).unwrap().is_empty());
@@ -1589,7 +1589,7 @@ fn multi_choice_and_multi_prompt_completions_omit_timings() {
 fn parallel_tool_limit_preserves_timings_while_ordinary_cancel_omits_it() {
     for protocol in [Protocol::Chat, Protocol::Messages, Protocol::Responses] {
         let mut tool_stopped = encoder(protocol);
-        tool_stopped.tool_limit_reached = true;
+        tool_stopped.set_tool_limit_reached(0, true);
         tool_stopped.report_timings(
             0,
             request_timings(Some(1_000_000), Some(11_000_000), Some(31_000_000), 4, 3),
@@ -1611,7 +1611,7 @@ fn parallel_tool_limit_preserves_timings_while_ordinary_cancel_omits_it() {
         assert_eq!(terminal.data["timings"], response["timings"]);
 
         let mut tool_errored = encoder(protocol);
-        tool_errored.tool_limit_reached = true;
+        tool_errored.set_tool_limit_reached(0, true);
         tool_errored.report_timings(
             0,
             request_timings(Some(1_000_000), Some(11_000_000), Some(31_000_000), 4, 3),
@@ -3156,7 +3156,7 @@ fn unclosed_tagged_tool_calls_at_eos_match_protocol_and_control_semantics() {
             single.apply(0, ev1).unwrap();
             let ev2 = parser.finish(Termination::Eos).unwrap();
             single.apply(0, ev2).unwrap();
-            assert!(single.tool_limit_reached, "{} {protocol:?}", case.name);
+            assert!(single.tool_limit_reached(0), "{} {protocol:?}", case.name);
             single.finish(0, Termination::Eos, 12, 0, None).unwrap();
             let single_resp = single.response();
             match protocol {
@@ -4773,4 +4773,162 @@ fn a_truncated_call_does_not_satisfy_a_required_tool_choice() {
             );
         }
     }
+}
+
+#[test]
+fn chat_multi_choice_decode_encoding_per_choice_tool_limit_and_streaming_headers() {
+    let chat_body = |n: Value, best_of: Option<Value>| {
+        let mut body = json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "n": n,
+        });
+        if let Some(best_of) = best_of {
+            body["best_of"] = best_of;
+        }
+        body
+    };
+    assert_eq!(
+        decode(Protocol::Chat, chat_body(json!(1), None), false)
+            .unwrap()
+            .request
+            .choices,
+        1
+    );
+    assert_eq!(
+        decode(Protocol::Chat, chat_body(json!(3), Some(json!(3))), false)
+            .unwrap()
+            .request
+            .choices,
+        3
+    );
+    assert!(decode(Protocol::Chat, chat_body(json!(0), None), false).is_err());
+    assert!(decode(Protocol::Chat, chat_body(json!(2), Some(json!(3))), false).is_err());
+    assert!(
+        decode(
+            Protocol::Messages,
+            json!({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 8, "n": 2}),
+            false
+        )
+        .is_err()
+    );
+    assert!(
+        decode(
+            Protocol::Responses,
+            json!({"input": "hi", "n": 2}),
+            false
+        )
+        .is_err()
+    );
+
+    // Buffered + streamed Chat n = 2 with parallel_tool_calls: false isolates
+    // choice 0's tool-limit stop from choice 1 and preserves choice-0 cached usage.
+    let mut enc = Encoder::new(
+        Protocol::Chat,
+        "chat-multi".into(),
+        "model".into(),
+        1,
+        2,
+        vec![PromptUsage {
+            tokens: 20,
+            image_tokens: 0,
+        }],
+        tools(),
+        ToolChoice::Auto,
+        false,
+        true,
+        json!({}),
+    );
+    let start0 = enc.start();
+    assert_eq!(start0.len(), 1);
+    assert_eq!(start0[0].data["choices"][0]["index"], 0);
+    assert_eq!(
+        start0[0].data["choices"][0]["delta"],
+        json!({"role": "assistant", "content": ""})
+    );
+    let start1 = enc.start_choice(1);
+    assert_eq!(start1.data["choices"][0]["index"], 1);
+    assert_eq!(
+        start1.data["choices"][0]["delta"],
+        json!({"role": "assistant", "content": ""})
+    );
+    assert!(start1.data["usage"].is_null());
+
+    // Choice 0 emits two tool calls -> hits parallel_tool_calls=false limit.
+    let mut c0_events = events();
+    c0_events.extend([
+        Event::ToolBegin {
+            index: 1,
+            name: "lookup".into(),
+            id: Some("second".into()),
+        },
+        Event::ToolArguments {
+            index: 1,
+            text: "{}".into(),
+        },
+        Event::ToolEnd { index: 1 },
+    ]);
+    enc.apply(0, c0_events).unwrap();
+    assert!(enc.tool_limit_reached(0));
+    assert!(!enc.tool_limit_reached(1));
+
+    // Choice 1 remains unaffected and emits reasoning + text content.
+    let c1_frames = enc
+        .apply(
+            1,
+            vec![
+                Event::Reasoning("plan".into()),
+                Event::Content("answer".into()),
+            ],
+        )
+        .unwrap();
+    assert!(!c1_frames.is_empty());
+    assert!(c1_frames.iter().all(|f| f.data["choices"][0]["index"] == 1));
+    assert!(!enc.tool_limit_reached(1));
+
+    enc.report_reasoning_tokens(0, 2);
+    enc.report_reasoning_tokens(1, 3);
+    enc.report_timings(
+        0,
+        request_timings(Some(1_000_000), Some(11_000_000), Some(21_000_000), 0, 0),
+    );
+    enc.report_timings(
+        1,
+        request_timings(Some(12_000_000), Some(15_000_000), Some(25_000_000), 0, 0),
+    );
+    // Choice 0 reports 5 cached prompt tokens; choice 1 reports 20 (sibling reuse).
+    let f0 = enc.finish(0, Termination::Cancelled, 6, 5, None).unwrap();
+    assert!(f0.iter().all(|f| !f.done));
+    assert_eq!(f0[0].data["choices"][0]["index"], 0);
+    assert_eq!(f0[0].data["choices"][0]["finish_reason"], "tool_calls");
+
+    let f1 = enc.finish(1, Termination::Eos, 4, 20, None).unwrap();
+    assert_eq!(f1[0].data["choices"][0]["index"], 1);
+    assert_eq!(f1[0].data["choices"][0]["finish_reason"], "stop");
+    assert_eq!(f1[1].data["choices"], json!([]));
+    assert_eq!(f1[1].data["usage"]["prompt_tokens"], 20);
+    assert_eq!(f1[1].data["usage"]["completion_tokens"], 10);
+    assert_eq!(f1[1].data["usage"]["total_tokens"], 30);
+    assert_eq!(f1[1].data["usage"]["prompt_tokens_details"]["cached_tokens"], 5);
+    assert_eq!(
+        f1[1].data["usage"]["completion_tokens_details"]["reasoning_tokens"],
+        5
+    );
+    assert!(f1[1].data.get("timings").is_none());
+    assert!(f1[2].done);
+    assert_eq!(enc.cached_tokens(), 5);
+
+    let resp = enc.complete_response();
+    assert!(resp.get("timings").is_none());
+    let choices = resp["choices"].as_array().unwrap();
+    assert_eq!(choices.len(), 2);
+    assert_eq!(choices[0]["index"], 0);
+    assert_eq!(choices[0]["finish_reason"], "tool_calls");
+    assert_eq!(choices[0]["message"]["tool_calls"].as_array().unwrap().len(), 1);
+    assert_eq!(choices[1]["index"], 1);
+    assert_eq!(choices[1]["finish_reason"], "stop");
+    assert_eq!(choices[1]["message"]["reasoning_content"], "plan");
+    assert_eq!(choices[1]["message"]["content"], "answer");
+    assert_eq!(resp["usage"]["prompt_tokens"], 20);
+    assert_eq!(resp["usage"]["completion_tokens"], 10);
+    assert_eq!(resp["usage"]["prompt_tokens_details"]["cached_tokens"], 5);
 }

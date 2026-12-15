@@ -271,6 +271,7 @@ impl Fixture {
                 restore_wait: RestoreWait::default(),
                 grammar_reasoning_mode: None,
                 one_shot_mask: None,
+                fanout_leader: None,
             },
             Generation {
                 events: receiver,
@@ -3107,7 +3108,9 @@ fn host_hit_waits_for_snapshot_backing_held_by_a_running_request() {
         let mut store = FakeStore::new(Some(hit));
         store.pooled = pooled;
         worker.attach_store(Some(Box::new(store)));
-        sender.send(WorkerMessage::Text(vec![req0, req1])).unwrap();
+        // Two independent client requests arriving concurrently for the same host-cached prefix.
+        sender.send(WorkerMessage::Text(vec![req0])).unwrap();
+        sender.send(WorkerMessage::Text(vec![req1])).unwrap();
         assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
         assert_eq!(worker.pending.len(), 2);
         assert_eq!(worker.scheduler.stats().host_lookups, 0);
@@ -4211,7 +4214,10 @@ fn late_pool_replies_retry_all_capacity_blocked_requests() {
     fake_store(&mut worker).pending_tickets = true;
     let (requests, _generations): (Vec<_>, Vec<_>) =
         (0..3).map(|_| fixture.incoming(vec![0; 70], 4)).unzip();
-    worker.enqueue(requests);
+    // Enqueue three independent client requests arriving for the same prefix.
+    for request in requests {
+        worker.enqueue(vec![request]);
+    }
     for incoming in &mut worker.pending {
         incoming.pool_lookup_started =
             Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
@@ -5059,7 +5065,17 @@ fn http_state(
 }
 
 fn http_state_for(
+    fixture: Fixture,
+    sender: mpsc::SyncSender<WorkerMessage>,
+    api_key: Option<String>,
+    served_names: &[String],
+) -> Arc<super::super::HttpState> {
+    http_state_for_manifest(fixture, None, sender, api_key, served_names)
+}
+
+fn http_state_for_manifest(
     mut fixture: Fixture,
+    manifest: Option<crate::execution::ExecutionManifest>,
     sender: mpsc::SyncSender<WorkerMessage>,
     api_key: Option<String>,
     served_names: &[String],
@@ -5101,12 +5117,10 @@ fn http_state_for(
     });
     let response_model =
         super::super::models::response_name(model.config(), served_names).to_owned();
+    let manifest = manifest.unwrap_or_else(|| crate::model::testing::manifest(model.config()));
     let capabilities = Arc::new(
-        crate::model::CoreCapabilities::from_contract(
-            &model.config().contract,
-            &crate::model::testing::manifest(model.config()),
-        )
-        .unwrap(),
+        crate::model::CoreCapabilities::from_contract(&model.config().contract, &manifest)
+            .unwrap(),
     );
     Arc::new(HttpState {
         first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
@@ -18798,4 +18812,922 @@ async fn http_sampling_clamps_record_only_after_admission_and_once_per_request()
         let _ = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
         assert_eq!(clamp_counts(&state), vec![1, 0, 1, 0, 0, 0, 0], "path={path}");
     }
+}
+
+#[tokio::test]
+async fn chat_multi_choice_http_buffered_streaming_observation_and_prompt_logprobs() {
+    use axum::{Extension, extract::State};
+    use serde_json::{Value, json};
+
+    // 1. Buffered Chat n = 3 with seed advancement, token observation, and sibling reuse.
+    let (response, incoming) = http_generation_request(
+        "/v1/chat/completions",
+        json!({
+            "messages": [{"role": "user", "content": "ab"}],
+            "max_tokens": 4,
+            "n": 3,
+            "seed": 42,
+            "stream": false,
+            "return_token_ids": true,
+            "return_token_timestamps": true,
+        }),
+    )
+    .await;
+    assert_eq!(incoming.len(), 3);
+    let prompt_tokens = incoming[0].prompt.tokens.clone();
+    assert!(prompt_tokens.len() >= 2);
+    for (i, item) in incoming.iter().enumerate() {
+        assert_eq!(item.prompt.tokens, prompt_tokens);
+        assert_eq!(item.prompt.sampling.seed, 42 + i as u64);
+        assert!(!item.prompt.prompt_logprobs);
+        item.notify_admission(Ok(()));
+    }
+    let choice_tokens = [[1u32, 2], [2, 3], [3, 1]];
+    for (i, tokens) in choice_tokens.iter().enumerate() {
+        // Choice 0 was cold (0 cached); siblings 1 and 2 reused all prompt tokens.
+        let reused = if i == 0 { 0 } else { prompt_tokens.len() as u64 };
+        for &tok in tokens {
+            incoming[i].observe_token(tok, reused);
+            incoming[i].emit_token(tok);
+        }
+        incoming[i].emit_finished(GenerationEvent::Finished {
+            prompt_tokens: prompt_tokens.len(),
+            generated_tokens: tokens.len() as u32,
+            reused_prompt_tokens: reused,
+            reason: "stop",
+            stop_sequence: None,
+            termination: crate::output::Termination::Eos,
+        });
+    }
+    drop(incoming);
+    let response = response.await.unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 65536).await.unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["prompt_token_ids"], json!(prompt_tokens));
+    assert_eq!(body["reused_prompt_tokens"], 0);
+    assert_eq!(body["performance"]["reused_prompt_tokens"], 0);
+    assert!(body.get("timings").is_none());
+    assert_eq!(body["usage"]["prompt_tokens"], prompt_tokens.len());
+    assert_eq!(body["usage"]["completion_tokens"], 6);
+    assert_eq!(body["usage"]["prompt_tokens_details"]["cached_tokens"], 0);
+    let choices = body["choices"].as_array().unwrap();
+    assert_eq!(choices.len(), 3);
+    for (i, (expected_text, expected_ids)) in
+        [("bc", [1u32, 2]), ("cd", [2, 3]), ("db", [3, 1])].iter().enumerate()
+    {
+        assert_eq!(choices[i]["index"], i);
+        assert_eq!(choices[i]["message"]["content"], *expected_text);
+        assert_eq!(choices[i]["finish_reason"], "stop");
+        assert_eq!(choices[i]["token_ids"], json!(expected_ids));
+        assert_eq!(
+            choices[i]["token_timestamps_ns"].as_array().unwrap().len(),
+            expected_ids.len()
+        );
+    }
+
+    // 2. Streaming Chat n = 2 with per-choice role headers, observed chunks, and continuous usage.
+    let (response, incoming) = http_generation_request(
+        "/v1/chat/completions",
+        json!({
+            "messages": [{"role": "user", "content": "ab"}],
+            "max_tokens": 4,
+            "n": 2,
+            "stream": true,
+            "return_token_ids": true,
+            "stream_options": {"include_usage": true, "continuous_usage_stats": true},
+        }),
+    )
+    .await;
+    assert_eq!(incoming.len(), 2);
+    let response = response.await.unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    for item in &incoming {
+        item.notify_admission(Ok(()));
+    }
+    let prompt_len = incoming[0].prompt.tokens.len();
+    incoming[0].observe_token(1, 0);
+    incoming[0].emit_token(1);
+    incoming[1].observe_token(2, prompt_len as u64);
+    incoming[1].emit_token(2);
+    incoming[0].emit_finished(GenerationEvent::Finished {
+        prompt_tokens: prompt_len,
+        generated_tokens: 1,
+        reused_prompt_tokens: 0,
+        reason: "stop",
+        stop_sequence: None,
+        termination: crate::output::Termination::Eos,
+    });
+    incoming[1].emit_finished(GenerationEvent::Finished {
+        prompt_tokens: prompt_len,
+        generated_tokens: 1,
+        reused_prompt_tokens: prompt_len as u64,
+        reason: "stop",
+        stop_sequence: None,
+        termination: crate::output::Termination::Eos,
+    });
+    drop(incoming);
+    let bytes = axum::body::to_bytes(response.into_body(), 65536).await.unwrap();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    assert!(text.ends_with("data: [DONE]\n\n"), "{text}");
+    let events: Vec<Value> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter(|line| *line != "[DONE]")
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events[0]["choices"][0]["index"], 0);
+    assert_eq!(
+        events[0]["choices"][0]["delta"],
+        json!({"role": "assistant", "content": ""})
+    );
+    assert_eq!(events[0]["prompt_token_ids"], json!(prompt_tokens));
+    let choice1_first_pos = events
+        .iter()
+        .position(|e| e["choices"].as_array().is_some_and(|c| !c.is_empty() && c[0]["index"] == 1))
+        .expect("choice 1 must emit SSE chunks");
+    assert_eq!(
+        events[choice1_first_pos]["choices"][0]["delta"],
+        json!({"role": "assistant", "content": ""}),
+        "choice 1 must emit its role header before content or observed chunks"
+    );
+    let observed_by_choice: Vec<(u64, u64)> = events
+        .iter()
+        .filter_map(|e| {
+            let c = e["choices"].as_array()?.first()?;
+            let id = c.get("token_ids")?.as_array()?.first()?.as_u64()?;
+            Some((c["index"].as_u64()?, id))
+        })
+        .collect();
+    assert_eq!(observed_by_choice, vec![(0, 1), (1, 2)]);
+    let finish_events: Vec<&Value> = events
+        .iter()
+        .filter(|e| {
+            e["choices"]
+                .as_array()
+                .and_then(|c| c.first())
+                .is_some_and(|c| c["finish_reason"].is_string())
+        })
+        .collect();
+    assert_eq!(finish_events.len(), 2);
+    assert!(
+        finish_events[0].get("reused_prompt_tokens").is_none(),
+        "intermediate choice finish must not attach terminal observation"
+    );
+    assert_eq!(finish_events[1]["reused_prompt_tokens"], 0);
+    let usage_chunk = events.last().unwrap();
+    assert_eq!(usage_chunk["choices"], json!([]));
+    assert_eq!(usage_chunk["usage"]["prompt_tokens"], prompt_len);
+    assert_eq!(usage_chunk["usage"]["completion_tokens"], 2);
+    assert_eq!(usage_chunk["usage"]["prompt_tokens_details"]["cached_tokens"], 0);
+
+    // 3. Streaming Chat n = 2 pre-first-token failure emits no role chunks and cancels choice 1.
+    let (response, incoming) = http_generation_request(
+        "/v1/chat/completions",
+        json!({
+            "messages": [{"role": "user", "content": "ab"}],
+            "max_tokens": 4,
+            "n": 2,
+            "stream": true,
+        }),
+    )
+    .await;
+    assert_eq!(incoming.len(), 2);
+    let c1_cancelled = incoming[1].cancelled.clone();
+    let response = response.await.unwrap();
+    incoming[0].notify_admission(Ok(()));
+    incoming[0].fail(Error::execution(ExecutionError::Worker, "prefill boom"));
+    drop(incoming);
+    let bytes = axum::body::to_bytes(response.into_body(), 65536).await.unwrap();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    assert!(text.contains("prefill boom"), "{text}");
+    assert!(!text.contains(r#""role":"assistant""#), "{text}");
+    assert!(!text.contains("[DONE]"), "{text}");
+    assert!(c1_cancelled.load(Ordering::Acquire));
+
+    // 4. Buffered Chat n = 2 with prompt_logprobs runs scoring only on choice 0.
+    let mut scored_fixture = Fixture::new();
+    let vocabulary = scored_fixture.frontend.tokenizer().get_vocab_size(true);
+    scored_fixture.config.contract.vocabulary = vocabulary;
+    scored_fixture.config.contract.input_vocabulary = vocabulary;
+    scored_fixture.config.max_top_logprobs = crate::execution::MAX_TOP_LOGPROBS;
+    let mut scored_graph = scored_fixture
+        .config
+        .contract
+        .graphs
+        .iter()
+        .find(|g| g.kind == crate::model::contract::GraphOperation::Prefill)
+        .unwrap()
+        .clone();
+    scored_graph.graph = "ScoredPrefill-1-1".into();
+    scored_graph.kind = crate::model::contract::GraphOperation::ScoredPrefill;
+    scored_graph
+        .inputs
+        .push(crate::model::contract::ValueBinding {
+            buffer: "prompt_target_tokens".into(),
+            source: crate::model::contract::ValueSource::PromptTargetToken,
+            indexing: crate::model::contract::InputIndexing::PackedToken,
+            value_offset: 0,
+            padding: -1,
+            tensor: String::new(),
+            parameter: String::new(),
+        });
+    scored_graph.outputs = vec![
+        crate::model::contract::OutputBinding {
+            buffer: "completion_records".into(),
+            kind: crate::model::contract::OutputKind::TextTokens,
+            rate_hz: 0,
+            default_variant: false,
+        },
+        crate::model::contract::OutputBinding {
+            buffer: "completion_logprobs".into(),
+            kind: crate::model::contract::OutputKind::Logprobs,
+            rate_hz: 0,
+            default_variant: false,
+        },
+        crate::model::contract::OutputBinding {
+            buffer: "prompt_logprobs".into(),
+            kind: crate::model::contract::OutputKind::PromptLogprobs,
+            rate_hz: 0,
+            default_variant: false,
+        },
+    ];
+    scored_fixture.config.contract.graphs.push(scored_graph);
+    let mut scored_manifest = crate::model::testing::manifest(&scored_fixture.config);
+    let prompt_cap = scored_fixture.config.limits.prefill_chunk_size;
+    let next_addr = scored_manifest
+        .buffers
+        .iter()
+        .map(|b| b.address + b.nbytes)
+        .max()
+        .unwrap()
+        .next_multiple_of(8);
+    let target_buf = scored_manifest
+        .buffers
+        .iter_mut()
+        .find(|b| b.name == "prompt_target_tokens")
+        .unwrap();
+    target_buf.dtype = crate::execution::Dtype::Int32;
+    target_buf.nbytes = prompt_cap * 4;
+    for graph in &mut scored_manifest.graphs {
+        if graph.kind == GraphKind::ScoredPrefill {
+            graph.token_capacity = prompt_cap;
+            if let Some(binding) = graph
+                .input_bindings
+                .iter_mut()
+                .find(|b| b.buffer_name == "prompt_target_tokens")
+            {
+                binding.nbytes = prompt_cap * 4;
+            }
+        }
+    }
+    let prompt_fields = crate::execution::PROMPT_FIELDS;
+    scored_manifest.buffers.push(crate::execution::BufferDescriptor {
+        name: "prompt_logprobs".into(),
+        address: next_addr,
+        nbytes: 2 * prompt_cap * prompt_fields * 4,
+        dtype: crate::execution::Dtype::Int32,
+        shape: vec![2, prompt_cap, prompt_fields],
+        strides: vec![prompt_cap * prompt_fields, prompt_fields, 1],
+    });
+    for (index, graph) in scored_manifest.graphs.iter_mut().enumerate() {
+        graph.handle = index + 1;
+    }
+    let (sender, receiver) = mpsc::sync_channel(4);
+    let state = http_state_for_manifest(scored_fixture, Some(scored_manifest), sender, None, &[]);
+    assert!(state.capabilities.prompt_logprobs);
+    let ingress = Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap());
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(
+            json!({
+                "messages": [{"role": "user", "content": "ab"}],
+                "max_tokens": 2,
+                "n": 2,
+                "prompt_logprobs": 1,
+                "stream": false,
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let response = tokio::spawn(super::super::http::generate(
+        State(state.clone()),
+        Extension(ingress),
+        req,
+    ));
+    let incoming = tokio::task::spawn_blocking(move || {
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .into_text()
+    })
+    .await
+    .unwrap();
+    assert_eq!(incoming.len(), 2);
+    assert!(incoming[0].prompt.prompt_logprobs);
+    assert!(
+        !incoming[1].prompt.prompt_logprobs,
+        "Chat siblings must omit prompt_logprobs so they reuse choice 0's scored checkpoint"
+    );
+    for (i, item) in incoming.iter().enumerate() {
+        item.notify_admission(Ok(()));
+        if i == 0 {
+            item.emit(GenerationEvent::PromptLogprobs {
+                start: 0,
+                tokens: item.prompt.tokens.clone(),
+                values: vec![None; item.prompt.tokens.len()],
+            });
+        }
+        item.emit_token(1 + i as u32);
+        item.emit_finished(GenerationEvent::Finished {
+            prompt_tokens: item.prompt.tokens.len(),
+            generated_tokens: 1,
+            reused_prompt_tokens: if i == 0 { 0 } else { item.prompt.tokens.len() as u64 },
+            reason: "stop",
+            stop_sequence: None,
+            termination: crate::output::Termination::Eos,
+        });
+    }
+    drop(incoming);
+    let response = response.await.unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 65536).await.unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        body["prompt_logprobs"].as_array().unwrap().len(),
+        prompt_tokens.len()
+    );
+    assert_eq!(body["choices"].as_array().unwrap().len(), 2);
+    assert_eq!(body["choices"][0]["message"]["content"], "b");
+    assert_eq!(body["choices"][1]["message"]["content"], "c");
+}
+
+#[tokio::test]
+async fn chat_multi_choice_parallel_tool_limit_isolates_per_choice() {
+    use axum::{Extension, extract::State};
+    use crate::model::contract::{ToolParser, ToolParserKind};
+    use serde_json::{Value, json};
+
+    for stream in [false, true] {
+        let mut fixture = Fixture::reasoning();
+        fixture.config.contract.frontend.tools = Some(ToolParser {
+            kind: ToolParserKind::QwenCoder,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
+        });
+        let tok = |text: &str| fixture.frontend.tokenizer().token_to_id(text).unwrap();
+        let c0_samples = [
+            "</think>",
+            "<tool_call>",
+            "<function=lookup>",
+            "<parameter=n>",
+            "c",
+            "</parameter>",
+            "</function>",
+            "</tool_call>",
+            "<tool_call>",
+            "<function=lookup>",
+            "<parameter=n>",
+            "d",
+            "</parameter>",
+            "</function>",
+            "</tool_call>",
+        ]
+        .map(tok);
+        let c1_samples = ["</think>", "b", "<eos>"].map(tok);
+        let (sender, receiver) = mpsc::sync_channel(4);
+        let state = http_state_for(fixture, sender, None, &[]);
+        let body = json!({
+            "messages": [{"role": "user", "content": "ab"}],
+            "max_tokens": 64,
+            "n": 2,
+            "stream": stream,
+            "add_generation_prompt": true,
+            "parallel_tool_calls": false,
+            "tools": [{"type": "function", "function": {
+                "name": "lookup",
+                "parameters": {"type": "object", "properties": {"n": {"type": "string"}}}
+            }}],
+        });
+        let ingress = Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap());
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let response = tokio::spawn(async move {
+            let response = super::super::http::generate(
+                State(state.clone()),
+                Extension(ingress),
+                request,
+            )
+            .await;
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap();
+            (status, bytes)
+        });
+        let incoming = tokio::task::spawn_blocking(move || {
+            receiver
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+                .into_text()
+        })
+        .await
+        .unwrap();
+        assert_eq!(incoming.len(), 2);
+        let c0_cancel = incoming[0].cancelled.clone();
+        let c1_cancel = incoming[1].cancelled.clone();
+        let prompt_len = incoming[0].prompt.tokens.len();
+        for item in &incoming {
+            item.notify_admission(Ok(()));
+        }
+        for &t in &c0_samples {
+            incoming[0].observe_token(t, 0);
+            incoming[0].emit_token(t);
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !c0_cancel.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            !c1_cancel.load(Ordering::Acquire),
+            "choice 0's tool-call limit must not cancel sibling choice 1 (stream={stream})"
+        );
+        incoming[0].emit_finished(GenerationEvent::Finished {
+            prompt_tokens: prompt_len,
+            generated_tokens: c0_samples.len() as u32,
+            reused_prompt_tokens: 0,
+            reason: "cancelled",
+            stop_sequence: None,
+            termination: crate::output::Termination::Cancelled,
+        });
+        for &t in &c1_samples[..2] {
+            incoming[1].emit_token(t);
+        }
+        incoming[1].emit_finished(GenerationEvent::Finished {
+            prompt_tokens: prompt_len,
+            generated_tokens: 3,
+            reused_prompt_tokens: prompt_len as u64,
+            reason: "stop",
+            stop_sequence: None,
+            termination: crate::output::Termination::Eos,
+        });
+        drop(incoming);
+        let (status, bytes) = response.await.unwrap();
+        assert_eq!(status, axum::http::StatusCode::OK);
+        if !stream {
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["choices"][0]["finish_reason"], "tool_calls");
+            assert_eq!(
+                body["choices"][0]["message"]["tool_calls"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert_eq!(body["choices"][1]["finish_reason"], "stop");
+            assert_eq!(body["choices"][1]["message"]["content"], "b");
+        } else {
+            let text = std::str::from_utf8(&bytes).unwrap();
+            let chunks: Vec<Value> = text
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .filter(|data| *data != "[DONE]")
+                .map(|data| serde_json::from_str::<Value>(data).unwrap())
+                .collect();
+            let c0_finish = chunks
+                .iter()
+                .filter_map(|c| c["choices"].as_array())
+                .flatten()
+                .find(|ch| ch["index"] == 0 && !ch["finish_reason"].is_null())
+                .unwrap();
+            assert_eq!(c0_finish["finish_reason"], "tool_calls");
+            let c1_finish = chunks
+                .iter()
+                .filter_map(|c| c["choices"].as_array())
+                .flatten()
+                .find(|ch| ch["index"] == 1 && !ch["finish_reason"].is_null())
+                .unwrap();
+            assert_eq!(c1_finish["finish_reason"], "stop");
+            let c1_content: String = chunks
+                .iter()
+                .filter_map(|c| c["choices"].as_array())
+                .flatten()
+                .filter(|ch| ch["index"] == 1)
+                .filter_map(|ch| ch["delta"]["content"].as_str())
+                .collect();
+            assert_eq!(c1_content, "b");
+        }
+    }
+}
+
+#[test]
+fn intra_batch_fanout_reuses_prompt_checkpoint_across_anchor_budget_and_failure_modes() {
+    let run_until = |worker: &mut Worker<'_>,
+                     seq: &mut u64,
+                     max_steps: usize,
+                     stop_when: &dyn Fn(&Worker<'_>) -> bool| {
+        for _ in 0..max_steps {
+            if stop_when(worker) {
+                return;
+            }
+            let _ = worker.admit().unwrap();
+            if stop_when(worker) {
+                return;
+            }
+            let Some(step) = worker.plan().unwrap().0 else {
+                panic!("worker stalled before reaching target state");
+            };
+            *seq += 1;
+            worker.reserve_and_pack(&step, Fence(*seq)).unwrap();
+            let emits = matches!(step.kind, GraphKind::Decode | GraphKind::Resume)
+                || (step.kind.is_prefill()
+                    && step.lanes.iter().all(|lane| {
+                        let live = worker.scheduler.request(lane.request).unwrap();
+                        lane.start_position + lane.tokens as u64 == live.prompt_tokens as u64
+                    }));
+            let frame = completion(worker, &step, *seq, emits.then_some(1));
+            worker.complete(step.kind, frame).unwrap();
+            worker.publish().unwrap();
+        }
+        assert!(stop_when(worker), "exceeded step ceiling");
+    };
+
+    // 1. Cold prompt n = 3: only leader admits first; after leader runs Init -> Prefill -> Snapshot,
+    //    both siblings admit directly into Restore with 100% prompt reuse (0 prefill tokens).
+    {
+        let fixture = Fixture::new();
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        let prompt = vec![0u32; 24];
+        let (c0, _g0) = fixture.incoming(prompt.clone(), 4);
+        let (c1, _g1) = fixture.incoming(prompt.clone(), 4);
+        let (c2, _g2) = fixture.incoming(prompt.clone(), 4);
+        sender.send(WorkerMessage::Text(vec![c0, c1, c2])).unwrap();
+
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        assert_eq!(worker.active.iter().flatten().count(), 1);
+        assert_eq!(worker.pending.len(), 2);
+        assert!(worker.pending.iter().all(|r| {
+            matches!(r.blocked, Some(AdmissionBlock::GroupLeader(_)))
+                && !r.blocked.unwrap().is_resource_pressure()
+        }));
+
+        let mut seq = 0u64;
+        run_until(&mut worker, &mut seq, 16, &|w| {
+            w.active.iter().flatten().count() == 3
+        });
+        assert!(worker.pending.is_empty());
+        let reused: Vec<u64> = worker
+            .active
+            .iter()
+            .flatten()
+            .map(|a| w_reused(&worker, a.request))
+            .collect();
+        assert_eq!(reused.iter().filter(|&&r| r == 0).count(), 1);
+        assert_eq!(reused.iter().filter(|&&r| r == 24).count(), 2);
+        for active in worker.active.iter().flatten() {
+            let live = worker.scheduler.request(active.request).unwrap();
+            if live.reused_prompt_tokens() == 24 {
+                assert_eq!(live.phase, RequestPhase::Restore);
+            }
+        }
+    }
+
+    // 2. Thinking-model prompt (preserve_message_anchor = true, interior boundary < prompt_tokens)
+    //    on a cold server with checkpoint_extra_work_fraction = 0.0 and unmeasured Snapshot copy cost:
+    //    leader still captures prompt_tokens Endpoint and sibling restores at 100%.
+    {
+        let fixture = Fixture::new();
+        let manifest = crate::model::testing::manifest(&fixture.config);
+        let mut scheduler = RequestScheduler::new(
+            fixture.config.identity,
+            fixture.config.limits,
+            crate::model::scheduler_capabilities_with_manifest(&fixture.config, &manifest).unwrap(),
+        )
+        .unwrap();
+        scheduler.graph_durations(&manifest.graphs).unwrap();
+        scheduler
+            .configure_policy(crate::scheduler::PolicyConfig {
+                checkpoint_extra_work_fraction: 0.0,
+                ..Default::default()
+            })
+            .unwrap();
+        let (_admin_tx, admin_rx) = mpsc::channel();
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = Worker::new(
+            &fixture.config,
+            &fixture.frontend,
+            &fixture.stop,
+            &fixture.metrics,
+            scheduler,
+            receiver,
+            admin_rx,
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+            4,
+        );
+        worker.inputs = Some(crate::model::Inputs::new(&fixture.config, &manifest).unwrap());
+
+        let prompt = vec![2u32; 24];
+        let (mut c0, _g0) = fixture.incoming(prompt.clone(), 4);
+        let (mut c1, _g1) = fixture.incoming(prompt.clone(), 4);
+        c0.prompt.message_boundaries = vec![12];
+        c0.prompt.preserve_message_anchor = true;
+        c1.prompt.message_boundaries = vec![12];
+        c1.prompt.preserve_message_anchor = true;
+        sender.send(WorkerMessage::Text(vec![c0, c1])).unwrap();
+
+        let mut seq = 0u64;
+        run_until(&mut worker, &mut seq, 24, &|w| {
+            w.active.iter().flatten().count() == 2
+        });
+        let sibling_reused = worker
+            .active
+            .iter()
+            .flatten()
+            .map(|a| w_reused(&worker, a.request))
+            .max()
+            .unwrap();
+        assert_eq!(
+            sibling_reused, 24,
+            "fanout leader must capture prompt_tokens even with preserve_message_anchor, fraction=0, and unmeasured copy_ns"
+        );
+    }
+
+    // 3. Warm GPU cache hit n = 3: all 3 choices admit in the very same admit() pass.
+    {
+        let fixture = Fixture::new();
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        let prompt = vec![3u32; 20];
+        let (warm, _gw) = fixture.incoming(prompt.clone(), 2);
+        sender.send(WorkerMessage::Text(vec![warm])).unwrap();
+        let mut seq = 0u64;
+        run_until(&mut worker, &mut seq, 16, &|w| {
+            w.active.iter().flatten().any(|a| {
+                let live = w.scheduler.request(a.request).unwrap();
+                live.consumed_tokens >= 20 && live.phase != RequestPhase::Snapshot
+            })
+        });
+        let warm_handle = worker.active.iter().flatten().next().unwrap().request;
+        worker.scheduler.cancel(warm_handle).unwrap();
+        let _ = worker.clear_active_slot(warm_handle.slot as usize);
+
+        let (c0, _g0) = fixture.incoming(prompt.clone(), 4);
+        let (c1, _g1) = fixture.incoming(prompt.clone(), 4);
+        let (c2, _g2) = fixture.incoming(prompt.clone(), 4);
+        sender.send(WorkerMessage::Text(vec![c0, c1, c2])).unwrap();
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        assert_eq!(worker.active.iter().flatten().count(), 3);
+        assert!(worker.pending.is_empty());
+        for active in worker.active.iter().flatten() {
+            let live = worker.scheduler.request(active.request).unwrap();
+            assert_eq!(live.phase, RequestPhase::Restore);
+            assert_eq!(live.reused_prompt_tokens(), 20);
+        }
+    }
+
+    // 4. snapshots == 0: no fan-out serialization; all 3 choices admit immediately.
+    {
+        let mut fixture = Fixture::new();
+        fixture.config.limits.snapshots = 0;
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        let prompt = vec![4u32; 20];
+        let (c0, _g0) = fixture.incoming(prompt.clone(), 4);
+        let (c1, _g1) = fixture.incoming(prompt.clone(), 4);
+        let (c2, _g2) = fixture.incoming(prompt.clone(), 4);
+        sender.send(WorkerMessage::Text(vec![c0, c1, c2])).unwrap();
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        assert_eq!(worker.active.iter().flatten().count(), 3);
+        assert!(worker.pending.is_empty());
+    }
+
+    // 5. max_active == 1: leader finishes and publishes prompt checkpoint; sibling then restores at 100%.
+    {
+        let mut fixture = Fixture::new();
+        fixture.config.limits.max_active = 1;
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        let prompt = vec![5u32; 20];
+        let (c0, _g0) = fixture.incoming(prompt.clone(), 1);
+        let (c1, _g1) = fixture.incoming(prompt.clone(), 2);
+        sender.send(WorkerMessage::Text(vec![c0, c1])).unwrap();
+
+        let mut seq = 0u64;
+        run_until(&mut worker, &mut seq, 24, &|w| {
+            w.pending.is_empty() && w.active.iter().flatten().count() == 1
+        });
+        let sibling = worker.active.iter().flatten().next().unwrap();
+        let live = worker.scheduler.request(sibling.request).unwrap();
+        assert_eq!(live.phase, RequestPhase::Restore);
+        assert_eq!(live.reused_prompt_tokens(), 20);
+    }
+
+    // 6. Leader cancelled while active during prefill immediately releases siblings (no deadlock).
+    {
+        let fixture = Fixture::new();
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        let prompt = vec![6u32; 20];
+        let (c0, g0) = fixture.incoming(prompt.clone(), 4);
+        let (c1, _g1) = fixture.incoming(prompt.clone(), 4);
+        sender.send(WorkerMessage::Text(vec![c0, c1])).unwrap();
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        assert_eq!(worker.active.iter().flatten().count(), 1);
+        assert_eq!(worker.pending.len(), 1);
+        g0.cancelled.store(true, Ordering::Release);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        assert!(worker.pending.is_empty());
+        assert_eq!(worker.active.iter().flatten().count(), 1);
+    }
+
+    // 7. snapshots == 1 with preserve_message_anchor == true: leader captures interior anchor,
+    //    skips prompt-end capture without hanging, and follower restores from the anchor.
+    {
+        let mut fixture = Fixture::new();
+        fixture.config.limits.snapshots = 1;
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        let prompt = vec![7u32; 24];
+        let (mut c0, _g0) = fixture.incoming(prompt.clone(), 4);
+        let (mut c1, _g1) = fixture.incoming(prompt.clone(), 4);
+        c0.prompt.message_boundaries = vec![12];
+        c0.prompt.preserve_message_anchor = true;
+        c1.prompt.message_boundaries = vec![12];
+        c1.prompt.preserve_message_anchor = true;
+        sender.send(WorkerMessage::Text(vec![c0, c1])).unwrap();
+
+        let mut seq = 0u64;
+        run_until(&mut worker, &mut seq, 24, &|w| {
+            w.active.iter().flatten().count() == 2
+        });
+        assert!(worker.pending.is_empty());
+        let max_reused = worker
+            .active
+            .iter()
+            .flatten()
+            .map(|a| w_reused(&worker, a.request))
+            .max()
+            .unwrap();
+        assert!(max_reused >= 12, "follower should reuse at least the interior anchor");
+    }
+
+    // 8. Individually cancelled follower while leader is still prefilling releases and is reaped
+    //    immediately on admit(), while remaining uncancelled sibling stays blocked behind leader.
+    {
+        let fixture = Fixture::new();
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        let prompt = vec![8u32; 24];
+        let (c0, _g0) = fixture.incoming(prompt.clone(), 4);
+        let (c1, g1) = fixture.incoming(prompt.clone(), 4);
+        let (c2, _g2) = fixture.incoming(prompt.clone(), 4);
+        sender.send(WorkerMessage::Text(vec![c0, c1, c2])).unwrap();
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        assert_eq!(worker.active.iter().flatten().count(), 1);
+        assert_eq!(worker.pending.len(), 2);
+
+        g1.cancelled.store(true, Ordering::Release);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        assert_eq!(
+            worker.active.iter().flatten().count(),
+            1,
+            "leader remains active during prefill"
+        );
+        assert_eq!(
+            worker.pending.len(),
+            1,
+            "cancelled follower must be reaped immediately while uncancelled sibling stays blocked"
+        );
+        assert!(worker.pending[0].is_group_follower());
+    }
+
+    // 9. Leader entering park_with_tokens_and_mask clears fanout_leader and releases waiting
+    //    followers without requiring a prompt-end capture on the extended continuation prompt.
+    {
+        let fixture = Fixture::new();
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        let prompt = vec![9u32; 20];
+        let (c0, _g0) = fixture.incoming(prompt.clone(), 4);
+        let (c1, _g1) = fixture.incoming(prompt.clone(), 4);
+        sender.send(WorkerMessage::Text(vec![c0, c1])).unwrap();
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        assert_eq!(worker.active.iter().flatten().count(), 1);
+        assert_eq!(worker.pending.len(), 1);
+        let leader_slot = worker
+            .active
+            .iter()
+            .position(Option::is_some)
+            .unwrap();
+        let mut extended = prompt.clone();
+        extended.push(1);
+        worker
+            .park_with_tokens_and_mask(leader_slot, extended, 1, 3, false, None, false, None)
+            .unwrap();
+        assert_eq!(worker.parked.len(), 1);
+        assert!(
+            worker.parked[0].0.fanout_leader.is_none(),
+            "extended-token parking must clear fanout_leader"
+        );
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        assert!(worker.pending.is_empty());
+        assert_eq!(worker.active.iter().flatten().count(), 2);
+    }
+
+    // 10. Hash-indexed fan-out grouping separates distinct prompts and distinct core_parameters,
+    //     while matching identical prompts with canonical -0.0 == +0.0 core_parameters.
+    {
+        let fixture = Fixture::new();
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        let p_a = vec![1u32; 16];
+        let mut p_b = vec![1u32; 16];
+        p_b[15] = 2;
+        let (mut a0, _ga0) = fixture.incoming(p_a.clone(), 2);
+        let (mut a1, _ga1) = fixture.incoming(p_a.clone(), 2);
+        let (mut a_diff_param, _gap) = fixture.incoming(p_a.clone(), 2);
+        let (b0, _gb0) = fixture.incoming(p_b, 2);
+        a0.prompt.core_parameters.insert("scale".into(), 0.0f32);
+        a1.prompt.core_parameters.insert("scale".into(), -0.0f32);
+        a_diff_param
+            .prompt
+            .core_parameters
+            .insert("scale".into(), 1.0f32);
+        let mut batch = vec![a0, a1, a_diff_param, b0];
+        worker.group_fanout_batch(&mut batch);
+        assert!(batch[0].fanout_leader.is_some());
+        assert!(batch[1].is_group_follower());
+        assert!(batch[2].fanout_leader.is_none() && !batch[2].is_group_follower());
+        assert!(batch[3].fanout_leader.is_none() && !batch[3].is_group_follower());
+        drop(sender);
+    }
+}
+
+#[test]
+fn prepare_request_rejects_multi_choice_chat() {
+    use serde_json::json;
+
+    let mut fixture = Fixture::new();
+    let vocabulary = fixture.frontend.tokenizer().get_vocab_size(true);
+    fixture.config.contract.vocabulary = vocabulary;
+    fixture.config.contract.input_vocabulary = vocabulary;
+    let grammar = crate::grammar::GrammarCompiler::new(
+        fixture.frontend.tokenizer(),
+        vocabulary,
+        &fixture.config.eos_token_ids,
+        &[],
+    )
+    .unwrap();
+    let body = json!({
+        "model": fixture.config.model_id,
+        "messages": [{"role": "user", "content": "ab"}],
+        "max_tokens": 4,
+        "n": 2,
+    });
+    let err = crate::server::prepare_request(
+        &fixture.frontend,
+        None,
+        &grammar,
+        &fixture.config,
+        body,
+    )
+    .err()
+    .expect("prepare_request must reject n > 1 instead of silently ignoring extra choices");
+    assert!(
+        err.to_string().contains("n must be 1"),
+        "unexpected error: {err}"
+    );
+    let single = json!({
+        "model": fixture.config.model_id,
+        "messages": [{"role": "user", "content": "ab"}],
+        "max_tokens": 4,
+        "n": 1,
+    });
+    assert!(
+        crate::server::prepare_request(
+            &fixture.frontend,
+            None,
+            &grammar,
+            &fixture.config,
+            single,
+        )
+        .is_ok()
+    );
+}
+
+fn w_reused(worker: &Worker<'_>, handle: RequestHandle) -> u64 {
+    worker.scheduler.request(handle).unwrap().reused_prompt_tokens()
 }

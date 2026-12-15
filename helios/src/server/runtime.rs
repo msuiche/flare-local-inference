@@ -30,6 +30,7 @@ use crate::{
     server::metrics::FinishReason,
 };
 
+#[derive(Clone)]
 pub struct Prompt {
     pub tokens: Vec<u32>,
     /// Sorted token counts of exact rendered message prefixes.
@@ -67,6 +68,28 @@ pub struct ReasoningCut {
     /// Output tokens available after the budget pass.
     pub after: u32,
     pub output: Option<crate::output::OutputConfig>,
+}
+
+fn fanout_prompt_hash(prompt: &Prompt) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    prompt.tokens.hash(&mut hasher);
+    prompt.conditioning.len().hash(&mut hasher);
+    for event in &prompt.conditioning {
+        event.position.hash(&mut hasher);
+        event.identity.hash(&mut hasher);
+    }
+    prompt.core_parameters.len().hash(&mut hasher);
+    for (name, value) in &prompt.core_parameters {
+        name.hash(&mut hasher);
+        let bits = if *value == 0.0 {
+            0.0f32.to_bits()
+        } else {
+            value.to_bits()
+        };
+        bits.hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 impl Prompt {
@@ -461,6 +484,9 @@ struct Incoming {
     /// multi-token header/protocol violation. Consumed on the next generated token
     /// so the request immediately returns to unconstrained pipelined decoding.
     one_shot_mask: Option<Vec<i32>>,
+    /// Non-empty when this request is the prefill leader for an intra-batch
+    /// shared-prompt fan-out group. Cleared once its prompt-end state is ready.
+    fanout_leader: Option<u64>,
 }
 
 /// Reason an [`Incoming`] request is parked until admission can make progress.
@@ -471,14 +497,21 @@ enum AdmissionBlock {
     /// Waiting on a host-store inbound restore slot; wakes only on `StoreEvent::Fetched`,
     /// restore-wait deadline expiry, or pool-lookup completion.
     StoreInbound,
+    /// Waiting for an intra-batch shared-prompt leader to finish prompt preparation
+    /// and publish its prompt-end checkpoint before admitting into `Restore`.
+    GroupLeader(u64),
 }
 
 impl AdmissionBlock {
     fn is_blocked(self, resources: (crate::cache::Fence, usize, usize, usize)) -> bool {
         match self {
             Self::Capacity(saved) => saved == resources,
-            Self::StoreInbound => true,
+            Self::StoreInbound | Self::GroupLeader(_) => true,
         }
+    }
+
+    fn is_resource_pressure(self) -> bool {
+        matches!(self, Self::Capacity(_) | Self::StoreInbound)
     }
 }
 
@@ -661,6 +694,14 @@ impl Incoming {
             })
     }
 
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    fn is_group_follower(&self) -> bool {
+        matches!(self.blocked, Some(AdmissionBlock::GroupLeader(_)))
+    }
+
     fn spec(&self, speculative: bool) -> RequestSpec {
         RequestSpec {
             message_boundaries: self.prompt.message_boundaries.clone(),
@@ -693,14 +734,18 @@ impl Incoming {
             })
         {
             self.pool_lookup_started = None;
-            self.blocked = None;
+            if !self.is_group_follower() {
+                self.blocked = None;
+            }
         }
     }
 
     fn poll_restore_wait(&mut self, now: std::time::Instant) {
         if self.restore_wait.retry_at.is_some_and(|deadline| now >= deadline) {
             self.restore_wait.retry_at = None;
-            self.blocked = None;
+            if !self.is_group_follower() {
+                self.blocked = None;
+            }
         }
     }
 
@@ -2350,6 +2395,7 @@ impl ModelRuntime {
                 restore_wait: RestoreWait::default(),
                 grammar_reasoning_mode: None,
                 one_shot_mask: None,
+                fanout_leader: None,
             };
             let enqueue_ns = observation
                 .filter(|timestamps| *timestamps)
@@ -2607,6 +2653,7 @@ struct Worker<'a> {
     cost_cache_retry_after: Option<std::time::Instant>,
     #[cfg(all(feature = "runtime-core", target_os = "linux"))]
     cost_cache_backoff: std::time::Duration,
+    next_fanout_group: u64,
 }
 
 fn close_store(store: Option<Box<dyn flare_selene::HostStore>>, shutdown: &mut Shutdown) {
@@ -2697,6 +2744,7 @@ impl<'a> Worker<'a> {
             cost_cache_retry_after: None,
             #[cfg(all(feature = "runtime-core", target_os = "linux"))]
             cost_cache_backoff: std::time::Duration::from_secs(10),
+            next_fanout_group: 0,
         }
     }
 
@@ -2722,8 +2770,12 @@ impl<'a> Worker<'a> {
             || store_backpressure
             || !self.deferred_copyouts.is_empty()
             || self.scheduler.has_pinned_eviction_pressure()
-            || self.pending.iter().any(|r| r.blocked.is_some())
-            || self.parked.iter().any(|(r, _)| r.blocked.is_some());
+            || self.pending.iter().any(|r| {
+                r.blocked.is_some_and(AdmissionBlock::is_resource_pressure)
+            })
+            || self.parked.iter().any(|(r, _)| {
+                r.blocked.is_some_and(AdmissionBlock::is_resource_pressure)
+            });
         let sustain = self.offload_background_urgent && self.store_outbound_in_flight > 0;
         let urgent =
             outbound_active && self.scheduler.has_pinned_checkpoints() && (trigger || sustain);
@@ -3473,11 +3525,103 @@ impl<'a> Worker<'a> {
         }
     }
 
-    /// Queue arriving requests, starting each one's pool lookup so its answer is
-    /// ready by admission.
+    /// Queue arriving requests, grouping intra-batch shared-prompt siblings behind
+    /// their first live request when the scheduler has snapshot capacity, and
+    /// starting pool lookups for eligible entries.
     fn enqueue(&mut self, mut requests: Vec<Incoming>) {
+        self.group_fanout_batch(&mut requests);
         self.begin_pool_lookups(&mut requests);
         self.pending.extend(requests);
+    }
+
+    /// Groups identical multi-token prompts arriving in the same batch so one leader
+    /// runs prompt prefill (and publishes its prompt-end checkpoint) before
+    /// siblings admit and restore directly into `Restore -> Resume`.
+    fn group_fanout_batch(&mut self, requests: &mut [Incoming]) {
+        if requests.len() < 2 || self.scheduler.snapshot_capacity() == 0 {
+            return;
+        }
+        let mut leaders: std::collections::HashMap<u64, Vec<(usize, Option<u64>)>> =
+            std::collections::HashMap::with_capacity(requests.len());
+        for i in 0..requests.len() {
+            // A 1-token prompt has no multi-token prefix to amortize over Snapshot + Restore.
+            if requests[i].is_cancelled() || requests[i].prompt.tokens.len() < 2 {
+                continue;
+            }
+            let hash = fanout_prompt_hash(&requests[i].prompt);
+            let bucket = leaders.entry(hash).or_default();
+            if !requests[i].prompt.prompt_logprobs
+                && let Some(entry) = bucket.iter_mut().find(|(leader_idx, _)| {
+                    let leader = &requests[*leader_idx];
+                    leader.prompt.tokens == requests[i].prompt.tokens
+                        && leader.prompt.conditioning == requests[i].prompt.conditioning
+                        && leader.prompt.core_parameters == requests[i].prompt.core_parameters
+                })
+            {
+                let group = *entry.1.get_or_insert_with(|| {
+                    self.next_fanout_group += 1;
+                    self.next_fanout_group
+                });
+                requests[entry.0].fanout_leader = Some(group);
+                requests[i].blocked = Some(AdmissionBlock::GroupLeader(group));
+                continue;
+            }
+            bucket.push((i, None));
+        }
+    }
+
+    /// Releases intra-batch fan-out followers once their leader has finished
+    /// prompt preparation and any prompt-end snapshot (or left the pipeline via
+    /// cancellation, rejection, or error).
+    fn reconcile_fanout_groups(&mut self) {
+        if !self.pending.iter().any(Incoming::is_group_follower)
+            && !self
+                .active
+                .iter()
+                .flatten()
+                .any(|active| active.incoming.fanout_leader.is_some())
+        {
+            return;
+        }
+        let mut live_leaders = std::collections::HashSet::new();
+        for incoming in &self.pending {
+            if let Some(group) = incoming.fanout_leader
+                && !incoming.is_cancelled()
+            {
+                live_leaders.insert(group);
+            }
+        }
+        for (incoming, _) in &self.parked {
+            if let Some(group) = incoming.fanout_leader
+                && !incoming.is_cancelled()
+            {
+                live_leaders.insert(group);
+            }
+        }
+        for active in self.active.iter_mut().flatten() {
+            let Some(group) = active.incoming.fanout_leader else {
+                continue;
+            };
+            let still_preparing = !active.incoming.is_cancelled()
+                && self.scheduler.request(active.request).is_ok_and(|live| {
+                    live.error_code.is_none()
+                        && live.phase != RequestPhase::Finishing
+                        && (live.consumed_tokens < live.prompt_tokens as u64
+                            || matches!(live.phase, RequestPhase::Inbound | RequestPhase::Snapshot))
+                });
+            if still_preparing {
+                live_leaders.insert(group);
+            } else {
+                active.incoming.fanout_leader = None;
+            }
+        }
+        for incoming in &mut self.pending {
+            if let Some(AdmissionBlock::GroupLeader(group)) = incoming.blocked
+                && (incoming.is_cancelled() || !live_leaders.contains(&group))
+            {
+                incoming.blocked = None;
+            }
+        }
     }
 
     /// Starts a pool lookup for each request that will consult the store. Nothing
@@ -3487,6 +3631,9 @@ impl<'a> Worker<'a> {
             return;
         };
         for incoming in requests {
+            if incoming.is_group_follower() {
+                continue;
+            }
             begin_pool_lookup(&mut self.scheduler, store.as_mut(), incoming);
         }
     }
@@ -3720,10 +3867,15 @@ impl<'a> Worker<'a> {
         &mut self,
         mut executor: Option<&mut E>,
     ) -> Result<(bool, bool)> {
+        self.reconcile_fanout_groups();
         let mut progress = false;
         while self.scheduler.has_available_slot() {
+            self.reconcile_fanout_groups();
             let now = std::time::Instant::now();
             for incoming in self.pending.iter_mut().chain(self.parked.iter_mut().map(|(incoming, _)| incoming)) {
+                if incoming.is_group_follower() {
+                    continue;
+                }
                 if incoming.pool_plan.is_none()
                     && let Some(store) = self.store.as_mut().filter(|store| store.pooled())
                 {
@@ -3897,6 +4049,9 @@ impl<'a> Worker<'a> {
             incoming.blocked = None;
             if self.scheduler.request(handle)?.phase == RequestPhase::Inbound {
                 self.store_in_flight = true;
+            }
+            if incoming.fanout_leader.is_some() {
+                self.scheduler.require_prompt_endpoint_checkpoint(handle)?;
             }
             self.scheduler.set_arrival(
                 handle,
@@ -5411,6 +5566,7 @@ impl<'a> Worker<'a> {
         incoming.one_shot_mask = one_shot_mask;
         incoming.readmitted = true;
         incoming.blocked = None;
+        incoming.fanout_leader = None;
         incoming.clear_pool_lookup();
         incoming.restore_wait = RestoreWait::default();
         self.begin_pool_lookups(std::slice::from_mut(&mut incoming));
@@ -5800,7 +5956,7 @@ impl<'a> Worker<'a> {
                 let clear = match incoming.blocked {
                     Some(AdmissionBlock::Capacity(_)) => released,
                     Some(AdmissionBlock::StoreInbound) => fetched,
-                    None => false,
+                    Some(AdmissionBlock::GroupLeader(_)) | None => false,
                 };
                 if clear {
                     incoming.blocked = None;
@@ -7304,6 +7460,7 @@ mod tests {
             restore_wait: RestoreWait::default(),
             grammar_reasoning_mode: None,
             one_shot_mask: None,
+            fanout_leader: None,
         };
         (
             incoming,

@@ -303,6 +303,7 @@ pub struct LiveRequest {
     pub prompt_tokens: usize,
     pub grammar_constrained: bool,
     pub preserve_message_anchor: bool,
+    pub capture_prompt_endpoint: bool,
     pub error_code: Option<i64>,
     prompt_logprobs: bool,
     execution_limit: u64,
@@ -2297,6 +2298,18 @@ impl RequestScheduler {
         self.free_snapshots.len()
     }
 
+    pub fn snapshot_capacity(&self) -> usize {
+        self.limits.snapshots as usize
+    }
+
+    /// Require a GPU checkpoint capture at the request's prompt end even when
+    /// `checkpoint_extra_work_fraction` is zero, snapshot copy duration is not
+    /// yet measured, or an interior message anchor is preserved.
+    pub fn require_prompt_endpoint_checkpoint(&mut self, handle: RequestHandle) -> Result<()> {
+        self.request_mut(handle)?.capture_prompt_endpoint = true;
+        Ok(())
+    }
+
     /// Number of submitted frames awaiting completion across all modalities.
     pub fn outstanding_frames(&self) -> usize {
         self.submissions.len()
@@ -2943,6 +2956,7 @@ impl RequestScheduler {
             prompt_tokens: spec.prompt.len(),
             grammar_constrained: spec.grammar_constrained,
             preserve_message_anchor: spec.preserve_message_anchor,
+            capture_prompt_endpoint: false,
             prompt_logprobs: spec.prompt_logprobs,
             execution_limit: execution_limit as u64,
             error_code: None,

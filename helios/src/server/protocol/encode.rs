@@ -159,7 +159,7 @@ pub(crate) struct Encoder {
     tools: Vec<Tool>,
     tool_choice: ToolChoice,
     parallel_tool_calls: bool,
-    pub tool_limit_reached: bool,
+    tool_limit_reached: Vec<bool>,
     tool_grammars: std::collections::HashMap<String, crate::grammar::TextGrammar>,
     strict_validators: std::collections::HashMap<String, crate::grammar::TextGrammar>,
     pending_strict_calls: Vec<Option<(usize, String, Option<String>, String)>>,
@@ -225,7 +225,7 @@ impl Encoder {
             tools,
             tool_choice,
             parallel_tool_calls,
-            tool_limit_reached: false,
+            tool_limit_reached: vec![false; choices],
             tool_grammars: Default::default(),
             strict_validators: Default::default(),
             pending_strict_calls: vec![None; choices],
@@ -384,9 +384,19 @@ impl Encoder {
         }
         Frame::json(data)
     }
+    pub fn tool_limit_reached(&self, index: usize) -> bool {
+        self.tool_limit_reached[index]
+    }
+    #[cfg(test)]
+    pub(super) fn set_tool_limit_reached(&mut self, index: usize, reached: bool) {
+        self.tool_limit_reached[index] = reached;
+    }
+    pub fn start_choice(&self, index: usize) -> Frame {
+        self.chunk(index, json!({"role":"assistant","content":""}), Value::Null)
+    }
     pub fn start(&mut self) -> Vec<Frame> {
         match self.protocol {
-            Protocol::Chat => vec![self.chunk(0, json!({"role":"assistant","content":""}), Value::Null)],
+            Protocol::Chat => vec![self.start_choice(0)],
             Protocol::Completions => vec![],
             Protocol::Messages => {
                 let mut message = self.response();
@@ -610,7 +620,7 @@ impl Encoder {
         let mut frames = vec![];
         let mut content_logprobs = Vec::new();
         for event in events {
-            if self.tool_limit_reached {
+            if self.tool_limit_reached[index] {
                 break;
             }
             if matches!(self.tool_choice, ToolChoice::Named(_))
@@ -658,7 +668,7 @@ impl Encoder {
                     return Err("tool call began before the pending strict call ended".into());
                 }
                 if !self.parallel_tool_calls && self.outputs[index].has_tools() {
-                    self.tool_limit_reached = true;
+                    self.tool_limit_reached[index] = true;
                     break;
                 }
                 if let ToolChoice::Named(selected) = &self.tool_choice {
@@ -757,8 +767,9 @@ impl Encoder {
         stop: Option<String>,
     ) -> Result<Vec<Frame>> {
         let execution_error = cause == Termination::ExecutionError;
-        let cause = if self.tool_limit_reached { Termination::Cancelled } else { cause };
-        if execution_error || (!self.tool_limit_reached && cause == Termination::Cancelled) {
+        let tool_limit = self.tool_limit_reached[index];
+        let cause = if tool_limit { Termination::Cancelled } else { cause };
+        if execution_error || (!tool_limit && cause == Termination::Cancelled) {
             self.suppress_timings = true;
         }
         if let Some((_, name, _, _)) = self.pending_strict_calls[index].take()
@@ -766,7 +777,7 @@ impl Encoder {
         {
             return Err(format!("incomplete strict tool call {name:?} at end of generation").into());
         }
-        let stop = if self.tool_limit_reached { None } else { stop };
+        let stop = if tool_limit { None } else { stop };
         let mut frames = vec![];
         if self.protocol == Protocol::Chat {
             if drops_unfinished_call(cause) {
@@ -869,7 +880,7 @@ impl Encoder {
         Ok(frames)
     }
 
-    fn cached_tokens(&self) -> u64 {
+    pub(crate) fn cached_tokens(&self) -> u64 {
         // Prompt usage counts each input once even with n > 1. Use its first
         // choice's admission lookup, independent of completion order or reuse
         // by later siblings after that choice has published a checkpoint.
@@ -944,10 +955,21 @@ impl Encoder {
     pub fn response(&self) -> Value {
         match self.protocol {
             Protocol::Chat => {
-                let mut response = json!({"id":self.id,"object":"chat.completion","created":self.created,"model":self.model,"choices":[{"index":0,"message":self.chats[0].message(),"finish_reason":self.reasons[0]}],"usage":self.usage_value()});
-                if self.logprob_format.is_some() {
-                    response["choices"][0]["logprobs"] = crate::server::logprobs::chat(&self.logprob_entries[0]);
-                }
+                let choices: Vec<Value> = (0..self.chats.len())
+                    .map(|i| {
+                        let mut choice = json!({
+                            "index": i,
+                            "message": self.chats[i].message(),
+                            "finish_reason": self.reasons[i],
+                        });
+                        if self.logprob_format.is_some() {
+                            choice["logprobs"] =
+                                crate::server::logprobs::chat(&self.logprob_entries[i]);
+                        }
+                        choice
+                    })
+                    .collect();
+                let mut response = json!({"id":self.id,"object":"chat.completion","created":self.created,"model":self.model,"choices":choices,"usage":self.usage_value()});
                 if self.prompt_format.is_some() { response["prompt_logprobs"] = json!(self.prompt_values[0]); }
                 response
             }
