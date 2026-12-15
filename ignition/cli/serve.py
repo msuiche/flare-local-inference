@@ -224,6 +224,43 @@ def _parse_tp_sizes(raw: str | None) -> tuple[int, ...]:
     return tuple(sorted(sizes))
 
 
+def _child_tuning_gpus_arg(
+    tuning_gpus_arg: str | None,
+    tp_gpus_arg: str | None,
+    tp: int,
+    host: Host,
+    *,
+    compile_workers: int | None = None,
+) -> str | None:
+    """Derive a per-TP `--tuning-gpus` list from a unified multi-TP tuning GPU pool.
+
+    Preserves pool order with the child's serving GPUs first, truncates to complete
+    `tp`-sized replicas within any explicit `compile_workers` limit, and returns
+    `None` when at most one replica fits.
+    """
+    if tuning_gpus_arg is None:
+        return None
+    if tp <= 0:
+        raise UsageError(f"--tp values must be positive integers; got {tp}")
+    tuning_pool = planning.parse_gpus(tuning_gpus_arg)
+    available = {gpu.index for gpu in host.gpus}
+    if any(index not in available for index in tuning_pool):
+        raise UsageError("--tuning-gpus names a GPU outside the visible device list")
+    tp_gpus = tuple(range(tp)) if tp_gpus_arg is None else planning.parse_gpus(tp_gpus_arg)
+    if len(tp_gpus) != tp:
+        raise UsageError(f"--gpus {tp_gpus_arg!r} provides {len(tp_gpus)} GPU(s), expected {tp}")
+    tuning_set = set(tuning_pool)
+    if any(index not in tuning_set for index in tp_gpus):
+        raise UsageError("--tuning-gpus must include the serving GPUs")
+    tp_set = set(tp_gpus)
+    ordered = tp_gpus + tuple(index for index in tuning_pool if index not in tp_set)
+    max_ranks = len(ordered) if compile_workers is None else max(0, min(len(ordered), compile_workers))
+    usable = (max_ranks // tp) * tp
+    if usable <= tp:
+        return None
+    return ",".join(str(index) for index in ordered[:usable])
+
+
 def _format_binary_bytes(nbytes: int) -> str:
     if nbytes >= (1 << 30):
         return f"{nbytes / (1 << 30):.2f} GiB"
@@ -340,7 +377,7 @@ def _export_unified(
         )
 
     # Validate every surviving child deployment's GPU memory plan up front before running preparation.
-    planned_jobs: list[tuple[str, int | None, str | None, UnifiedExportPlanEntry]] = []
+    planned_jobs: list[tuple[str, int | None, str | None, str | None, UnifiedExportPlanEntry]] = []
     skipped_messages: list[str] = []
     with phase(progress, "Plan unified deployments") as stage:
         iter_tps: tuple[int | None, ...] = tp_sizes if tp_sizes else (None,)
@@ -357,6 +394,22 @@ def _export_unified(
             last_error: FlareError | None = None
             for entry in entries:
                 job_label = f"tp{tp}-{entry.label}" if (multi_tp and not entry.label.startswith(f"tp{tp}")) else entry.label
+                if multi_tp:
+                    assert tp is not None
+                    effective_params = (
+                        entry.parameters
+                        if entry.parameters is not None
+                        else getattr(getattr(model, "recipe", None), "parameters", None)
+                    )
+                    child_tuning_gpus_arg = _child_tuning_gpus_arg(
+                        args.tuning_gpus,
+                        tp_gpus_arg,
+                        tp,
+                        host,
+                        compile_workers=getattr(effective_params, "compile_workers", None),
+                    )
+                else:
+                    child_tuning_gpus_arg = args.tuning_gpus
                 try:
                     derive(
                         configuration,
@@ -364,7 +417,7 @@ def _export_unified(
                         host,
                         gpus=tp_gpus_arg,
                         parameters=entry.parameters,
-                        tuning_gpus=None if multi_tp else args.tuning_gpus,
+                        tuning_gpus=child_tuning_gpus_arg,
                         explicit_flags=explicit,
                         lcm_shards=child_lcm_shards,
                     )
@@ -374,7 +427,7 @@ def _export_unified(
                         last_error = error
                         continue
                     raise
-                planned_jobs.append((job_label, tp, tp_gpus_arg, entry))
+                planned_jobs.append((job_label, tp, tp_gpus_arg, child_tuning_gpus_arg, entry))
                 surviving += 1
             if surviving == 0:
                 if last_error is not None:
@@ -424,7 +477,7 @@ def _export_unified(
                 entry.label: entry for entry in _entries_for_tp(tp, work_dir / "shared")
             }
         child_dirs: list[Path] = []
-        for idx, (job_label, tp, tp_gpus_arg, planned_entry) in enumerate(planned_jobs):
+        for idx, (job_label, tp, tp_gpus_arg, child_tuning_gpus_arg, planned_entry) in enumerate(planned_jobs):
             live_entry = entries_by_tp.get(tp, {}).get(planned_entry.label, planned_entry)
             strip_flags = set(live_entry.strip_flags) | {
                 "--tp",
@@ -435,9 +488,11 @@ def _export_unified(
             extra_args = list(live_entry.extra_args)
             if tp is not None and tp_gpus_arg is not None:
                 strip_flags.add("--gpus")
+                extra_args.extend(["--gpus", tp_gpus_arg])
                 if multi_tp:
                     strip_flags.add("--tuning-gpus")
-                extra_args.extend(["--gpus", tp_gpus_arg])
+                    if child_tuning_gpus_arg is not None:
+                        extra_args.extend(["--tuning-gpus", child_tuning_gpus_arg])
             extra_args.extend(["--_lcm-shards", str(child_lcm_shards), "--_lcm-atom-dir", str(atom_dir)])
             child_dir = work_dir / f"{idx:02d}-{job_label}"
             child_argv = _rewrite_export_argv(

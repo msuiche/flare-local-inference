@@ -991,3 +991,435 @@ def test_relocate_weights_cli_rejects_empty_and_leading_slash_prefix(tmp_path):
                     prefix=bad_prefix,
                 )
             )
+
+
+def _fake_sm120_host(count: int, *, name: str = "RTX PRO 6000 Blackwell", free_gib: int = 90):
+    from ignition import planning
+    from ignition.cli.preparation import Host
+
+    return Host(
+        gpus=tuple(
+            planning.Gpu(i, name, f"GPU-{i:04d}", 96 << 30, free_gib << 30, (12, 0))
+            for i in range(count)
+        ),
+        restriction=None,
+    )
+
+
+def test_child_tuning_gpus_arg_derives_replicas_and_enforces_invariants():
+    from ignition.cli.serve import _child_tuning_gpus_arg
+    from ignition.errors import UsageError
+
+    host16 = _fake_sm120_host(16)
+    all16 = ",".join(str(i) for i in range(16))
+    first15 = ",".join(str(i) for i in range(15))
+
+    # Absent --tuning-gpus returns None without inspecting devices.
+    assert _child_tuning_gpus_arg(None, "0,1,2", 3, host16) is None
+
+    # 16-GPU pool across TP1, TP2, TP3, TP4.
+    assert _child_tuning_gpus_arg("0-15", "0", 1, host16) == all16
+    assert _child_tuning_gpus_arg("0-15", "0,1", 2, host16) == all16
+    assert _child_tuning_gpus_arg("0-15", "0,1,2", 3, host16) == first15
+    assert _child_tuning_gpus_arg("0-15", "0,1,2,3", 4, host16) == all16
+
+    # Non-zero serving GPUs are placed first while preserving remaining pool order.
+    assert _child_tuning_gpus_arg("0-15", "4,5,6", 3, host16) == "4,5,6,0,1,2,3,7,8,9,10,11,12,13,14"
+    assert _child_tuning_gpus_arg("0-15", "4,5,6,7", 4, host16) == "4,5,6,7,0,1,2,3,8,9,10,11,12,13,14,15"
+
+    # Small pool: TP2 gets 2 replicas; TP4 fits only 1 replica and cleanly drops --tuning-gpus.
+    host4 = _fake_sm120_host(4)
+    assert _child_tuning_gpus_arg("0-3", "0,1", 2, host4) == "0,1,2,3"
+    assert _child_tuning_gpus_arg("0-3", "0,1,2,3", 4, host4) is None
+    # Non-multiple pool with only one complete replica drops --tuning-gpus instead of erroring.
+    host5 = _fake_sm120_host(5)
+    assert _child_tuning_gpus_arg("0-4", "0,1,2", 3, host5) is None
+
+    # Explicit compile_workers caps complete replicas per child without hiding serving rank deficits.
+    assert _child_tuning_gpus_arg("0-15", "0,1", 2, host16, compile_workers=10) == "0,1,2,3,4,5,6,7,8,9"
+    assert _child_tuning_gpus_arg("0-15", "0,1,2", 3, host16, compile_workers=10) == "0,1,2,3,4,5,6,7,8"
+    assert _child_tuning_gpus_arg("0-15", "0,1,2,3", 4, host16, compile_workers=10) == "0,1,2,3,4,5,6,7"
+    assert _child_tuning_gpus_arg("0-7", "0,1", 2, _fake_sm120_host(8), compile_workers=6) == "0,1,2,3,4,5"
+    assert _child_tuning_gpus_arg("0-7", "0,1,2,3", 4, _fake_sm120_host(8), compile_workers=6) is None
+    assert _child_tuning_gpus_arg("0-7", "0,1,2,3", 4, _fake_sm120_host(8), compile_workers=3) is None
+
+    # Invalid GPU indices, missing serving GPUs, and malformed lists fail closed.
+    with pytest.raises(UsageError, match="outside the visible device list"):
+        _child_tuning_gpus_arg("0,1,2,3,16", "0,1,2,3", 4, host16)
+    with pytest.raises(UsageError, match="must include the serving GPUs"):
+        _child_tuning_gpus_arg("4,5,6,7", "0,1,2,3", 4, host16)
+    for bad in ("", "0,0,1,2", "bad"):
+        with pytest.raises(UsageError):
+            _child_tuning_gpus_arg(bad, "0,1", 2, host16)
+
+
+def test_export_unified_multi_tp_preserves_and_rewrites_tuning_gpus_through_real_derive(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from types import MappingProxyType
+    import ignition.cli.preparation as prep_mod
+    import ignition.cli.serve as serve_mod
+    import ignition.preparation.core_snapshot as core_snapshot_mod
+    from ignition.cli.config import Configuration
+    from ignition.declaration import Checkpoint, RankCosts, Recipe, SamplingDefaults
+    from ignition.errors import UsageError
+    from ignition.parameters import ParameterContext, RecipeParameters
+
+    base_params = RecipeParameters(max_concurrency=1, max_concurrency_limit=4, prefill_chunk=4096)
+    checkpoint = Checkpoint(
+        alias="multitp-demo",
+        repository="example/multitp-demo",
+        revision="ab12cd34" + "0" * 32,
+        architecture="DemoForCausalLM",
+        stored_bytes=4 << 30,
+        device_bytes=4 << 30,
+    )
+    recipe = Recipe(
+        name="multitp-demo",
+        served_model_name="multitp-demo",
+        checkpoints=(checkpoint,),
+        context=8192,
+        page_tokens=64,
+        parameters=base_params,
+        ranks=MappingProxyType({
+            tp: RankCosts(1 << 20, 1 << 16, 1 << 28) for tp in (1, 2, 3, 4)
+        }),
+        plain_ranks=MappingProxyType({}),
+        prepare=lambda *a, **kw: None,
+        usage=lambda prepared: (),
+        sampling_defaults=SamplingDefaults(temperature=1.0, top_p=1.0, top_k=-1),
+    )
+    model = SimpleNamespace(
+        recipe=recipe,
+        checkpoint=checkpoint,
+        cached=lambda hub: True,
+        directory=None,
+    )
+    cfg = Configuration(
+        tmp_path / "config.toml",
+        {
+            "paths": {
+                "hub_cache": str(tmp_path / "hub"),
+                "kernel_cache": str(tmp_path / "kernels"),
+                "core_cache": str(tmp_path / "cores"),
+            },
+        },
+        True,
+    )
+
+    monkeypatch.setattr(
+        serve_mod,
+        "_publisher",
+        lambda *a, **kw: SimpleNamespace(development=False, namespace="dev", native_request={}),
+    )
+    monkeypatch.setattr(
+        core_snapshot_mod,
+        "payload_assemble_lcm",
+        lambda child_dirs, combined_dir, **kw: SimpleNamespace(payloads=len(child_dirs)),
+    )
+    monkeypatch.setattr(
+        core_snapshot_mod,
+        "payload_convert_cache",
+        lambda combined_dir, cache, **kw: SimpleNamespace(entry_path=cache / "installed"),
+    )
+
+    real_derive = prep_mod.derive
+    derived_plans = []
+
+    def _spy_derive(*a, **kw):
+        plan = real_derive(*a, **kw)
+        derived_plans.append(plan)
+        return plan
+
+    monkeypatch.setattr(serve_mod, "derive", _spy_derive)
+
+    spawned_labels: list[str] = []
+
+    def _run(host, *, tp_sizes, gpus, tuning_gpus, raw_argv, params=base_params):
+        derived_plans.clear()
+        spawned_labels.clear()
+        seen_jobs: list[tuple[str, list[str]]] = []
+        monkeypatch.setattr(serve_mod.Host, "discover", classmethod(lambda cls: host))
+        args = SimpleNamespace(
+            ranks=1,
+            no_weights=False,
+            reuse_weights=False,
+            fail_on_divergence=False,
+            gpus=gpus,
+            tuning_gpus=tuning_gpus,
+            _raw_argv=list(raw_argv),
+            _option_arities={},
+        )
+        ctx = ParameterContext(recipe=recipe, checkpoint=checkpoint, root=params, defaults=base_params, command="export")
+
+        def _record(cmd, *, label):
+            spawned_labels.append(label)
+            seen_jobs.append((label, list(cmd)))
+
+        rc = serve_mod._export_unified(
+            args,
+            cfg,
+            model,
+            None,
+            cache=cfg.directory("core_cache"),
+            repository=None,
+            parameters=params,
+            context=ctx,
+            tp_sizes=tp_sizes,
+            runner=_record,
+        )
+        return rc, list(derived_plans), seen_jobs
+
+    def _flag_value(cmd: list[str], flag: str) -> str | None:
+        if flag not in cmd:
+            return None
+        return cmd[cmd.index(flag) + 1]
+
+    host16 = _fake_sm120_host(16)
+    all16 = ",".join(str(i) for i in range(16))
+    first15 = ",".join(str(i) for i in range(15))
+
+    # --tp 3,4 with 16 tuning GPUs: TP3 gets 15 GPUs (5 replicas), TP4 gets 16 GPUs (4 replicas).
+    rc, plans, jobs = _run(
+        host16,
+        tp_sizes=(3, 4),
+        gpus="0,1,2,3",
+        tuning_gpus="0-15",
+        raw_argv=["export", "multitp-demo", "--tp", "3,4", "--gpus", "0,1,2,3", "--tuning-gpus", "0-15"],
+    )
+    assert rc == 0
+    assert [tuple(g.index for g in p.tuning_gpus) for p in plans] == [tuple(range(15)), tuple(range(16))]
+    assert [(label, _flag_value(cmd, "--gpus"), _flag_value(cmd, "--tuning-gpus")) for label, cmd in jobs] == [
+        ("tp3", "0,1,2", first15),
+        ("tp4", "0,1,2,3", all16),
+    ]
+
+    # Omitting --gpus still derives per-TP serving prefixes (0..tp-1) and shards tuning GPUs.
+    rc, plans, jobs = _run(
+        host16,
+        tp_sizes=(3, 4),
+        gpus=None,
+        tuning_gpus="0-15",
+        raw_argv=["export", "multitp-demo", "--tp", "3,4", "--tuning-gpus", "0-15"],
+    )
+    assert rc == 0
+    assert [tuple(g.index for g in p.tuning_gpus) for p in plans] == [tuple(range(15)), tuple(range(16))]
+    assert [(label, _flag_value(cmd, "--gpus"), _flag_value(cmd, "--tuning-gpus")) for label, cmd in jobs] == [
+        ("tp3", "0,1,2", first15),
+        ("tp4", "0,1,2,3", all16),
+    ]
+
+    # Non-zero serving GPUs inside a range tuning pool are moved to the front so tuning_devices() passes.
+    rc, plans, jobs = _run(
+        host16,
+        tp_sizes=(3, 4),
+        gpus="4,5,6,7",
+        tuning_gpus="0-15",
+        raw_argv=["export", "multitp-demo", "--tp", "3,4", "--gpus", "4,5,6,7", "--tuning-gpus", "0-15"],
+    )
+    assert rc == 0
+    assert [tuple(g.index for g in p.tuning_gpus[: p.world_size]) for p in plans] == [(4, 5, 6), (4, 5, 6, 7)]
+    assert [len(p.tuning_gpus) for p in plans] == [15, 16]
+    assert [(label, _flag_value(cmd, "--gpus"), _flag_value(cmd, "--tuning-gpus")) for label, cmd in jobs] == [
+        ("tp3", "4,5,6", "4,5,6,0,1,2,3,7,8,9,10,11,12,13,14"),
+        ("tp4", "4,5,6,7", "4,5,6,7,0,1,2,3,8,9,10,11,12,13,14,15"),
+    ]
+
+    # --tp 1,2,3 with --tuning-gpus=0-15 (= form): TP1 gets 16, TP2 gets 16, TP3 gets 15.
+    rc, plans, jobs = _run(
+        host16,
+        tp_sizes=(1, 2, 3),
+        gpus="0,1,2",
+        tuning_gpus="0-15",
+        raw_argv=["export", "multitp-demo", "--tp=1,2,3", "--gpus=0,1,2", "--tuning-gpus=0-15"],
+    )
+    assert rc == 0
+    assert [len(p.tuning_gpus) for p in plans] == [16, 16, 15]
+    assert [(label, _flag_value(cmd, "--gpus"), _flag_value(cmd, "--tuning-gpus")) for label, cmd in jobs] == [
+        ("tp1", "0", all16),
+        ("tp2", "0,1", all16),
+        ("tp3", "0,1,2", first15),
+    ]
+    assert all(not tok.startswith("--tuning-gpus=") for _, cmd in jobs for tok in cmd)
+
+    # Small pool (4 GPUs) with --tp 2,4: TP2 gets 4 GPUs (2 replicas), TP4 cleanly omits --tuning-gpus.
+    host4 = _fake_sm120_host(4)
+    rc, plans, jobs = _run(
+        host4,
+        tp_sizes=(2, 4),
+        gpus="0,1,2,3",
+        tuning_gpus="0-3",
+        raw_argv=["export", "multitp-demo", "--tp", "2,4", "--gpus", "0,1,2,3", "--tuning-gpus", "0-3"],
+    )
+    assert rc == 0
+    assert [tuple(g.index for g in p.tuning_gpus) for p in plans] == [(0, 1, 2, 3), ()]
+    assert [(label, _flag_value(cmd, "--gpus"), _flag_value(cmd, "--tuning-gpus")) for label, cmd in jobs] == [
+        ("tp2", "0,1", "0,1,2,3"),
+        ("tp4", "0,1,2,3", None),
+    ]
+
+    # Explicit compile_workers clamps replicas per child so real tuning_devices() succeeds.
+    capped_params = replace(base_params, compile_workers=10)
+    rc, plans, jobs = _run(
+        host16,
+        tp_sizes=(2, 3, 4),
+        gpus="0,1,2,3",
+        tuning_gpus="0-15",
+        raw_argv=[
+            "export", "multitp-demo", "--tp", "2,3,4", "--gpus", "0,1,2,3",
+            "--tuning-gpus", "0-15", "--compile-workers", "10",
+        ],
+        params=capped_params,
+    )
+    assert rc == 0
+    assert [len(p.tuning_gpus) for p in plans] == [10, 9, 8]
+    assert [(label, _flag_value(cmd, "--tuning-gpus")) for label, cmd in jobs] == [
+        ("tp2", "0,1,2,3,4,5,6,7,8,9"),
+        ("tp3", "0,1,2,3,4,5,6,7,8"),
+        ("tp4", "0,1,2,3,4,5,6,7"),
+    ]
+
+    # compile_workers below serving TP size still fails planning before spawning children.
+    too_few_workers = replace(base_params, compile_workers=3)
+    with pytest.raises(UsageError, match="one process per local serving rank"):
+        _run(
+            _fake_sm120_host(8),
+            tp_sizes=(2, 4),
+            gpus="0,1,2,3",
+            tuning_gpus="0-7",
+            raw_argv=[
+                "export", "multitp-demo", "--tp", "2,4", "--gpus", "0,1,2,3",
+                "--tuning-gpus", "0-7", "--compile-workers", "3",
+            ],
+            params=too_few_workers,
+        )
+    assert spawned_labels == []
+
+    # Invalid --tuning-gpus or heterogeneous tuning replica fails up front before spawning children.
+    with pytest.raises(UsageError, match="outside the visible device list"):
+        _run(
+            host4,
+            tp_sizes=(2, 4),
+            gpus="0,1,2,3",
+            tuning_gpus="0,1,2,3,99",
+            raw_argv=["export", "multitp-demo", "--tp", "2,4", "--gpus", "0,1,2,3", "--tuning-gpus", "0,1,2,3,99"],
+        )
+    assert spawned_labels == []
+    with pytest.raises(UsageError, match="must include the serving GPUs"):
+        _run(
+            _fake_sm120_host(8),
+            tp_sizes=(2, 4),
+            gpus="0,1,2,3",
+            tuning_gpus="4,5,6,7",
+            raw_argv=["export", "multitp-demo", "--tp", "2,4", "--gpus", "0,1,2,3", "--tuning-gpus", "4,5,6,7"],
+        )
+    assert spawned_labels == []
+    mixed_host = replace(
+        _fake_sm120_host(8),
+        gpus=(*_fake_sm120_host(7).gpus, replace(_fake_sm120_host(8).gpus[7], name="RTX 5090")),
+    )
+    with pytest.raises(UsageError, match="match its corresponding serving GPU"):
+        _run(
+            mixed_host,
+            tp_sizes=(2, 4),
+            gpus="0,1,2,3",
+            tuning_gpus="0-7",
+            raw_argv=["export", "multitp-demo", "--tp", "2,4", "--gpus", "0,1,2,3", "--tuning-gpus", "0-7"],
+        )
+    assert spawned_labels == []
+
+
+def test_export_unified_single_tp_leaves_tuning_gpus_unchanged(tmp_path, monkeypatch):
+    from dataclasses import dataclass, replace
+    import ignition.cli.serve as serve_mod
+    import ignition.preparation.core_snapshot as core_snapshot_mod
+    from ignition.cli.config import Configuration
+    from ignition.parameters import ParameterContext, ParameterGroup, RecipeParameters
+
+    @dataclass(frozen=True)
+    class _VariantGroup(ParameterGroup):
+        enabled: bool = True
+
+        def unified_export_variants(self, context, *, kernel_cache, staging_dir=None):
+            if not self.enabled:
+                return None
+            return (
+                ("resident", replace(self, enabled=False), ("--enable",), ()),
+                ("offload", replace(self, enabled=True), ("--enable",), ("--enable",)),
+            )
+
+    @dataclass(frozen=True)
+    class _Params(RecipeParameters):
+        variant: _VariantGroup = _VariantGroup()
+
+    cfg = Configuration(
+        tmp_path / "config.toml",
+        {
+            "paths": {
+                "hub_cache": str(tmp_path / "hub"),
+                "kernel_cache": str(tmp_path / "kernels"),
+                "core_cache": str(tmp_path / "cores"),
+            },
+        },
+        True,
+    )
+    monkeypatch.setattr(serve_mod.Host, "discover", classmethod(lambda cls: _fake_sm120_host(4)))
+    monkeypatch.setattr(
+        serve_mod,
+        "_publisher",
+        lambda *a, **kw: SimpleNamespace(development=False, namespace="dev", native_request={}),
+    )
+    monkeypatch.setattr(
+        core_snapshot_mod,
+        "payload_assemble_lcm",
+        lambda child_dirs, combined_dir, **kw: SimpleNamespace(payloads=len(child_dirs)),
+    )
+    monkeypatch.setattr(
+        core_snapshot_mod,
+        "payload_convert_cache",
+        lambda combined_dir, cache, **kw: SimpleNamespace(entry_path=cache / "installed"),
+    )
+
+    seen_derive_tuning: list[str | None] = []
+    monkeypatch.setattr(
+        serve_mod,
+        "derive",
+        lambda *a, tuning_gpus=None, **kw: (seen_derive_tuning.append(tuning_gpus), SimpleNamespace())[1],
+    )
+
+    params = _Params()
+    ctx = ParameterContext(root=params, defaults=params, command="export")
+    model = SimpleNamespace(cached=lambda hub: True, directory=None)
+
+    for tp_sizes, raw_argv in (
+        ((), ["export", "demo", "--gpus", "0,1", "--tuning-gpus", "0-3", "--enable"]),
+        ((2,), ["export", "demo", "--tp", "2", "--gpus", "0,1", "--tuning-gpus", "0-3", "--enable"]),
+    ):
+        seen_derive_tuning.clear()
+        seen_cmds: list[list[str]] = []
+        args = SimpleNamespace(
+            ranks=1,
+            no_weights=False,
+            reuse_weights=False,
+            fail_on_divergence=False,
+            gpus="0,1",
+            tuning_gpus="0-3",
+            _raw_argv=raw_argv,
+            _option_arities={"--enable": OptionArity(0, 0)},
+        )
+        rc = serve_mod._export_unified(
+            args,
+            cfg,
+            model,
+            None,
+            cache=cfg.directory("core_cache"),
+            repository=None,
+            parameters=params,
+            context=ctx,
+            tp_sizes=tp_sizes,
+            runner=lambda cmd, *, label: seen_cmds.append(list(cmd)),
+        )
+        assert rc == 0
+        assert seen_derive_tuning == ["0-3", "0-3"]
+        assert len(seen_cmds) == 2
+        for cmd in seen_cmds:
+            assert cmd[cmd.index("--tuning-gpus") + 1] == "0-3"

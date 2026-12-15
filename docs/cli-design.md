@@ -137,7 +137,11 @@ errors, and resolved values serialize into `PreparationManifest`.
 - **Unified multi-TP export (`--tp`, `--fail-on-divergence`, `export` only).**
   `--tp N[,N...]` exports comma-separated tensor-parallel sizes into one signed
   core sharing canonical LCM weight shards (defaulting to a single deployment
-  sized by `--gpus`). `--fail-on-divergence` fails export if any shared or
+  sized by `--gpus`). When `--tuning-gpus` is also supplied across multiple
+  `--tp` sizes, each child deployment places its serving GPUs first, truncates
+  the remaining pool to complete `tp`-sized replicas within any explicit
+  `--compile-workers` limit, and omits `--tuning-gpus` when at most one replica
+  fits. `--fail-on-divergence` fails export if any shared or
   partitioned view produces distinct SHA-256 bytes across deployments instead
   of routing diverged views per-TP.
 - **Speculative catalogs.** Complete programs are identified by `(B, D, W, P)`
