@@ -687,11 +687,14 @@ and [Orbit](orbit.md).
 `~/.cache/flare/packages` when `cores` is absent): `select MODEL@VERSION`
 atomically sets the default ref for a published entry; `remove MODEL@VERSION
 [--clear-default]` refuses leased entries and refuses the default without
-`--clear-default` (never silently selects another).
+`--clear-default` (never silently selects another); removing the last version
+removes the model's empty directory.
 
 - `gc [--prune] [--downloads [--cache-dir PATH]] [--json]` removes abandoned
-  staging trees, unreferenced payload blobs, and unreferenced `blobs/legacy/`
-  containers without touching published entries, refs, or leases. `--prune`
+  staging trees, empty model directories, unreferenced payload blobs, and
+  unreferenced `blobs/legacy/` containers without touching published entries,
+  refs, or leases; empty model directories are reported as
+  `empty_model_directories` in `--json`. `--prune`
   deletes superseded entries per `(model, build)` matching
   `<platform>-tp<N>[+tp<M>...]-<YYYYMMDDHHMM>[-<ordinal>]`, retaining the most
   recent readable entry while preserving defaults, leased entries, and

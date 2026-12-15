@@ -318,11 +318,8 @@ fn select_changes_default_and_remove_requires_clear_default() {
     let listing = flare(&["models", "list", "--json", "--core-cache", cache]);
     let listing: serde_json::Value = serde_json::from_slice(&listing.stdout).unwrap();
     assert!(
-        listing["models"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|model| model["versions"].as_array().unwrap().is_empty())
+        listing["models"].as_array().unwrap().is_empty(),
+        "{listing}"
     );
     let _ = scratch;
 }
@@ -528,6 +525,63 @@ fn gc_reports_removing_transient_downloads_even_when_nothing_else_is_removed() {
         assert!(!text.contains("Nothing to reclaim."), "{text}");
     }
     assert!(gc().contains("Nothing to reclaim."));
+}
+
+#[test]
+fn gc_removes_empty_model_directories() {
+    let scratch = tempfile::tempdir().unwrap();
+    let fixture = install(scratch.path(), 1, b"weights", "one");
+    let ghost = fixture.cache.join("models").join("ghost");
+    std::fs::create_dir_all(&ghost).unwrap();
+
+    let listing = flare(&[
+        "models",
+        "list",
+        "--json",
+        "--core-cache",
+        fixture.cache.to_str().unwrap(),
+    ]);
+    assert!(listing.status.success(), "{listing:?}");
+    let listing: serde_json::Value = serde_json::from_slice(&listing.stdout).unwrap();
+    assert_eq!(
+        listing["models"].as_array().unwrap().len(),
+        1,
+        "{listing}"
+    );
+
+    let output = flare(&[
+        "models",
+        "gc",
+        "--json",
+        "--core-cache",
+        fixture.cache.to_str().unwrap(),
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["empty_model_directories"], 1, "{report}");
+    assert!(!ghost.exists());
+    let _ = scratch;
+}
+
+#[test]
+fn gc_plain_reports_empty_model_directories() {
+    let scratch = tempfile::tempdir().unwrap();
+    let fixture = install(scratch.path(), 1, b"weights", "one");
+    let ghost = fixture.cache.join("models").join("ghost");
+    std::fs::create_dir_all(&ghost).unwrap();
+
+    let output = flare(&[
+        "models",
+        "gc",
+        "--plain",
+        "--core-cache",
+        fixture.cache.to_str().unwrap(),
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("Empty model directories"), "{text}");
+    assert!(!text.contains("Nothing to reclaim."), "{text}");
+    let _ = scratch;
 }
 
 #[test]

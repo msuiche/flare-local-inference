@@ -550,6 +550,7 @@ fn collect(root: &Root, gc: CacheGc, plain: bool) -> Result<(), Box<dyn std::err
     if gc.json {
         let mut document = serde_json::json!({
             "staging_trees": collected.staging,
+            "empty_model_directories": collected.empty_models,
             "payload_objects": collected.objects,
             "legacy_containers": collected.legacy,
             "preserved_transport_trees": collected.preserved_transport,
@@ -576,6 +577,10 @@ fn collect(root: &Root, gc: CacheGc, plain: bool) -> Result<(), Box<dyn std::err
             "Temporary directories",
             &thousands(collected.staging as u64),
         );
+        output.row(
+            "Empty model directories",
+            &thousands(collected.empty_models as u64),
+        );
         output.row("Model files", &thousands(collected.objects as u64));
         output.row("Legacy model files", &thousands(collected.legacy as u64));
         if collected.preserved_transport > 0 && !gc.downloads {
@@ -596,6 +601,7 @@ fn collect(root: &Root, gc: CacheGc, plain: bool) -> Result<(), Box<dyn std::err
             render_reclaimed(reclaimed, &mut output);
         }
         if collected.staging == 0
+            && collected.empty_models == 0
             && collected.objects == 0
             && collected.legacy == 0
             && pruned.as_ref().is_none_or(|pruned| pruned.removed.is_empty())
