@@ -203,7 +203,7 @@ async fn serve_socket(state: Arc<HttpState>, mut socket: WebSocket, local_max_by
                     &mut shutdown,
                     &mut local_cache,
                     local_max_bytes,
-                    text.as_bytes(),
+                    text.into(),
                 )
                 .await
                 {
@@ -241,9 +241,9 @@ async fn handle_text_frame(
     shutdown: &mut watch::Receiver<bool>,
     local_cache: &mut Option<Arc<CachedResponse>>,
     local_max_bytes: usize,
-    raw_bytes: &[u8],
+    raw_bytes: axum::body::Bytes,
 ) -> bool {
-    let parsed: Value = match serde_json::from_slice(raw_bytes) {
+    let parsed: Value = match serde_json::from_slice(&raw_bytes) {
         Ok(value) => value,
         Err(error) => {
             return send_ws_error(
@@ -325,7 +325,7 @@ async fn handle_text_frame(
         state.clone(),
         Protocol::Responses,
         http::StartMode::WebSocket,
-        raw_bytes.to_vec(),
+        raw_bytes,
         "identity".into(),
         ingress,
         local_cache.clone(),

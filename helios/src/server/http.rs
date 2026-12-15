@@ -8,7 +8,7 @@ use super::protocol::{Encoder, Frame, PromptUsage, Protocol};
 use super::websocket::CachedResponse;
 use super::*;
 use futures_util::{Stream, StreamExt};
-use std::{io::Read, pin::Pin, task::Poll};
+use std::{borrow::Cow, io::Read, pin::Pin, task::Poll};
 
 pub(super) fn error(
     protocol: Protocol,
@@ -78,30 +78,36 @@ fn rejection_details(state: &HttpState, failure: Error) -> (StatusCode, String) 
     };
     (status(&failure), message)
 }
-fn decode_json_body(
-    bytes: &[u8],
-    encoding: &str,
-    limit: usize,
-) -> std::result::Result<(Value, Vec<u8>), (StatusCode, String)> {
+type DecodedJsonBody<'a> = std::result::Result<(Value, Cow<'a, [u8]>), (StatusCode, String)>;
+
+fn decode_json_body<'a>(bytes: &'a [u8], encoding: &str, limit: usize) -> DecodedJsonBody<'a> {
     let invalid = |e: std::io::Error| {
         (
             StatusCode::BAD_REQUEST,
             format!("invalid compressed request: {e}"),
         )
     };
-    let reader: Box<dyn Read + '_> = match encoding {
-        name if name.is_empty() || name.eq_ignore_ascii_case("identity") => Box::new(bytes),
+    let too_large = || {
+        (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "decoded request exceeds body limit".into(),
+        )
+    };
+    let reader: Option<Box<dyn Read + '_>> = match encoding {
+        name if name.is_empty() || name.eq_ignore_ascii_case("identity") => None,
         name if name.eq_ignore_ascii_case("gzip") => {
-            Box::new(flate2::read::MultiGzDecoder::new(bytes))
+            Some(Box::new(flate2::read::MultiGzDecoder::new(bytes)))
         }
         name if name.eq_ignore_ascii_case("deflate") => {
-            Box::new(flate2::read::ZlibDecoder::new(bytes))
+            Some(Box::new(flate2::read::ZlibDecoder::new(bytes)))
         }
-        name if name.eq_ignore_ascii_case("br") => Box::new(brotli::Decompressor::new(bytes, 4096)),
+        name if name.eq_ignore_ascii_case("br") => {
+            Some(Box::new(brotli::Decompressor::new(bytes, 4096)))
+        }
         name if name.eq_ignore_ascii_case("zstd") => {
             let mut reader = zstd::stream::read::Decoder::new(bytes).map_err(invalid)?;
             reader.window_log_max(25).map_err(invalid)?;
-            Box::new(reader)
+            Some(Box::new(reader))
         }
         _ => {
             return Err((
@@ -110,17 +116,25 @@ fn decode_json_body(
             ));
         }
     };
-    let mut decoded = Vec::new();
-    reader
-        .take(limit as u64 + 1)
-        .read_to_end(&mut decoded)
-        .map_err(invalid)?;
-    if decoded.len() > limit {
-        return Err((
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "decoded request exceeds body limit".into(),
-        ));
-    }
+    let decoded = match reader {
+        None => {
+            if bytes.len() > limit {
+                return Err(too_large());
+            }
+            Cow::Borrowed(bytes)
+        }
+        Some(reader) => {
+            let mut buf = Vec::with_capacity(bytes.len().min(limit));
+            reader
+                .take((limit as u64).saturating_add(1))
+                .read_to_end(&mut buf)
+                .map_err(invalid)?;
+            if buf.len() > limit {
+                return Err(too_large());
+            }
+            Cow::Owned(buf)
+        }
+    };
     let body = serde_json::from_slice(&decoded).map_err(|e| {
         (
             StatusCode::BAD_REQUEST,
@@ -284,7 +298,7 @@ pub(super) async fn start_generation(
     state: Arc<HttpState>,
     protocol: Protocol,
     mode: StartMode,
-    bytes: Vec<u8>,
+    bytes: axum::body::Bytes,
     encoding: String,
     ingress: Arc<OwnedSemaphorePermit>,
     ws_local_cache: Option<Arc<CachedResponse>>,
@@ -1001,7 +1015,7 @@ pub(super) async fn generate(
     )
     .await
     {
-        Ok(Ok(bytes)) => bytes.to_vec(),
+        Ok(Ok(bytes)) => bytes,
         Ok(Err(e)) => return error(protocol, StatusCode::PAYLOAD_TOO_LARGE, e),
         Err(_) => {
             return error(
@@ -1154,6 +1168,36 @@ mod tests {
         assert_eq!(
             decode_body(b"{", "identity", 100).unwrap_err().0,
             StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[test]
+    fn identity_decode_json_body_is_zero_copy_and_preserves_limits() {
+        let body = br#"{"input":"zero-copy-payload"}"#;
+        for encoding in ["", "identity", "Identity"] {
+            let (parsed, decoded) = decode_json_body(body, encoding, body.len()).unwrap();
+            assert_eq!(parsed, json!({"input":"zero-copy-payload"}));
+            assert!(matches!(decoded, Cow::Borrowed(_)));
+            assert_eq!(decoded.as_ptr(), body.as_ptr());
+            assert_eq!(
+                decode_json_body(body, encoding, body.len() - 1)
+                    .unwrap_err()
+                    .0,
+                StatusCode::PAYLOAD_TOO_LARGE
+            );
+        }
+
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gzip.write_all(body).unwrap();
+        let gzipped = gzip.finish().unwrap();
+        let (parsed, decoded) = decode_json_body(&gzipped, "gzip", body.len()).unwrap();
+        assert_eq!(parsed, json!({"input":"zero-copy-payload"}));
+        assert!(matches!(decoded, Cow::Owned(_)));
+        assert_eq!(
+            decode_json_body(&gzipped, "gzip", body.len() - 1)
+                .unwrap_err()
+                .0,
+            StatusCode::PAYLOAD_TOO_LARGE
         );
     }
 
