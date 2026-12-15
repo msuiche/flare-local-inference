@@ -655,6 +655,15 @@ empty summary; opaque encrypted-only histories are rejected. Plaintext
   order into the prefix root so distinct values never share checkpoints (cores
   without declared core parameters hash only domain tag and core identity;
   tracked items in [TODO.txt](TODO.txt)).
+- **Prefix-cache namespace isolation (`cache_salt`).** Optional top-level
+  `cache_salt` accepts a UTF-8 string across Chat, Completions, Messages, and
+  Responses requests (HTTP 400 on non-string; `null` and `""` normalize to
+  absent). A non-empty value mixes a domain-separated tag and length-prefixed
+  salt bytes into the prefix-cache root digest and intra-batch fan-out
+  identity so requests with distinct salts never share GPU checkpoints,
+  host-store lookups ([prefix-cache offload](prefix-cache-offload.md)), or
+  fan-out prefill leaders, while unsalted, `null`, and empty-string requests
+  retain the exact unsalted root digest.
 - **Grammars & stops.** JSON Schema (`response_format`, `text.format`,
   `output_config.format`) and Lark `grammar` constrain final answers while
   permitting reasoning and tool calls (conversational JSON injects schema +

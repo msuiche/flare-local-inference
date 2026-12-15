@@ -42,6 +42,14 @@ impl PrefixHistory {
         identity: [u8; 32],
         parameters: impl IntoIterator<Item = (&'a str, f32)>,
     ) -> Self {
+        Self::with_core_parameters_and_salt(identity, parameters, None)
+    }
+
+    pub fn with_core_parameters_and_salt<'a>(
+        identity: [u8; 32],
+        parameters: impl IntoIterator<Item = (&'a str, f32)>,
+        cache_salt: Option<&str>,
+    ) -> Self {
         let mut hash = Blake2b::<U16>::new();
         hash.update(b"flare-prefix-root-v1\0");
         hash.update(identity);
@@ -50,6 +58,11 @@ impl PrefixHistory {
             hash.update((name.len() as u64).to_le_bytes());
             hash.update(name.as_bytes());
             hash.update(value.to_bits().to_le_bytes());
+        }
+        if let Some(salt) = cache_salt.filter(|s| !s.is_empty()) {
+            hash.update(b"flare-prefix-salt-v1\0");
+            hash.update((salt.len() as u64).to_le_bytes());
+            hash.update(salt.as_bytes());
         }
         Self {
             identity,
@@ -180,5 +193,48 @@ impl flare_selene::History for PrefixHistory {
 
     fn aligned_boundaries(&self) -> &[PrefixKey] {
         PrefixHistory::aligned_boundaries(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefix_history_cache_salt_isolates_root_and_blocks() {
+        let identity = [7u8; 32];
+        let tokens: Vec<u32> = (1..=(HASH_BLOCK_TOKENS as u32 * 2)).collect();
+
+        let mut unsalted = PrefixHistory::with_core_parameters(identity, []);
+        unsalted.append(&tokens, &[]).unwrap();
+
+        let mut none_salt = PrefixHistory::with_core_parameters_and_salt(identity, [], None);
+        none_salt.append(&tokens, &[]).unwrap();
+
+        let mut empty_salt = PrefixHistory::with_core_parameters_and_salt(identity, [], Some(""));
+        empty_salt.append(&tokens, &[]).unwrap();
+
+        let mut salt_a1 = PrefixHistory::with_core_parameters_and_salt(identity, [], Some("cold-1"));
+        salt_a1.append(&tokens, &[]).unwrap();
+
+        let mut salt_a2 = PrefixHistory::with_core_parameters_and_salt(identity, [], Some("cold-1"));
+        salt_a2.append(&tokens, &[]).unwrap();
+
+        let mut salt_b = PrefixHistory::with_core_parameters_and_salt(identity, [], Some("cold-2"));
+        salt_b.append(&tokens, &[]).unwrap();
+
+        assert_eq!(unsalted.aligned_boundaries(), none_salt.aligned_boundaries());
+        assert_eq!(unsalted.aligned_boundaries(), empty_salt.aligned_boundaries());
+        assert_eq!(salt_a1.aligned_boundaries(), salt_a2.aligned_boundaries());
+        assert_ne!(unsalted.aligned_boundaries()[0], salt_a1.aligned_boundaries()[0]);
+        assert_ne!(salt_a1.aligned_boundaries()[0], salt_b.aligned_boundaries()[0]);
+        assert_ne!(
+            salt_a1.key_at(HASH_BLOCK_TOKENS as u64),
+            salt_b.key_at(HASH_BLOCK_TOKENS as u64)
+        );
+        assert_ne!(
+            unsalted.key_at(HASH_BLOCK_TOKENS as u64),
+            salt_a1.key_at(HASH_BLOCK_TOKENS as u64)
+        );
     }
 }

@@ -600,6 +600,7 @@ fn prepare_inference_inner(
             grammar_reasoning,
             tml_guard,
             ignore_eos,
+            cache_salt: opts.cache_salt.clone(),
             logprobs: opts.logprobs.is_some(),
             logprob_token_ids: opts
                 .logprobs

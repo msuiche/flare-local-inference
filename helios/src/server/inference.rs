@@ -160,6 +160,7 @@ pub struct Options {
     pub token_stops: Vec<Vec<u32>>,
     pub constraint: Option<Constraint>,
     pub ignore_eos: bool,
+    pub cache_salt: Option<String>,
     pub template: Map<String, Value>,
 }
 #[derive(Clone, Debug, PartialEq)]

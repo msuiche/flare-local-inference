@@ -238,6 +238,7 @@ impl Fixture {
             prompt_logprobs: false,
             preserve_message_anchor: false,
             ignore_eos: false,
+            cache_salt: None,
             grammar: None,
             grammar_reasoning: None,
             tml_guard: None,
@@ -16398,6 +16399,7 @@ fn device_tiering_skips_failed_admissions_active_requests_and_short_replies() {
             invalid_spec,
             &Default::default(),
             None,
+            None,
             Some(&mut migrate),
         )
         .is_err()
@@ -16422,6 +16424,7 @@ fn device_tiering_skips_failed_admissions_active_requests_and_short_replies() {
         &mut worker.scheduler,
         short_hit_spec,
         &Default::default(),
+        None,
         None,
         Some(&mut migrate),
     )
@@ -16449,6 +16452,7 @@ fn device_tiering_skips_failed_admissions_active_requests_and_short_replies() {
         concurrent_spec.clone(),
         &Default::default(),
         None,
+        None,
         Some(&mut migrate),
     )
     .unwrap();
@@ -16465,6 +16469,7 @@ fn device_tiering_skips_failed_admissions_active_requests_and_short_replies() {
         &mut worker.scheduler,
         concurrent_spec,
         &Default::default(),
+        None,
         None,
         Some(&mut migrate),
     )
@@ -16628,6 +16633,7 @@ fn device_tiering_with_host_store_accounts_for_inbound_pages_and_promotes_prefix
             prefill_spans: &[],
             conditioned_images: &[],
             core_parameters: &Default::default(),
+            cache_salt: None,
             pool_lookup: None,
             queued_plan: None,
             plan_refreshed: false,
@@ -20024,4 +20030,184 @@ fn prepare_request_rejects_multi_choice_chat() {
 
 fn w_reused(worker: &Worker<'_>, handle: RequestHandle) -> u64 {
     worker.scheduler.request(handle).unwrap().reused_prompt_tokens()
+}
+
+#[test]
+fn cache_salt_isolates_fanout_gpu_and_host_store_prefix_reuse() {
+    use crate::server::protocol::{Protocol, decode};
+    use serde_json::json;
+
+    // 1. Protocol decode parses cache_salt across all four generation protocols,
+    //    normalizing "" and null to None and rejecting non-string values.
+    let cases = [
+        (Protocol::Completions, json!({"prompt": "ab", "max_tokens": 2})),
+        (Protocol::Chat, json!({"messages": [{"role": "user", "content": "ab"}], "max_tokens": 2})),
+        (Protocol::Messages, json!({"messages": [{"role": "user", "content": "ab"}], "max_tokens": 2})),
+        (Protocol::Responses, json!({"input": "ab", "max_output_tokens": 2})),
+    ];
+    for (protocol, base) in cases {
+        let mut with_salt = base.clone();
+        with_salt["cache_salt"] = json!("cold-run-1");
+        let decoded = decode(protocol, with_salt, false).unwrap();
+        assert_eq!(
+            decoded.request.options.cache_salt.as_deref(),
+            Some("cold-run-1"),
+            "{protocol:?}"
+        );
+
+        for absent in [json!(""), json!(null)] {
+            let mut body = base.clone();
+            body["cache_salt"] = absent;
+            let decoded = decode(protocol, body, false).unwrap();
+            assert_eq!(decoded.request.options.cache_salt, None, "{protocol:?}");
+        }
+
+        let mut bad = base.clone();
+        bad["cache_salt"] = json!(42);
+        assert!(decode(protocol, bad, false).is_err(), "{protocol:?}");
+    }
+
+    // 2. group_fanout_batch separates identical prompts with distinct cache_salt values
+    //    while matching identical salts and normalizing Some("") to None.
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 16;
+    fixture.config.limits.snapshots = 4;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let tokens = vec![1u32; 32];
+    let (mut s_a1, _g1) = fixture.incoming(tokens.clone(), 2);
+    let (mut s_a2, _g2) = fixture.incoming(tokens.clone(), 2);
+    let (mut s_b, _g3) = fixture.incoming(tokens.clone(), 2);
+    let (mut s_none, _g4) = fixture.incoming(tokens.clone(), 2);
+    let (mut s_empty, _g5) = fixture.incoming(tokens.clone(), 2);
+    s_a1.prompt.cache_salt = Some("salt-a".into());
+    s_a2.prompt.cache_salt = Some("salt-a".into());
+    s_b.prompt.cache_salt = Some("salt-b".into());
+    s_none.prompt.cache_salt = None;
+    s_empty.prompt.cache_salt = Some(String::new());
+    let mut batch = vec![s_a1, s_a2, s_b, s_none, s_empty];
+    worker.group_fanout_batch(&mut batch);
+    assert!(batch[0].fanout_leader.is_some());
+    assert!(batch[1].is_group_follower());
+    assert!(batch[2].fanout_leader.is_none() && !batch[2].is_group_follower());
+    assert!(batch[3].fanout_leader.is_some());
+    assert!(batch[4].is_group_follower());
+
+    // 3. GPU prefix cache reuse matches same salt and misses different or absent salt.
+    let page_tokens = fixture.config.contract.cache.page_tokens as usize;
+    let spec_publish = RequestSpec {
+        prompt: vec![1u32; page_tokens],
+        message_boundaries: vec![],
+        conditioning: vec![],
+        max_new_tokens: 1,
+        grammar_constrained: false,
+        prompt_logprobs: false,
+        growable_output: false,
+        preserve_message_anchor: false,
+    };
+    let h1 = admit_with_checkpoint_accounting(
+        &mut worker.scheduler,
+        spec_publish,
+        &Default::default(),
+        Some("salt-a"),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(w_reused(&worker, h1), 0);
+    let init = worker.scheduler.plan().unwrap();
+    worker.scheduler.commit(&init, Fence(1)).unwrap();
+    worker
+        .scheduler
+        .complete(
+            Fence(1),
+            &completion(&worker, &init, 1, None).records,
+            Default::default(),
+        )
+        .unwrap();
+    let prefill = worker.scheduler.plan().unwrap();
+    worker.scheduler.commit(&prefill, Fence(2)).unwrap();
+    for out in worker
+        .scheduler
+        .complete(
+            Fence(2),
+            &completion(&worker, &prefill, 2, Some(2)).records,
+            Default::default(),
+        )
+        .unwrap()
+    {
+        worker.scheduler.published_output(out.request, Fence(2)).unwrap();
+    }
+    let snap = worker.scheduler.plan().unwrap();
+    worker.scheduler.commit(&snap, Fence(3)).unwrap();
+    worker
+        .scheduler
+        .complete(
+            Fence(3),
+            &completion(&worker, &snap, 3, None).records,
+            Default::default(),
+        )
+        .unwrap();
+    assert!(worker.scheduler.finish(h1).unwrap().is_some());
+
+    let probe = RequestSpec {
+        prompt: vec![1u32; page_tokens + 1],
+        message_boundaries: vec![],
+        conditioning: vec![],
+        max_new_tokens: 2,
+        grammar_constrained: false,
+        prompt_logprobs: false,
+        growable_output: false,
+        preserve_message_anchor: false,
+    };
+    let plan_same = worker
+        .scheduler
+        .plan_admission_with_core_parameters_and_salt(&probe, &Default::default(), Some("salt-a"))
+        .unwrap();
+    assert_eq!(plan_same.resident_tokens(), page_tokens as u64);
+    let plan_other = worker
+        .scheduler
+        .plan_admission_with_core_parameters_and_salt(&probe, &Default::default(), Some("salt-b"))
+        .unwrap();
+    assert_eq!(plan_other.resident_tokens(), 0);
+    let plan_unsalted = worker
+        .scheduler
+        .plan_admission_with_core_parameters_and_salt(&probe, &Default::default(), None)
+        .unwrap();
+    assert_eq!(plan_unsalted.resident_tokens(), 0);
+
+    // 4. MemoryStore host-store publication and lookup stay isolated per cache_salt.
+    let store_fixture = Fixture::new();
+    let (store_tx, store_rx) = mpsc::channel();
+    let mut store_worker = prompt_capture_worker(&store_fixture, store_rx);
+    store_worker.attach_store(Some(Box::new(two_prompt_store(
+        store_fixture.config.identity,
+    ))));
+    let (mut salted_in, _salted_gen) = store_fixture.incoming(vec![7u32; 64], 2);
+    salted_in.prompt.cache_salt = Some("tenant-a".into());
+    store_tx.send(WorkerMessage::Text(vec![salted_in])).unwrap();
+    assert_eq!(store_worker.admit().unwrap(), ControlFlow::Continue(true));
+    advance(&mut store_worker, GraphKind::Init, 1, None);
+    advance(&mut store_worker, GraphKind::Prefill, 2, Some(1));
+    advance(&mut store_worker, GraphKind::Snapshot, 3, None);
+    assert!(store_worker.service_store().unwrap());
+    assert!(store_worker.service_store().unwrap());
+
+    let lookup_hit = |worker: &mut Worker<'_>, salt: Option<&str>| {
+        let mut history = crate::cache::PrefixHistory::with_core_parameters_and_salt(
+            store_fixture.config.identity,
+            [],
+            salt,
+        );
+        history.append(&[7u32; 64], &[]).unwrap();
+        worker
+            .store
+            .as_mut()
+            .unwrap()
+            .lookup(&history, 0, 65)
+            .is_some_and(|hit| Some(hit.key) == history.key_at(64))
+    };
+    assert!(lookup_hit(&mut store_worker, Some("tenant-a")));
+    assert!(!lookup_hit(&mut store_worker, Some("tenant-b")));
+    assert!(!lookup_hit(&mut store_worker, None));
 }

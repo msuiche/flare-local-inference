@@ -588,6 +588,14 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
             .extend(ids.into_iter().map(|id| vec![id]));
     }
     options.ignore_eos = flag(body, "ignore_eos", false)?;
+    if let Some(salt) = body.get("cache_salt").filter(|v| !v.is_null()) {
+        let salt = salt
+            .as_str()
+            .ok_or("cache_salt must be a string")?;
+        if !salt.is_empty() {
+            options.cache_salt = Some(salt.to_owned());
+        }
+    }
     let (has_format, text_format) = if protocol == Protocol::Responses {
         if let Some((constraint, echoed)) = responses_text_format(body)? {
             options.constraint = constraint;

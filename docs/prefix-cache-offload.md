@@ -251,7 +251,10 @@ complete page chain, tail count, bucket digest, and row slot.
 
 Each store owns a single-writer, lock-free tree index
 (`selene/src/shared/index.rs`) keyed by exact-endpoint `PrefixKey`, indexed by a
-bucket map on aligned 64-token boundaries. Lookup walks boundaries from the
+bucket map on aligned 64-token boundaries. Because `PrefixHistory` mixes any
+non-empty request `cache_salt` into its root digest (`helios/src/cache/hash.rs`),
+host-store publications and lookups remain isolated per salt namespace while
+unsalted requests keep the exact unsalted key chain. Lookup walks boundaries from the
 request's `PrefixHistory` down to the block containing the deepest ready GPU
 checkpoint (`a`), probing buckets for row-bearing nodes with `c > a` and
 `history.key_at(c)` matching the node key. A candidate is feasible when walking

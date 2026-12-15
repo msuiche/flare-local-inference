@@ -2674,6 +2674,17 @@ impl RequestScheduler {
         spec: &RequestSpec,
         core_parameters: &crate::model::CoreParameters,
     ) -> Result<AdmissionPlan> {
+        self.plan_admission_with_core_parameters_and_salt(spec, core_parameters, None)
+    }
+
+    /// Like [`Self::plan_admission_with_core_parameters`], isolating prefix-cache
+    /// identity under an optional request-provided `cache_salt`.
+    pub fn plan_admission_with_core_parameters_and_salt(
+        &mut self,
+        spec: &RequestSpec,
+        core_parameters: &crate::model::CoreParameters,
+        cache_salt: Option<&str>,
+    ) -> Result<AdmissionPlan> {
         if !self.text_enabled {
             return Err(crate::Error::admission(
                 crate::AdmissionError::Feature,
@@ -2709,7 +2720,8 @@ impl RequestScheduler {
                 core_parameters[parameter.name.as_str()],
             )
         });
-        let mut history = PrefixHistory::with_core_parameters(self.identity, parameter_values);
+        let mut history =
+            PrefixHistory::with_core_parameters_and_salt(self.identity, parameter_values, cache_salt);
         history.append(&spec.prompt, &spec.conditioning)?;
         if spec.prompt_logprobs && self.scored_prefill_catalog.is_empty() {
             return Err(crate::Error::admission(crate::AdmissionError::Invalid,

@@ -3813,6 +3813,7 @@ mod tests {
             grammar_reasoning: None,
             tml_guard: None,
             ignore_eos: false,
+            cache_salt: None,
             logprobs: false,
             logprob_token_ids: Vec::new(),
             prompt_logprobs: false,
