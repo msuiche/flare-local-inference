@@ -38,6 +38,9 @@ CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 18),
            "COPY_ENGINE_GATE_EDGE ", 14),
           ("KvMigration", "scheduler::kv_migration_lifecycle_tests::kv_migration_matches_model",
            "KV_MIGRATION_EDGE ", 10),
+          ("ReclaimedPageMasking",
+           "scheduler::reclaimed_masking_lifecycle_tests::reclaimed_page_masking_matches_model",
+           "RECLAIMED_PAGE_MASKING_EDGE ", 10),
           ("DiffusionLifecycle",
            "scheduler::diffusion::lifecycle_tests::diffusion_scheduler_matches_lifecycle_model",
            "DIFFUSION_LIFECYCLE_EDGE ", 37)]
@@ -563,6 +566,45 @@ def main():
                  "    /\\ ~before.drain\n"
                  "    /\\ ~before.peerExited",
                  "MigrationRequiresIdle"),
+                ("ReclaimedPageMasking",
+                 "    /\\ readExtent \\in 1..before.reqValid",
+                 "    /\\ readExtent \\in ValidCounts",
+                 "ReaderMaskingSafe"),
+                ("ReclaimedPageMasking",
+                 "CommitDemote(before, after) ==\n"
+                 "    /\\ before.migDir = 1\n"
+                 "    /\\ before.migDst \\in HostPages\n"
+                 "    /\\ after = [before EXCEPT\n"
+                 "           !.cpPage = before.migDst,\n"
+                 "           !.freeMask = Mask(Bits(before.freeMask) \\cup {before.cpPage}),\n"
+                 "           !.junkMask = Mask(Bits(before.junkMask) \\ {before.migDst}),",
+                 "CommitDemote(before, after) ==\n"
+                 "    /\\ before.migDir = 1\n"
+                 "    /\\ before.migDst \\in HostPages\n"
+                 "    /\\ after = [before EXCEPT\n"
+                 "           !.cpPage = before.migDst,\n"
+                 "           !.freeMask = Mask(Bits(before.freeMask) \\cup {before.cpPage}),\n"
+                 "           !.junkMask = before.junkMask,",
+                 "ReaderMaskingSafe"),
+                ("ReclaimedPageMasking",
+                 "CommitReuse(before, after, p, valid) ==\n"
+                 "    /\\ before.reqPage = NonePage\n"
+                 "    /\\ p \\in Bits(before.freeMask)",
+                 "CommitReuse(before, after, p, valid) ==\n"
+                 "    /\\ before.reqPage = NonePage\n"
+                 "    /\\ p \\in Pages",
+                 "PagePartition"),
+                ("ReclaimedPageMasking",
+                 "ReserveSnapshot(before, after, p) ==\n"
+                 "    /\\ p \\in SnapPages\n"
+                 "    /\\ p \\in Bits(before.freeMask)",
+                 "ReserveSnapshot(before, after, p) ==\n"
+                 "    /\\ p \\in SnapPages",
+                 "PagePartition"),
+                ("ReclaimedPageMasking",
+                 "    /\\ dst \\in (Bits(before.freeMask) \\cap HostPages)",
+                 "    /\\ dst \\in Bits(before.freeMask)",
+                 "MigrationAndRestoreConsistency"),
                 ("CacheOwnership", "!.nodes[child][6] = Max(U(before, child), Max(U(before, n), R(before, n)))]",
                  "!.nodes[child][6] = U(before, child)]", "InheritedLastUse"),
                 ("Speculation", "Advance(st, ceiling) == Min(ceiling, Geometry(st)[7])",
@@ -1452,6 +1494,29 @@ def main():
                      "        let waiting = req.last_use > completed || rgb_owner_matches;",
                      "        let waiting = false;",
                      "queued lane lost slot ownership before completion"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler/cache_memory.rs",
+                "scheduler::reclaimed_masking_lifecycle_tests::reclaimed_page_masking_matches_model",
+                [
+                    ("released aliased page omitted from free_pages",
+                     "                if *count == 0 {\n"
+                     "                    self.stats.snapshot_backing_pages -= 1;\n"
+                     "                    assert!(self.insert_free_page(PageId(page)));\n"
+                     "                }",
+                     "                if *count == 0 {\n"
+                     "                    self.stats.snapshot_backing_pages -= 1;\n"
+                     "                    let _ = page;\n"
+                     "                }",
+                     "released snapshot-aliased page must return directly to free_pages"),
+                    ("reserved aliased page retained in free_pages",
+                     "                self.remove_free_page(PageId(page));\n"
+                     "                if self.page_snapshot_refs[page as usize] == 0 {",
+                     "                let _ = page;\n"
+                     "                if self.page_snapshot_refs[page as usize] == 0 {",
+                     "snapshot-aliased page must be removed from free_pages"),
                 ],
             )
             restored_bin = build_test_binary(cargo)

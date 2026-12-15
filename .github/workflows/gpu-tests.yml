@@ -244,7 +244,8 @@ jobs:
           sudo prlimit --pid $$ --memlock=67108864:67108864
           cargo test --locked --release --manifest-path helios/Cargo.toml --features runtime-core,server --lib -- \
             --ignored --exact --test-threads=1 \
-            offload::transfer::tests::split_pools_cost_each_device_its_part_and_round_trip_units
+            offload::transfer::tests::split_pools_cost_each_device_its_part_and_round_trip_units \
+            execution::threaded::cuda_tests::two_gpu_reclaimed_kv_masking_cuda_tests::two_gpu_local_threaded_and_parallel_mask_0xff_reclaimed_kv_pages_in_place
       - name: Run Python 2-GPU TP CUDA tests
         env:
           CUDA_VISIBLE_DEVICES: "0,1"

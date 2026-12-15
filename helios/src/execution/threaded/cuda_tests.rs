@@ -956,3 +956,815 @@ mod synthetic_cuda_fault_tests {
         }
     }
 }
+
+mod two_gpu_reclaimed_kv_masking_cuda_tests {
+    use super::*;
+    use crate::{
+        cache::PrefixHistory,
+        execution::{
+            COMPLETION_METADATA_FIELDS, GraphExecutor, GraphKind, Upload,
+            parallel::{TensorParallelExecutor, serve_rank},
+            rank_stream,
+        },
+        offload::transfer::Copiers,
+        runtime_core::driver::{CopyEndpoint, CopyParams, Driver, Handle, KernelParams},
+    };
+    use flare_selene::{
+        CacheGeometry, CaptureRole, CheckpointId, HostRegistrar, HostStore, InboundTicket, Layout,
+        PageId, Plane, PublishedCheckpoint, Registration, SplitMapping, StateSlotId, StoreEvent,
+        StoreOutcome, memory::MemoryStore, offload::KvCompression, slab::SlabPool,
+    };
+    use std::{
+        ffi::CString,
+        ptr::null_mut,
+        sync::{Arc, Mutex},
+    };
+
+    struct TestCudaRegistrar;
+
+    impl HostRegistrar for TestCudaRegistrar {
+        fn register(
+            &self,
+            context: usize,
+            address: usize,
+            bytes: usize,
+        ) -> flare_selene::Result<Box<dyn Registration>> {
+            let reg = unsafe { crate::cuda::register_host(context, address, bytes) }?;
+            Ok(Box::new(reg))
+        }
+
+        fn map_split(
+            &self,
+            requests: &[(usize, i32, usize)],
+        ) -> flare_selene::Result<Box<dyn SplitMapping>> {
+            Ok(Box::new(crate::cuda::map_device_host_parts(requests)?))
+        }
+
+        fn try_map_split(
+            &self,
+            requests: &[(usize, i32, usize)],
+        ) -> flare_selene::Result<Option<Box<dyn SplitMapping>>> {
+            Ok(crate::cuda::try_map_device_host_parts(requests)?
+                .map(|parts| Box::new(parts) as Box<dyn SplitMapping>))
+        }
+    }
+
+    const VECTOR_RECORD_FIELDS: usize = COMPLETION_METADATA_FIELDS + 16;
+    const PAGE_TOKENS: usize = 64;
+    const HEAD_DIM: usize = 64;
+    const PAGE_BYTES: usize = PAGE_TOKENS * HEAD_DIM; // 4096 bytes (matches selene BLOCK_BYTES)
+    const NUM_PAGES: usize = 4;
+    const VALID_LEN: usize = 13;
+    const TIMEOUT: Duration = Duration::from_secs(30);
+    const IDENTITY: [u8; 32] = [0x5A; 32];
+
+    fn masked_fp8_paged_kv_ptx() -> String {
+        format!(
+            "\
+.version 8.1
+.target sm_90
+.address_size 64
+
+.visible .entry masked_fp8_paged_kv_reduce(
+    .param .u64 kv_pool,
+    .param .u64 meta_ptr,
+    .param .u64 out_f32
+) {{
+    .reg .pred %p_valid, %p_loop;
+    .reg .b16 %raw_b16, %h_lo, %h_hi;
+    .reg .b32 %lane, %page_id, %valid_len, %t, %byte_u32, %f16x2;
+    .reg .f32 %acc, %val, %denom, %out_val;
+    .reg .u64 %pool, %m_ptr, %out_ptr, %page_off, %row_off, %addr, %out_addr;
+
+    ld.param.u64 %pool, [kv_pool];
+    ld.param.u64 %m_ptr, [meta_ptr];
+    ld.param.u64 %out_ptr, [out_f32];
+
+    mov.u32 %lane, %tid.x;
+    ld.global.u32 %page_id, [%m_ptr];
+    ld.global.u32 %valid_len, [%m_ptr + 4];
+
+    mul.wide.u32 %page_off, %page_id, {PAGE_BYTES};
+    mov.f32 %acc, 0f00000000;
+    mov.u32 %t, 0;
+
+LOOP:
+    setp.lt.u32 %p_loop, %t, {PAGE_TOKENS};
+    @!%p_loop bra DONE;
+
+    mul.wide.u32 %row_off, %t, {HEAD_DIM};
+    add.u64 %addr, %pool, %page_off;
+    add.u64 %addr, %addr, %row_off;
+    cvt.u64.u32 %row_off, %lane;
+    add.u64 %addr, %addr, %row_off;
+    ld.global.u8 %byte_u32, [%addr];
+
+    setp.lt.u32 %p_valid, %t, %valid_len;
+    selp.b32 %byte_u32, %byte_u32, 0, %p_valid;
+
+    cvt.u16.u32 %raw_b16, %byte_u32;
+    cvt.rn.f16x2.e4m3x2 %f16x2, %raw_b16;
+    mov.b32 {{%h_lo, %h_hi}}, %f16x2;
+    cvt.f32.f16 %val, %h_lo;
+    add.f32 %acc, %acc, %val;
+
+    add.u32 %t, %t, 1;
+    bra LOOP;
+
+DONE:
+    cvt.rn.f32.u32 %denom, %valid_len;
+    div.rn.f32 %out_val, %acc, %denom;
+    mul.wide.u32 %out_addr, %lane, 4;
+    add.u64 %out_addr, %out_ptr, %out_addr;
+    st.global.f32 [%out_addr], %out_val;
+    ret;
+}}
+"
+        )
+    }
+
+    fn encoded_completion_template() -> Vec<u8> {
+        let mut words = vec![0i64; 4 * VECTOR_RECORD_FIELDS];
+        for lane in 0..4 {
+            let base = lane * VECTOR_RECORD_FIELDS;
+            words[base] = 1; // generation
+            words[base + 1] = 1; // submission_sequence (stamped live by graph)
+            words[base + 2] = VALID_LEN as i64; // consumed_tokens
+            words[base + 3] = 1; // generated_tokens
+            words[base + 4] = 42; // token_id
+            words[base + 5] = 1; // status: active
+            words[base + 8] = 1; // emitted_count
+            words[base + 15] = 1; // verification_width
+            words[base + 16] = 42;
+            for idx in 17..VECTOR_RECORD_FIELDS {
+                words[base + idx] = -1;
+            }
+        }
+        words.into_iter().flat_map(i64::to_le_bytes).collect()
+    }
+
+    fn meta_payload(page_id: u32, valid_len: u32) -> [u8; 32] {
+        let mut buf = [0u8; 32];
+        buf[0..4].copy_from_slice(&page_id.to_le_bytes());
+        buf[4..8].copy_from_slice(&valid_len.to_le_bytes());
+        buf
+    }
+
+    /// Deterministic finite FP8 E4M3FN pattern for valid slots `[0..VALID_LEN)` (never `0x7F`/`0xFF`).
+    fn finite_valid_prefix() -> [u8; VALID_LEN * HEAD_DIM] {
+        const PALETTE: [u8; 8] = [0x38, 0x3A, 0x3C, 0x3E, 0x40, 0xB8, 0xBC, 0x34];
+        let mut prefix = [0u8; VALID_LEN * HEAD_DIM];
+        for t in 0..VALID_LEN {
+            for d in 0..HEAD_DIM {
+                prefix[t * HEAD_DIM + d] = PALETTE[(t * 5 + d * 3) % PALETTE.len()];
+            }
+        }
+        prefix
+    }
+
+    struct MaskedKvRank {
+        driver: Driver,
+        device: i32,
+        context: Handle,
+        module: Handle,
+        allocations: Vec<u64>,
+        templates: Vec<Handle>,
+        executables: Vec<Handle>,
+        kv_pool: u64,
+        row_pool: u64,
+        out_f32: u64,
+        manifest: ExecutionManifest,
+    }
+
+    impl MaskedKvRank {
+        fn new(ordinal: i32) -> Self {
+            let driver = Driver::load().expect("CUDA driver must load");
+            let mut device = 0;
+            let mut context = null_mut();
+            let mut module = null_mut();
+            let mut func = null_mut();
+            let mut allocations = Vec::new();
+            let mut templates = Vec::new();
+            let mut executables = Vec::new();
+
+            let slot_bytes = 4 * VECTOR_RECORD_FIELDS * 8;
+            let records_bytes = 2 * slot_bytes;
+
+            unsafe {
+                driver.check("cuInit", (driver.init)(0)).unwrap();
+                driver
+                    .check("cuDeviceGet", (driver.device)(&mut device, ordinal))
+                    .unwrap();
+                driver
+                    .check(
+                        "cuCtxCreate_v2",
+                        (driver.context_create)(&mut context, 0, device),
+                    )
+                    .unwrap();
+                driver
+                    .check("cuCtxSetCurrent", (driver.context_set)(context))
+                    .unwrap();
+                let ptx_src = masked_fp8_paged_kv_ptx();
+                let ptx = CString::new(ptx_src).unwrap();
+                driver
+                    .check(
+                        "cuModuleLoadData",
+                        (driver.module_load)(&mut module, ptx.as_ptr().cast()),
+                    )
+                    .unwrap();
+                let entry = CString::new("masked_fp8_paged_kv_reduce").unwrap();
+                driver
+                    .check(
+                        "cuModuleGetFunction",
+                        (driver.function)(&mut func, module, entry.as_ptr()),
+                    )
+                    .unwrap();
+            }
+
+            let alloc = |bytes: usize, allocations: &mut Vec<u64>| -> u64 {
+                let mut ptr = 0u64;
+                unsafe {
+                    driver
+                        .check("cuMemAlloc_v2", (driver.allocate)(&mut ptr, bytes))
+                        .unwrap();
+                }
+                allocations.push(ptr);
+                ptr
+            };
+
+            let frame_index = alloc(4, &mut allocations);
+            let submission_sequence = alloc(8, &mut allocations);
+            let completion_records = alloc(records_bytes, &mut allocations);
+            let tokens = alloc(32, &mut allocations);
+            let normal_template = alloc(slot_bytes, &mut allocations);
+            let kv_pool = alloc(NUM_PAGES * PAGE_BYTES, &mut allocations);
+            let row_pool = alloc(3 * PAGE_BYTES, &mut allocations);
+            let out_f32 = alloc(HEAD_DIM * 4, &mut allocations);
+
+            let template_bytes = encoded_completion_template();
+            unsafe {
+                driver
+                    .check(
+                        "cuMemcpyHtoD_v2",
+                        (driver.upload)(
+                            normal_template,
+                            template_bytes.as_ptr().cast(),
+                            template_bytes.len(),
+                        ),
+                    )
+                    .unwrap();
+                driver
+                    .check("cuMemsetD8_v2", (driver.zero)(out_f32, 0, HEAD_DIM * 4))
+                    .unwrap();
+                driver
+                    .check("cuMemsetD8_v2", (driver.zero)(row_pool, 0x3C, 3 * PAGE_BYTES))
+                    .unwrap();
+            }
+
+            let mut graph = null_mut();
+            let mut exec_decode = null_mut();
+            unsafe {
+                driver
+                    .check("cuGraphCreate", (driver.graph_create)(&mut graph, 0))
+                    .unwrap();
+                let add_copy = |src: u64, dst: u64, width: usize, dep: Option<Handle>| -> Handle {
+                    let endpoint = |addr| CopyEndpoint {
+                        memory_type: 2,
+                        device: addr,
+                        pitch: width,
+                        height: 1,
+                        ..CopyEndpoint::default()
+                    };
+                    let params = CopyParams {
+                        source: endpoint(src),
+                        destination: endpoint(dst),
+                        width,
+                        height: 1,
+                        depth: 1,
+                    };
+                    let mut node = null_mut();
+                    let deps = dep.as_ref().map_or(std::ptr::null(), |d| d as *const _);
+                    let dep_count = usize::from(dep.is_some());
+                    driver
+                        .check(
+                            "cuGraphAddMemcpyNode",
+                            (driver.graph_copy)(
+                                &mut node, graph, deps, dep_count, &params, context,
+                            ),
+                        )
+                        .unwrap();
+                    node
+                };
+                let slot0 = add_copy(normal_template, completion_records, slot_bytes, None);
+                let slot1 = add_copy(
+                    normal_template,
+                    completion_records + slot_bytes as u64,
+                    slot_bytes,
+                    None,
+                );
+                for lane in 0..4 {
+                    let seq_offset = (lane * VECTOR_RECORD_FIELDS + 1) * 8;
+                    add_copy(
+                        submission_sequence,
+                        completion_records + seq_offset as u64,
+                        8,
+                        Some(slot0),
+                    );
+                    add_copy(
+                        submission_sequence,
+                        completion_records + (slot_bytes + seq_offset) as u64,
+                        8,
+                        Some(slot1),
+                    );
+                }
+
+                let mut arg_pool = kv_pool;
+                let mut arg_meta = tokens;
+                let mut arg_out = out_f32;
+                let mut args: [Handle; 3] = [
+                    (&mut arg_pool as *mut u64).cast(),
+                    (&mut arg_meta as *mut u64).cast(),
+                    (&mut arg_out as *mut u64).cast(),
+                ];
+                let kparams = KernelParams {
+                    function: func,
+                    grid: [1, 1, 1],
+                    block: [HEAD_DIM as u32, 1, 1],
+                    shared: 0,
+                    arguments: args.as_mut_ptr(),
+                    extra: null_mut(),
+                    kernel: null_mut(),
+                    context: null_mut(),
+                };
+                let mut knode = null_mut();
+                driver
+                    .check(
+                        "cuGraphAddKernelNode_v2",
+                        (driver.graph_kernel)(&mut knode, graph, std::ptr::null(), 0, &kparams),
+                    )
+                    .unwrap();
+                driver
+                    .check(
+                        "cuGraphInstantiateWithFlags",
+                        (driver.graph_instantiate)(&mut exec_decode, graph, 0),
+                    )
+                    .unwrap();
+            }
+            templates.push(graph);
+            executables.push(exec_decode);
+
+            let mut manifest = super::super::super::tests::manifest();
+            let expected_buffers = [
+                ("frame_index", 4, frame_index),
+                ("submission_sequence", 8, submission_sequence),
+                ("completion_records", records_bytes, completion_records),
+                ("tokens", 32, tokens),
+            ];
+            assert_eq!(manifest.buffers.len(), expected_buffers.len());
+            for (buf, (name, nbytes, address)) in manifest.buffers.iter_mut().zip(expected_buffers)
+            {
+                assert_eq!((buf.name.as_str(), buf.nbytes), (name, nbytes));
+                buf.address = address as usize;
+            }
+            manifest.context = context as usize;
+            manifest.device = device;
+            manifest.graphs[0].handle = exec_decode as usize;
+            manifest.graphs[0].kind = GraphKind::Decode;
+            manifest.validate().expect("masked KV manifest must validate");
+
+            Self {
+                driver,
+                device,
+                context,
+                module,
+                allocations,
+                templates,
+                executables,
+                kv_pool,
+                row_pool,
+                out_f32,
+                manifest,
+            }
+        }
+
+        fn bind_ctx(&self) {
+            unsafe {
+                self.driver
+                    .check("cuCtxSetCurrent", (self.driver.context_set)(self.context))
+                    .unwrap();
+            }
+        }
+
+        /// Seed `page` with `fill_byte` (e.g. `0xFF` or `0x7F` simulating a reclaimed
+        /// snapshot-aliased page with NO zeroing) and optionally overwrite ONLY valid slots
+        /// `[0..prefix.len())`.
+        fn seed_page(&self, page: usize, fill_byte: u8, prefix: Option<&[u8]>) {
+            self.bind_ctx();
+            let page_addr = self.kv_pool + (page * PAGE_BYTES) as u64;
+            unsafe {
+                self.driver
+                    .check(
+                        "cuMemsetD8_v2",
+                        (self.driver.zero)(page_addr, fill_byte, PAGE_BYTES),
+                    )
+                    .unwrap();
+                if let Some(bytes) = prefix {
+                    self.driver
+                        .check(
+                            "cuMemcpyHtoD_v2",
+                            (self.driver.upload)(page_addr, bytes.as_ptr().cast(), bytes.len()),
+                        )
+                        .unwrap();
+                }
+                self.driver
+                    .check("cuCtxSynchronize", (self.driver.context_sync)())
+                    .unwrap();
+            }
+        }
+
+        fn read_output(&self) -> [f32; HEAD_DIM] {
+            self.bind_ctx();
+            let mut out = [0f32; HEAD_DIM];
+            unsafe {
+                self.driver
+                    .check("cuCtxSynchronize", (self.driver.context_sync)())
+                    .unwrap();
+                self.driver
+                    .check(
+                        "cuMemcpyDtoH_v2",
+                        (self.driver.download)(out.as_mut_ptr().cast(), self.out_f32, HEAD_DIM * 4),
+                    )
+                    .unwrap();
+            }
+            out
+        }
+
+        fn read_page_bytes(&self, page: usize) -> Vec<u8> {
+            self.bind_ctx();
+            let mut buf = vec![0u8; PAGE_BYTES];
+            let page_addr = self.kv_pool + (page * PAGE_BYTES) as u64;
+            unsafe {
+                self.driver
+                    .check("cuCtxSynchronize", (self.driver.context_sync)())
+                    .unwrap();
+                self.driver
+                    .check(
+                        "cuMemcpyDtoH_v2",
+                        (self.driver.download)(buf.as_mut_ptr().cast(), page_addr, PAGE_BYTES),
+                    )
+                    .unwrap();
+            }
+            buf
+        }
+    }
+
+    impl Drop for MaskedKvRank {
+        fn drop(&mut self) {
+            if self.context.is_null() {
+                return;
+            }
+            let context = std::mem::replace(&mut self.context, null_mut());
+            unsafe {
+                self.driver
+                    .check("cuCtxSetCurrent", (self.driver.context_set)(context))
+                    .unwrap();
+                self.driver
+                    .check("cuCtxSynchronize", (self.driver.context_sync)())
+                    .unwrap();
+                for exec in self.executables.drain(..).rev() {
+                    self.driver
+                        .check("cuGraphExecDestroy", (self.driver.executable_destroy)(exec))
+                        .unwrap();
+                }
+                for graph in self.templates.drain(..).rev() {
+                    self.driver
+                        .check("cuGraphDestroy", (self.driver.graph_destroy)(graph))
+                        .unwrap();
+                }
+                if !self.module.is_null() {
+                    self.driver
+                        .check("cuModuleUnload", (self.driver.module_unload)(self.module))
+                        .unwrap();
+                }
+                for ptr in self.allocations.drain(..).rev() {
+                    self.driver
+                        .check("cuMemFree_v2", (self.driver.free)(ptr))
+                        .unwrap();
+                }
+                self.driver
+                    .check("cuCtxDestroy_v2", (self.driver.context_destroy)(context))
+                    .unwrap();
+            }
+        }
+    }
+
+    fn run_local_step(exec: &mut GraphExecutor, page_id: u32, valid_len: u32) {
+        let payload = meta_payload(page_id, valid_len);
+        let uploads = [Upload {
+            buffer: "tokens",
+            offset: 0,
+            bytes: &payload,
+        }];
+        let fence = exec.submit(0, &uploads, false).unwrap().unwrap();
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            assert!(Instant::now() < deadline, "Local step timed out");
+            if let Some(done) = exec.poll().unwrap() {
+                assert_eq!(done.fence, fence);
+                return;
+            }
+            thread::yield_now();
+        }
+    }
+
+    fn run_threaded_step(exec: &mut ThreadedExecutor, page_id: u32, valid_len: u32) {
+        let payload = meta_payload(page_id, valid_len);
+        let uploads = [Upload {
+            buffer: "tokens",
+            offset: 0,
+            bytes: &payload,
+        }];
+        let fence = exec.submit(0, &uploads, false).unwrap().unwrap();
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            assert!(Instant::now() < deadline, "Threaded step timed out");
+            if let Some(done) = exec.poll().unwrap() {
+                assert_eq!(done.fence, fence);
+                return;
+            }
+            thread::yield_now();
+        }
+    }
+
+    fn run_parallel_step(exec: &mut TensorParallelExecutor, page_id: u32, valid_len: u32) {
+        let payload = meta_payload(page_id, valid_len);
+        let uploads = [Upload {
+            buffer: "tokens",
+            offset: 0,
+            bytes: &payload,
+        }];
+        let fence = exec.submit(0, &uploads, false).unwrap().unwrap();
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            assert!(Instant::now() < deadline, "Parallel step timed out");
+            if let Some(done) = exec.poll().unwrap() {
+                assert_eq!(done.fence, fence);
+                return;
+            }
+            thread::yield_now();
+        }
+    }
+
+    fn wait_store_event(store: &mut MemoryStore) -> StoreEvent {
+        let deadline = Instant::now() + TIMEOUT;
+        let mut events = Vec::new();
+        loop {
+            assert!(Instant::now() < deadline, "HostStore event timed out");
+            store.poll(&mut events).unwrap();
+            if let Some(event) = events.pop() {
+                return event;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn assert_bit_exact_finite(actual: &[f32; HEAD_DIM], expected_bits: &[u32; HEAD_DIM], label: &str) {
+        for (d, (&val, &want)) in actual.iter().zip(expected_bits).enumerate() {
+            assert!(val.is_finite(), "{label}: lane {d} produced non-finite {val}");
+            assert_eq!(
+                val.to_bits(),
+                want,
+                "{label}: lane {d} differed from zero-tail baseline (got {val}, bits {:#010x} != {:#010x})",
+                val.to_bits(),
+                want,
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires two CUDA devices"]
+    fn two_gpu_local_threaded_and_parallel_mask_0xff_reclaimed_kv_pages_in_place() {
+        let driver = Driver::load().expect("CUDA driver must load");
+        let count = driver
+            .visible_device_uuids()
+            .expect("visible_device_uuids")
+            .len();
+        assert!(count >= 2, "expected at least 2 visible CUDA devices, found {count}");
+
+        let prefix = finite_valid_prefix();
+        let ranks = [MaskedKvRank::new(0), MaskedKvRank::new(1)];
+        // Page 0: zero-tail baseline.
+        // Page 1: reclaimed snapshot-aliased page poisoned with 0xFF (-NaN in FP8 E4M3FN) left IN PLACE.
+        // Page 2: reclaimed snapshot-aliased page poisoned with 0x7F (+NaN in FP8 E4M3FN) left IN PLACE.
+        // Page 3: reclaimed inbound host-restore target poisoned with 0xFF left IN PLACE.
+        for rank in &ranks {
+            rank.seed_page(0, 0x00, Some(&prefix));
+            rank.seed_page(1, 0xFF, Some(&prefix));
+            rank.seed_page(2, 0x7F, Some(&prefix));
+            rank.seed_page(3, 0xFF, None);
+        }
+
+        // 1. Local (`GraphExecutor`) on rank 0: baseline + 0xFF/0x7F reclaimed pages in place.
+        let baseline_bits: [u32; HEAD_DIM] = {
+            ranks[0].bind_ctx();
+            let mut local = unsafe { GraphExecutor::new(ranks[0].manifest.clone()).unwrap() };
+            run_local_step(&mut local, 0, VALID_LEN as u32);
+            let baseline = ranks[0].read_output();
+            assert!(baseline.iter().all(|v| v.is_finite()));
+            let bits = baseline.map(f32::to_bits);
+
+            for (page, junk) in [(1usize, 0xFFu8), (2usize, 0x7Fu8)] {
+                ranks[0].bind_ctx();
+                run_local_step(&mut local, page as u32, VALID_LEN as u32);
+                let out = ranks[0].read_output();
+                assert_bit_exact_finite(&out, &bits, &format!("Local page {page} (junk 0x{junk:02X})"));
+                let raw = ranks[0].read_page_bytes(page);
+                assert!(
+                    raw[VALID_LEN * HEAD_DIM..].iter().all(|&b| b == junk),
+                    "Local: reclaimed page {page} tail must retain untouched 0x{junk:02X} (no zeroing)"
+                );
+            }
+            let shutdown = local.close();
+            assert!(shutdown.drained && shutdown.error.is_none(), "{shutdown:?}");
+            bits
+        };
+
+        // 2. Threaded (`ThreadedExecutor`) across 2 GPUs: bit-exact & NaN-free with 0xFF/0x7F in place.
+        {
+            ranks[0].bind_ctx();
+            let mut threaded = unsafe {
+                ThreadedExecutor::new(ranks[0].manifest.clone(), vec![ranks[1].manifest.clone()])
+                    .unwrap()
+            };
+            for (page, junk) in [(1usize, 0xFFu8), (2usize, 0x7Fu8)] {
+                ranks[0].bind_ctx();
+                run_threaded_step(&mut threaded, page as u32, VALID_LEN as u32);
+                for (rank_idx, rank) in ranks.iter().enumerate() {
+                    let out = rank.read_output();
+                    assert_bit_exact_finite(
+                        &out,
+                        &baseline_bits,
+                        &format!("Threaded rank {rank_idx} page {page} (junk 0x{junk:02X})"),
+                    );
+                    let raw = rank.read_page_bytes(page);
+                    assert!(
+                        raw[VALID_LEN * HEAD_DIM..].iter().all(|&b| b == junk),
+                        "Threaded rank {rank_idx}: page {page} tail must remain 0x{junk:02X}"
+                    );
+                }
+            }
+            ranks[0].bind_ctx();
+            let shutdown = threaded.close();
+            assert!(shutdown.drained && shutdown.error.is_none(), "{shutdown:?}");
+        }
+
+        // 3. Parallel (`TensorParallelExecutor` over real TCP rank sockets, unmodified wire protocol).
+        {
+            let (coord_side, peer_side) = rank_stream::test_tcp_pair().unwrap();
+            let peer_manifest = ranks[1].manifest.clone();
+            let peer_handle = thread::Builder::new()
+                .spawn(move || unsafe { serve_rank(peer_manifest, peer_side, 1, 2) })
+                .unwrap();
+
+            ranks[0].bind_ctx();
+            let mut parallel = unsafe {
+                TensorParallelExecutor::new(ranks[0].manifest.clone(), vec![coord_side]).unwrap()
+            };
+            for (page, junk) in [(1usize, 0xFFu8), (2usize, 0x7Fu8)] {
+                ranks[0].bind_ctx();
+                run_parallel_step(&mut parallel, page as u32, VALID_LEN as u32);
+                for (rank_idx, rank) in ranks.iter().enumerate() {
+                    let out = rank.read_output();
+                    assert_bit_exact_finite(
+                        &out,
+                        &baseline_bits,
+                        &format!("Parallel rank {rank_idx} page {page} (junk 0x{junk:02X})"),
+                    );
+                    let raw = rank.read_page_bytes(page);
+                    assert!(
+                        raw[VALID_LEN * HEAD_DIM..].iter().all(|&b| b == junk),
+                        "Parallel rank {rank_idx}: page {page} tail must remain 0x{junk:02X}"
+                    );
+                }
+            }
+            ranks[0].bind_ctx();
+            let shutdown = parallel.close();
+            assert!(shutdown.drained && shutdown.error.is_none(), "{shutdown:?}");
+            let peer_shutdown = peer_handle.join().unwrap();
+            assert!(
+                peer_shutdown.drained && peer_shutdown.error.is_none(),
+                "{peer_shutdown:?}"
+            );
+        }
+
+        // 4. Host prefix restore (`HostStore::store` + `HostStore::fetch`) onto 0xFF reclaimed page 3
+        //    carrying untouched 0x7F snapshot-tail junk from page 2 without pre-zeroing.
+        {
+            ranks[0].bind_ctx();
+            let geom = vec![CacheGeometry {
+                page_tokens: PAGE_TOKENS as u64,
+                page_capacity: NUM_PAGES as u64,
+                row_capacity: 3,
+                row: Plane {
+                    name: "state_rows".into(),
+                    address: ranks[0].row_pool,
+                    unit_bytes: PAGE_BYTES as u64,
+                },
+                planes: vec![Plane {
+                    name: "kv_v".into(),
+                    address: ranks[0].kv_pool,
+                    unit_bytes: PAGE_BYTES as u64,
+                }],
+                snapshot_pages: vec![1..2, 2..3],
+                codec_fields: Vec::new(),
+                placement: KvCompression::Off,
+            }];
+            let layout = Layout::new(&geom).unwrap();
+            let mut pool = SlabPool::sized(
+                &layout,
+                4 * (flare_selene::slab::WINDOW_PAGES + layout.row_slots()) as u64
+                    * layout.page_record_bytes,
+                flare_selene::offload::intake_slots(&layout, 1),
+            )
+            .unwrap();
+            pool.register(&TestCudaRegistrar, ranks[0].context as usize).unwrap();
+            let transfers = Arc::new(Mutex::new(
+                Copiers::new(Vec::new())
+                    .start(&[(ranks[0].context as usize, ranks[0].device)], geom, Some(&pool))
+                    .unwrap(),
+            ));
+            let mut store = MemoryStore::new(IDENTITY, pool, transfers).unwrap();
+            let mut history = PrefixHistory::new(IDENTITY);
+            let prompt: Vec<u32> = (0..PAGE_TOKENS as u32).map(|t| t + 100).collect();
+            history.append(&prompt, &[]).unwrap();
+            let checkpoint = PublishedCheckpoint {
+                capture_role: CaptureRole::Endpoint,
+                id: CheckpointId::new(1),
+                key: history.key_at(PAGE_TOKENS as u64).unwrap(),
+                ancestors: Vec::new(),
+                bucket: history.bucket_at(PAGE_TOKENS as u64).unwrap(),
+                chain_pages: vec![PageId(2)],
+                tail_pages: 1,
+                slot: StateSlotId(1),
+                prefill_saved_ns: 0,
+            };
+            assert_eq!(store.store(&checkpoint).unwrap(), StoreOutcome::Queued);
+            match wait_store_event(&mut store) {
+                StoreEvent::Stored { result, .. } => {
+                    result.unwrap();
+                }
+                other => panic!("unexpected HostStore event during store: {other:?}"),
+            }
+            let hit = store.lookup(&history, 0, u64::MAX).unwrap();
+            assert_eq!(hit.pages, 1);
+            store
+                .fetch(
+                    hit,
+                    InboundTicket {
+                        key: checkpoint.key,
+                        pages: vec![PageId(3)],
+                        slot: StateSlotId(2),
+                    },
+                )
+                .unwrap();
+            match wait_store_event(&mut store) {
+                StoreEvent::Fetched { result, .. } => {
+                    result.unwrap();
+                }
+                other => panic!("unexpected HostStore event during fetch: {other:?}"),
+            }
+            drop(store);
+
+            // Restored page 3 carries the untouched 0x7F tail bytes from page 2 (never zeroed!),
+            // yet the masked FP8 KV kernel produces bit-exact, NaN-free outputs.
+            let restored_raw = ranks[0].read_page_bytes(3);
+            assert_eq!(&restored_raw[..VALID_LEN * HEAD_DIM], &prefix[..]);
+            assert!(
+                restored_raw[VALID_LEN * HEAD_DIM..].iter().all(|&b| b == 0x7F),
+                "HostStore restored page 3 tail must retain untouched 0x7F junk bytes"
+            );
+
+            ranks[0].bind_ctx();
+            let mut local = unsafe { GraphExecutor::new(ranks[0].manifest.clone()).unwrap() };
+            run_local_step(&mut local, 3, VALID_LEN as u32);
+            let out = ranks[0].read_output();
+            assert_bit_exact_finite(&out, &baseline_bits, "HostStore restored page 3 (0x7F tail)");
+
+            // 5. Positive control: poisoning a VALID slot (< VALID_LEN) with 0xFF MUST yield NaN,
+            //    confirming hardware FP8 E4M3FN decode genuinely propagates 0xFF as IEEE NaN.
+            let mut poisoned_prefix = prefix;
+            poisoned_prefix[5 * HEAD_DIM..6 * HEAD_DIM].fill(0xFF);
+            ranks[0].seed_page(1, 0x00, Some(&poisoned_prefix));
+            ranks[0].bind_ctx();
+            run_local_step(&mut local, 1, VALID_LEN as u32);
+            let poisoned_out = ranks[0].read_output();
+            assert!(
+                poisoned_out.iter().all(|v| v.is_nan()),
+                "positive control: 0xFF in valid slot 5 must produce IEEE NaN across all lanes"
+            );
+
+            let shutdown = local.close();
+            assert!(shutdown.drained && shutdown.error.is_none(), "{shutdown:?}");
+        }
+    }
+}
