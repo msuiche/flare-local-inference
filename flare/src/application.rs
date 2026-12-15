@@ -252,6 +252,56 @@ impl ModelStore {
         Ok(ResolvedModel { path, lease })
     }
 
+    fn resolve_inspect_profiles(
+        path: &Path,
+        options: &InspectOptions,
+    ) -> Result<Vec<Publisher>> {
+        let claim = CoreClaim::read(path)?;
+        let mut profiles = crate::trust::publishers(
+            &options.publisher_keys,
+            claim.development,
+            crate::environment::home_directory,
+        )?;
+        if let Some(profile) =
+            crate::trust::remembered_profile(&claim, options.trust_store.as_deref())?
+        {
+            if !profiles
+                .iter()
+                .any(|publisher| publisher.fingerprint() == claim.signer)
+            {
+                profiles.push(profile);
+            }
+        }
+        Ok(profiles)
+    }
+
+    /// List authenticated deployments in a payload core, filtered by `options.tensor_parallel`
+    /// when set. Returns an empty list for legacy cores.
+    pub fn list_deployments(
+        &self,
+        source: &Source,
+        options: &InspectOptions,
+    ) -> Result<Vec<flare_helios::runtime_core::DeploymentCapabilities>> {
+        let resolved = self.resolve(source)?;
+        if flare_helios::runtime_core::NativeResources::core_format(&resolved.path)?
+            != flare_helios::runtime_core::CoreFormat::Payload
+        {
+            return Ok(Vec::new());
+        }
+        let profiles = Self::resolve_inspect_profiles(&resolved.path, options)?;
+        let rank = options
+            .rank
+            .map(u32::try_from)
+            .transpose()
+            .map_err(|_| "rank exceeds the core rank domain")?;
+        let mut deployments =
+            VerifiedCore::deployment_capabilities(&resolved.path, &profiles, rank)?;
+        if let Some(tp) = options.tensor_parallel {
+            deployments.retain(|deployment| deployment.tensor_parallel == tp);
+        }
+        Ok(deployments)
+    }
+
     pub fn inspect(&self, source: &Source, options: &InspectOptions) -> Result<Value> {
         let resolved = self.resolve(source)?;
         let sections = InspectionOptions {
@@ -269,22 +319,7 @@ impl ModelStore {
                 options.deployment.as_deref(),
             )?
         } else {
-            let claim = CoreClaim::read(&resolved.path)?;
-            let mut profiles = crate::trust::publishers(
-                &options.publisher_keys,
-                claim.development,
-                crate::environment::home_directory,
-            )?;
-            if let Some(profile) =
-                crate::trust::remembered_profile(&claim, options.trust_store.as_deref())?
-            {
-                if !profiles
-                    .iter()
-                    .any(|publisher| publisher.fingerprint() == claim.signer)
-                {
-                    profiles.push(profile);
-                }
-            }
+            let profiles = Self::resolve_inspect_profiles(&resolved.path, options)?;
             let rank = options
                 .rank
                 .map(u32::try_from)

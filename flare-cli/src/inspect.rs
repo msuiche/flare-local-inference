@@ -6,9 +6,12 @@
 
 //! Signed model metadata with a compact summary and selectable detail sections.
 
-use std::{fmt::Write as _, io::IsTerminal};
+use std::{
+    fmt::Write as _,
+    io::{self, BufRead, IsTerminal, Write},
+};
 
-use flare_helios::runtime_core::InspectionOptions;
+use flare_helios::runtime_core::{DeploymentCapabilities, InspectionOptions};
 use serde_json::Value;
 
 use crate::cli::Inspect;
@@ -27,21 +30,36 @@ pub fn run(mut args: Inspect) -> Result<()> {
         crate::cache_support::model_root(args.core_cache.as_deref())
             .map_err(|error| error.to_string())?,
     )?;
-    let mut value = root.inspect(
-        &flare::application::Source::LocalPath(args.core.clone()),
-        &flare::application::InspectOptions {
-            unverified: args.unverified,
-            memory_map: options.memory_map,
-            graphs: options.graphs,
-            frontend: options.frontend,
-            all: options.all,
-            rank: args.rank,
-            tensor_parallel: args.tensor_parallel,
-            deployment: args.deployment.clone(),
-            publisher_keys: args.publisher_keys.clone(),
-            trust_store: args.trust_store.clone(),
-        },
-    )?;
+    let source = flare::application::Source::LocalPath(args.core.clone());
+    let mut inspect_options = flare::application::InspectOptions {
+        unverified: args.unverified,
+        memory_map: options.memory_map,
+        graphs: options.graphs,
+        frontend: options.frontend,
+        all: options.all,
+        rank: args.rank,
+        tensor_parallel: args.tensor_parallel,
+        deployment: args.deployment.clone(),
+        publisher_keys: args.publisher_keys.clone(),
+        trust_store: args.trust_store.clone(),
+    };
+    if !args.unverified
+        && inspect_options.deployment.is_none()
+        && !args.json
+        && io::stdin().is_terminal()
+        && io::stderr().is_terminal()
+    {
+        let deployments = root.list_deployments(&source, &inspect_options)?;
+        if deployments.len() > 1 {
+            let chosen = choose_deployment_from(
+                &deployments,
+                &mut io::stdin().lock(),
+                &mut io::stderr().lock(),
+            )?;
+            inspect_options.deployment = Some(chosen);
+        }
+    }
+    let mut value = root.inspect(&source, &inspect_options)?;
     value["core"]["path"] = Value::String(args.core.display().to_string());
     if args.json {
         println!("{}", serde_json::to_string_pretty(&value)?);
@@ -61,6 +79,77 @@ pub fn run(mut args: Inspect) -> Result<()> {
     };
     print!("{}", render(&value, width, color));
     Ok(())
+}
+
+fn deployment_capability_label(deployment: &DeploymentCapabilities) -> &'static str {
+    match (
+        deployment.has_device_pool,
+        deployment.has_async_transfers,
+        deployment.has_external_extents,
+    ) {
+        (false, false, false) => "resident",
+        (true, true, true) => "pooled + async offload",
+        (true, true, false) => "pooled + async",
+        (true, false, _) => "pooled",
+        (false, true, _) => "async",
+        (false, false, true) => "external extents",
+    }
+}
+
+fn choose_deployment_from(
+    deployments: &[DeploymentCapabilities],
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+) -> Result<String> {
+    writeln!(
+        output,
+        "Core contains {} deployments; choose one to inspect:",
+        deployments.len()
+    )?;
+    for (index, deployment) in deployments.iter().enumerate() {
+        let [major, minor] = deployment.architecture;
+        writeln!(
+            output,
+            "  [{}] {}  (TP {}, sm_{}{}, {}, {} ctx, {} req)",
+            index + 1,
+            deployment.deployment_id,
+            deployment.tensor_parallel,
+            major,
+            minor,
+            deployment_capability_label(deployment),
+            thousands(deployment.max_sequence_tokens),
+            thousands(deployment.max_active),
+        )?;
+    }
+    loop {
+        write!(output, "Select deployment [1-{}]: ", deployments.len())?;
+        output.flush()?;
+        let mut line = String::new();
+        let read = input.read_line(&mut line)?;
+        if read == 0 {
+            return Err("deployment selection cancelled".into());
+        }
+        let choice = line.trim();
+        if choice.is_empty() {
+            return Err("deployment selection cancelled".into());
+        }
+        if let Ok(number) = choice.parse::<usize>()
+            && (1..=deployments.len()).contains(&number)
+        {
+            return Ok(deployments[number - 1].deployment_id.clone());
+        }
+        if let Some(found) = deployments
+            .iter()
+            .find(|deployment| deployment.deployment_id == choice)
+        {
+            return Ok(found.deployment_id.clone());
+        }
+        writeln!(
+            output,
+            "Invalid selection {choice:?}. Enter a number 1-{} or a deployment ID.",
+            deployments.len()
+        )?;
+    }
 }
 
 fn resolve_core(args: &mut Inspect) -> Result<Option<flare_helios::core::cache::Entry>> {
@@ -891,20 +980,46 @@ pub fn render(value: &Value, width: usize, color: bool) -> String {
     canvas.model_title(&text(name));
     canvas.open("Model");
     canvas.row("name", &text(name));
+    let sig_status = if core["signatures_verified"] == true {
+        "signatures verified"
+    } else {
+        "unverified"
+    };
     canvas.row(
         "publisher",
-        &format!(
-            "{} ({})",
-            text(&publisher["namespace"]),
-            if core["signatures_verified"] == true {
-                "signatures verified"
-            } else {
-                "unverified"
-            }
-        ),
+        &format!("{} ({sig_status})", text(&publisher["namespace"])),
     );
+    let official_source = text(&core["official_source"]);
+    if !official_source.is_empty() {
+        canvas.row("source", &official_source);
+    }
+    let fingerprint = text(&publisher["fingerprint"]);
+    if !fingerprint.is_empty() {
+        canvas.row("signing key", &format!("{fingerprint} · {key_kind}"));
+    }
     if let Some(license) = core["license"].as_object() {
-        canvas.row("license", &text(&license["name"]));
+        let link = text(&license["link"]);
+        if !link.is_empty() {
+            canvas.row("license", &format!("{} · {link}", text(&license["name"])));
+        } else {
+            canvas.row("license", &text(&license["name"]));
+        }
+    }
+    if let Some(deployments) = value["deployments"].as_array()
+        && let Some(selected) = deployments
+            .iter()
+            .find(|deployment| deployment["selected"] == true)
+    {
+        let label = if deployments.len() > 1 {
+            format!("{} ({} available)", text(&selected["id"]), deployments.len())
+        } else {
+            text(&selected["id"])
+        };
+        canvas.row("deployment", &label);
+    }
+    let hardware = text(&value["hardware_identity"]);
+    if !hardware.is_empty() {
+        canvas.row("hardware", &hardware);
     }
     let arch = ranks.first().map(|r| &r["architecture"]);
     if let Some(arch) = arch.and_then(Value::as_array).filter(|a| a.len() == 2) {
@@ -2079,5 +2194,108 @@ mod tests {
                 assert!(visible(line) <= width, "{width}: {line:?}");
             }
         }
+    }
+
+    fn sample_deployment(id: &str, tp: u32, pooled: bool) -> DeploymentCapabilities {
+        DeploymentCapabilities {
+            index: 0,
+            deployment_id: id.into(),
+            hardware_identity: "sm_120".into(),
+            architecture: [12, 0],
+            tensor_parallel: tp,
+            cluster_world: None,
+            has_device_pool: pooled,
+            has_async_transfers: pooled,
+            has_external_extents: false,
+            has_mapped_host_weights: false,
+            max_active: 32,
+            speculative_widths: vec![],
+            max_draft_tokens: 0,
+            has_decode_graph: true,
+            spec_state_rows_per_request: 0,
+            plain_state_rows_per_request: 1,
+            spec_draft_page_offset: 0,
+            plain_draft_page_offset: 0,
+            max_sequence_tokens: 131_072,
+            page_tokens: 128,
+            logical_page_tokens: 128,
+            reserve_bytes: 0,
+            engram: Default::default(),
+            input_window_bytes: 0,
+            source_window_bytes: 0,
+            has_codec_layout: false,
+            has_gpu_codec_module: false,
+            ranks: vec![],
+        }
+    }
+
+    #[test]
+    fn interactive_deployment_selection_accepts_index_id_and_retries() {
+        let deployments = vec![
+            sample_deployment("sm120-tp1-resident", 1, false),
+            sample_deployment("sm120-tp2-pooled", 2, true),
+        ];
+
+        // Numeric selection.
+        let mut out = Vec::new();
+        let chosen = choose_deployment_from(&deployments, &mut b"2\n".as_slice(), &mut out)
+            .expect("numeric choice should succeed");
+        assert_eq!(chosen, "sm120-tp2-pooled");
+        let prompt = String::from_utf8(out).unwrap();
+        assert!(prompt.contains("[1] sm120-tp1-resident"), "{prompt}");
+        assert!(prompt.contains("[2] sm120-tp2-pooled"), "{prompt}");
+        assert!(prompt.contains("pooled + async"), "{prompt}");
+
+        // Exact deployment ID after an invalid attempt.
+        let mut out = Vec::new();
+        let chosen = choose_deployment_from(
+            &deployments,
+            &mut b"99\nsm120-tp1-resident\n".as_slice(),
+            &mut out,
+        )
+        .expect("exact ID after retry should succeed");
+        assert_eq!(chosen, "sm120-tp1-resident");
+        let prompt = String::from_utf8(out).unwrap();
+        assert!(prompt.contains("Invalid selection"), "{prompt}");
+
+        // EOF cancels cleanly.
+        let mut out = Vec::new();
+        let err = choose_deployment_from(&deployments, &mut b"".as_slice(), &mut out)
+            .expect_err("EOF should cancel selection");
+        assert!(err.to_string().contains("cancelled"), "{err}");
+    }
+
+    #[test]
+    fn summary_shows_top_level_source_signing_key_and_deployment() {
+        let mut summary = document();
+        summary["core"]["signatures_verified"] = true.into();
+        summary["core"]["official_source"] = json!("https://huggingface.co/example-org/model");
+        summary["core"]["publisher"]["name"] = json!("Example Publisher");
+        summary["core"]["publisher"]["fingerprint"] = json!("sha256:abcdef123456");
+        summary["core"]["license"]["link"] = json!("https://example.com/license");
+        summary["hardware_identity"] = json!("sm_120");
+        summary["deployments"] = json!([
+            {"id": "sm120-tp1", "selected": true},
+            {"id": "sm120-tp2", "selected": false},
+        ]);
+        for key in ["frontend", "vision", "engram", "assets", "contract"] {
+            summary.as_object_mut().unwrap().remove(key);
+        }
+        let plain = render(&summary, 100, false);
+        let model = plain
+            .split("╭─ Model ")
+            .nth(1)
+            .unwrap()
+            .split('╰')
+            .next()
+            .unwrap();
+        assert!(
+            model.contains("https://huggingface.co/example-org/model"),
+            "{model}"
+        );
+        assert!(model.contains("sha256:abcdef123456"), "{model}");
+        assert!(model.contains("https://example.com/license"), "{model}");
+        assert!(model.contains("sm120-tp1 (2 available)"), "{model}");
+        assert!(model.contains("sm_120"), "{model}");
     }
 }
