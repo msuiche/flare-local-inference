@@ -135,14 +135,15 @@ pub fn read_glp(data: &[u8]) -> io::Result<GlpFile> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
     let hook = meta.get("glp.hook_point").map(|s| s.as_str());
-    if hook == Some("hc_fold_pre_engram") && spec_version < 3 {
+    if hook != Some("hc_fold_pre_engram") {
+        return Err(io::Error::new(io::ErrorKind::InvalidData,
+            format!("glp.hook_point={:?}: this runtime implements only hc_fold_pre_engram (the DeepSeek V4.1 fold site); residual_stream_post_layer and other sites are not supported by this graph execution pipeline",
+                hook)));
+    }
+    if spec_version < 3 {
         return Err(io::Error::new(io::ErrorKind::InvalidData,
             format!("glp.hook_point=hc_fold_pre_engram requires spec_version >= 3, got {}",
                 spec_version)));
-    }
-    if spec_version < 1 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData,
-            format!("glp.spec_version={} is not implemented", spec_version)));
     }
     let rank: u32 = meta.get("glp.rank")
         .and_then(|s| s.parse().ok())
