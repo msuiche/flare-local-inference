@@ -304,6 +304,10 @@ in `CompositeStore`.
   `DiskTransport` (`Staged`, or `shard::Sharded` in
   [Section 2.14](#214-ranks-on-separate-hosts)). `Staged` shares the slab pool
   with `MemoryStore` and owns an independent transfer handle and disk thread.
+  For raw device restores, `Staged` reads and verifies replicated shares at
+  stored width. Multiple pages can share one staging slot. A replicated row
+  spans the full width of separate slots. The mapped copier reads each share
+  for every rank, while `read_into` expands replicas for host promotion.
   Concurrent device `fetch` jobs targeting the same immutable segment share one
   open file handle and coalesce `WINDOW_PAGES`-aligned (64-page) windows across
   both raw v1–v3 staging slots and v4 packed `ReadPacked` buffers; windows free

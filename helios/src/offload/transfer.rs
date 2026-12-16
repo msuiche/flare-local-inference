@@ -1159,10 +1159,11 @@ mod tests {
             window: 0,
             direction: Direction::In,
             replication: Default::default(),
-            pages: vec![(PageId(5), host)],
-            row: Some((StateSlotId(3), (1..=6).map(|i| host + i * 8192).collect())),
+            pages: vec![(PageId(5), host), (PageId(6), host + 8192)],
+            row: Some((StateSlotId(3), (2..8).map(|i| host + i * 8192).collect())),
         };
         for pages in [false, true] {
+            job.pages[1].1 = host + if pages { 4096 } else { 8192 };
             for row in [false, true] {
                 job.replication = flare_selene::record::Replication { pages, row };
                 for rank in 0..2 {
@@ -1176,20 +1177,25 @@ mod tests {
                     )
                     .unwrap();
                     let offset = layout.ranks[rank].page_offset;
-                    assert_eq!(
-                        descriptors[0].source,
-                        device + if pages { 0 } else { offset }
-                    );
-                    assert_eq!(
-                        descriptors[0].destination,
-                        geometry[rank].planes[0].unit_address(5)
-                    );
+                    for (i, descriptor) in descriptors[..2].iter().enumerate() {
+                        let source = if pages {
+                            4096 * i as u64
+                        } else {
+                            8192 * i as u64 + offset
+                        };
+                        assert_eq!(descriptor.source, device + source);
+                        assert_eq!(
+                            descriptor.destination,
+                            geometry[rank].planes[0].unit_address(5 + i as u64)
+                        );
+                        assert_eq!(descriptor.bytes, 4096);
+                    }
                     let stride = if row { 8192 } else { 4096 };
-                    assert_eq!(descriptors.len() as u64, 1 + 24576 / stride);
-                    for (piece, descriptor) in descriptors[1..].iter().enumerate() {
+                    assert_eq!(descriptors.len() as u64, 2 + 24576 / stride);
+                    for (piece, descriptor) in descriptors[2..].iter().enumerate() {
                         assert_eq!(
                             descriptor.source,
-                            device + 8192 * (piece as u64 + 1) + if row { 0 } else { offset }
+                            device + 8192 * (piece as u64 + 2) + if row { 0 } else { offset }
                         );
                         assert_eq!(
                             descriptor.destination,
@@ -1197,6 +1203,11 @@ mod tests {
                         );
                         assert_eq!(descriptor.bytes, stride as usize);
                     }
+                    coalesce_descriptors(&mut descriptors, BATCH_BYTES);
+                    let first_row = if pages { 1 } else { 2 };
+                    assert_eq!(descriptors.len(), first_row + if row { 1 } else { 6 });
+                    assert_eq!(descriptors[0].bytes, if pages { 8192 } else { 4096 });
+                    assert_eq!(descriptors[first_row].bytes, if row { 24576 } else { 4096 });
                 }
             }
         }

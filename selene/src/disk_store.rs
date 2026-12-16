@@ -1428,6 +1428,7 @@ impl HostInbound {
                     window: window.plan.index,
                     first: window.plan.first,
                     buffers: window.pages.clone(),
+                    expand_replicas: true,
                 })?;
                 #[cfg(any(test, feature = "test-support"))]
                 if !window.disk_read_counted {
@@ -1446,7 +1447,11 @@ impl HostInbound {
                     if !resources.disk_space() {
                         return Ok(());
                     }
-                    resources.submit_disk(disk::Job::ReadRow { id: disk, buffers })?;
+                    resources.submit_disk(disk::Job::ReadRow {
+                        id: disk,
+                        buffers,
+                        expand_replicas: true,
+                    })?;
                     #[cfg(any(test, feature = "test-support"))]
                     if !window.disk_read_counted {
                         window.disk_read_counted = true;
@@ -2046,10 +2051,37 @@ impl DiskTransport for Staged {
         ticket: &InboundTicket,
     ) -> Result<()> {
         self.accept(id)?;
-        if self.resources.pool.is_none() {
+        let Some(pool) = &self.resources.pool else {
             return Err(invalid(
                 "the staged transport has no slot pool; records move only through caller-owned buffers",
             ));
+        };
+        // Reads can be queued before Open replies. Check the entire chain
+        // before attaching any segment or reserving destinations for raw I/O.
+        {
+            let transfers = lock(&self.resources.transfers);
+            let layout = transfers.layout();
+            for segment in &plan {
+                let header = &segment.header;
+                if header.packed.is_some() {
+                    continue;
+                }
+                if pool.page_bytes() as u64 != layout.page_record_bytes {
+                    return Err(invalid(
+                        "slot sizes disagree with the transfer record layout",
+                    ));
+                }
+                if header.page_tokens != layout.page_tokens
+                    || header.ranks.len() != layout.ranks.len()
+                    || header.ranks.iter().zip(&layout.ranks).any(|(sizes, rank)| {
+                        sizes.planes != rank.plane_bytes || sizes.row_bytes != rank.row_bytes
+                    })
+                {
+                    return Err(invalid(
+                        "raw fetch geometry disagrees with the transfer layout",
+                    ));
+                }
+            }
         }
         self.device.start_fetch(id, plan, ticket)?;
         self.pump_device_inbound();

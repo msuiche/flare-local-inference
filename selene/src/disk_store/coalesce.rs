@@ -19,7 +19,7 @@ use std::{
     sync::Arc,
 };
 
-use crate::{Error, InboundTicket, JobId, PageId, Result, StateSlotId};
+use crate::{Error, InboundTicket, JobId, Layout, PageId, Result, StateSlotId};
 
 use super::{
     Buffers, FetchSegment, Owner, Resources, TransportEvent, WINDOWS_IN_FLIGHT, WindowPlan,
@@ -254,6 +254,62 @@ impl DeviceInbound {
     fn fail(&mut self, error: Error) {
         self.error.get_or_insert(error);
     }
+}
+
+/// Price and address a raw device window from the same mapped layout.
+/// The row starts on a slot boundary even after a partial group of pages.
+struct RawWindow {
+    page_bytes: usize,
+    per_slot: usize,
+    page_slots: usize,
+    row_slots: usize,
+}
+
+impl RawWindow {
+    fn new(layout: &Layout, header: &Header, plan: WindowPlan) -> Self {
+        let replication = header.replication();
+        let (page_bytes, per_slot) = if replication.pages {
+            let share = layout.page_share(0);
+            (share, (layout.page_record_bytes / share) as usize)
+        } else {
+            (layout.page_record_bytes, 1)
+        };
+        let row_slots = if !plan.row {
+            0
+        } else if replication.row {
+            layout.row_share(0).div_ceil(layout.page_record_bytes) as usize
+        } else {
+            layout.row_slots()
+        };
+        Self {
+            page_bytes: page_bytes as usize,
+            per_slot,
+            page_slots: plan.count.div_ceil(per_slot),
+            row_slots,
+        }
+    }
+
+    fn slots(&self) -> usize {
+        self.page_slots + self.row_slots
+    }
+}
+
+fn allocate_raw(resources: &mut Resources, header: &Header, plan: WindowPlan) -> Option<Buffers> {
+    if !header.replicated() {
+        return resources.allocate(plan.count, plan.row);
+    }
+    let pool = resources.pool.as_ref()?;
+    let raw = RawWindow::new(lock(&resources.transfers).layout(), header, plan);
+    let mut slots = pool.allocate(raw.slots())?;
+    let row = plan.row.then(|| slots.split_off(raw.page_slots));
+    let pages = (0..plan.count)
+        .map(|i| pool.slot_address(slots[i / raw.per_slot]) + (i % raw.per_slot) * raw.page_bytes)
+        .collect();
+    Some(Buffers {
+        pages,
+        row: row.as_ref().map(|slots| pool.addresses(slots)),
+        slots: Some((slots, row)),
+    })
 }
 
 /// Coalescing state machine for concurrent device fetches on [`Staged`](super::Staged).
@@ -722,16 +778,11 @@ impl DeviceCoalescer {
             if record.started[plan_index] {
                 continue;
             }
-            let packed = record.segments[plan.segment]
-                .segment
-                .expected
-                .header()
-                .packed
-                .is_some();
-            let needed = if packed {
+            let header = record.segments[plan.segment].segment.expected.header();
+            let needed = if header.packed.is_some() {
                 0
             } else {
-                layout.record_slots(plan.count, plan.row)
+                RawWindow::new(layout, header, *plan).slots()
             };
             let peer_demand = demand
                 .get(&record.window_key(plan_index))
@@ -926,7 +977,7 @@ impl DeviceCoalescer {
                 slots: None,
             }
         } else {
-            let Some(buffers) = resources.allocate(plan.count, plan.row) else {
+            let Some(buffers) = allocate_raw(resources, key.segment.expected.header(), plan) else {
                 return false;
             };
             buffers
@@ -1063,6 +1114,7 @@ impl DeviceCoalescer {
                 window: token,
                 first,
                 buffers: page_buffers.unwrap(),
+                expand_replicas: false,
             };
             match resources.submit_disk(job) {
                 Ok(()) => {
@@ -1091,6 +1143,7 @@ impl DeviceCoalescer {
             let job = disk::Job::ReadRow {
                 id: disk,
                 buffers: row_buffers.unwrap(),
+                expand_replicas: false,
             };
             match resources.submit_disk(job) {
                 Ok(()) => {
@@ -1199,9 +1252,11 @@ impl DeviceCoalescer {
                 row: plan.row.then_some((record.slot, vec![0])),
             });
         }
+        let mut replication = win.key.segment.expected.header().replication();
+        replication.row &= win.buffers.row.is_some();
         Ok(copier::Job {
             codec: None,
-            replication: Default::default(),
+            replication,
             id,
             window: plan.index,
             direction: Direction::In,

@@ -275,16 +275,21 @@ pub enum Job {
         path: PathBuf,
         expected: Header,
     },
-    /// Read page records `first..first + buffers.len()` into `buffers`, verifying checksums.
+    /// Read and verify pages starting at `first`. Each destination holds one
+    /// stored page, or a full cross-rank record when expanding replicas.
     ReadPages {
         id: JobId,
         window: u32,
         first: u32,
         buffers: Vec<usize>,
+        expand_replicas: bool,
     },
+    /// Read and verify the row. A replicated row occupies whole slots for
+    /// one rank unless the caller requests interleaved cross-rank pieces.
     ReadRow {
         id: JobId,
         buffers: Vec<usize>,
+        expand_replicas: bool,
     },
     Close {
         id: JobId,
@@ -1009,15 +1014,23 @@ impl Worker {
                 window,
                 first,
                 buffers,
+                expand_replicas,
             } => reply(
                 id,
                 Operation::ReadPages,
                 window,
-                self.read_pages(id, first, &buffers),
+                self.read_pages(id, first, &buffers, expand_replicas),
             ),
-            Job::ReadRow { id, buffers } => {
-                reply(id, Operation::ReadRow, 0, self.read_row(id, &buffers))
-            }
+            Job::ReadRow {
+                id,
+                buffers,
+                expand_replicas,
+            } => reply(
+                id,
+                Operation::ReadRow,
+                0,
+                self.read_row(id, &buffers, expand_replicas),
+            ),
             Job::Close { id } => reply(id, Operation::Close, 0, self.close(id)),
             Job::Truncate { id, path, length } => {
                 let result = (|| {
@@ -1609,7 +1622,13 @@ impl Worker {
         Ok((bytes, header))
     }
 
-    fn read_pages(&mut self, id: JobId, first: u32, buffers: &[usize]) -> Result<u64> {
+    fn read_pages(
+        &mut self,
+        id: JobId,
+        first: u32,
+        buffers: &[usize],
+        expand_replicas: bool,
+    ) -> Result<u64> {
         let reading = reading(&mut self.records, id)?;
         let page_bytes = reading.header.stored_page_bytes();
         let pages = page_range(&reading.header, first, buffers.len())?;
@@ -1644,7 +1663,7 @@ impl Worker {
                     reading.path.display()
                 )));
             }
-            if reading.header.replication().pages {
+            if expand_replicas && reading.header.replication().pages {
                 for rank in 1..reading.header.ranks.len() {
                     // SAFETY: The caller owns a full per-rank destination slot; shares are disjoint.
                     unsafe {
@@ -1660,10 +1679,12 @@ impl Worker {
         Ok(moved)
     }
 
-    fn read_row(&mut self, id: JobId, buffers: &[usize]) -> Result<u64> {
+    fn read_row(&mut self, id: JobId, buffers: &[usize], expand_replicas: bool) -> Result<u64> {
         let reading = reading(&mut self.records, id)?;
-        let (layout, mut spans) = row_spans(&reading.header, buffers, false)?;
-        if reading.header.replication().row {
+        let replicated = reading.header.replication().row;
+        let (layout, mut spans) =
+            row_spans(&reading.header, buffers, replicated && !expand_replicas)?;
+        if replicated && expand_replicas {
             spans.retain(|s| s.offset < reading.header.row_segment + layout.row_share(0));
         }
         let moved = self.ring.transfer(&reading.file, &spans, false)?;
@@ -1675,7 +1696,7 @@ impl Worker {
                 reading.path.display()
             )));
         }
-        if reading.header.replication().row {
+        if replicated && expand_replicas {
             crate::record::copy_row(&layout, buffers, &layout);
         }
         Ok(moved)
@@ -2956,6 +2977,7 @@ mod tests {
             .unwrap();
         thread
             .submit(Job::ReadPages {
+                expand_replicas: true,
                 id: reader,
                 window: 3,
                 first: 1,
@@ -2964,6 +2986,7 @@ mod tests {
             .unwrap();
         thread
             .submit(Job::ReadRow {
+                expand_replicas: true,
                 id: reader,
                 buffers: (0..header.layout().unwrap().row_slots())
                     .map(|i| fresh_row.address() + i * header.page_record_bytes() as usize)
@@ -2972,6 +2995,7 @@ mod tests {
             .unwrap();
         thread
             .submit(Job::ReadPages {
+                expand_replicas: true,
                 id: reader,
                 window: 4,
                 first: 2,
@@ -2994,6 +3018,7 @@ mod tests {
         corrupt(&path, header.page_segment + 2 * page_bytes as u64 + 17);
         thread
             .submit(Job::ReadPages {
+                expand_replicas: true,
                 id: reader,
                 window: 0,
                 first: 1,
@@ -3002,6 +3027,7 @@ mod tests {
             .unwrap();
         thread
             .submit(Job::ReadPages {
+                expand_replicas: true,
                 id: reader,
                 window: 0,
                 first: 0,
@@ -3017,6 +3043,7 @@ mod tests {
         corrupt(&path, header.row_segment + 4096 + 1);
         thread
             .submit(Job::ReadRow {
+                expand_replicas: true,
                 id: reader,
                 buffers: (0..header.layout().unwrap().row_slots())
                     .map(|i| fresh_row.address() + i * header.page_record_bytes() as usize)
@@ -3054,6 +3081,7 @@ mod tests {
             .unwrap();
         thread
             .submit(Job::ReadPages {
+                expand_replicas: true,
                 id: reopened,
                 window: 0,
                 first: 0,
@@ -3062,6 +3090,7 @@ mod tests {
             .unwrap();
         thread
             .submit(Job::ReadRow {
+                expand_replicas: true,
                 id: reopened,
                 buffers: (0..header.layout().unwrap().row_slots())
                     .map(|i| fresh_row.address() + i * header.page_record_bytes() as usize)
@@ -3415,6 +3444,7 @@ mod tests {
             .unwrap();
         thread
             .submit(Job::ReadPages {
+                expand_replicas: true,
                 id: reader,
                 window: 0,
                 first: 0,
@@ -3423,6 +3453,7 @@ mod tests {
             .unwrap();
         thread
             .submit(Job::ReadRow {
+                expand_replicas: true,
                 id: reader,
                 buffers: (0..header.layout().unwrap().row_slots())
                     .map(|i| fresh_row.address() + i * header.page_record_bytes() as usize)
@@ -3512,6 +3543,7 @@ mod tests {
                 .unwrap();
             thread
                 .submit(Job::ReadPages {
+                    expand_replicas: true,
                     id,
                     window: 0,
                     first: 0,
@@ -3520,6 +3552,7 @@ mod tests {
                 .unwrap();
             thread
                 .submit(Job::ReadRow {
+                    expand_replicas: true,
                     id,
                     buffers: vec![row.address()],
                 })
@@ -3601,6 +3634,7 @@ mod tests {
         for id in 1..=5 {
             thread
                 .submit(Job::ReadPages {
+                    expand_replicas: true,
                     id: JobId(id),
                     window: 0,
                     first: 0,
@@ -3925,6 +3959,7 @@ mod tests {
             })
             .unwrap();
             disk.submit(Job::ReadPages {
+                expand_replicas: true,
                 id: JobId(1),
                 window: 0,
                 first: 0,
@@ -3932,6 +3967,7 @@ mod tests {
             })
             .unwrap();
             disk.submit(Job::ReadRow {
+                expand_replicas: true,
                 id: JobId(1),
                 buffers: addresses.clone(),
             })
@@ -4197,6 +4233,7 @@ mod tests {
             })
             .unwrap();
             disk.submit(Job::ReadPages {
+                expand_replicas: true,
                 id: JobId(2),
                 window: 0,
                 first: 0,
