@@ -201,7 +201,7 @@ unsafe extern "C" {
         lane_u32s: *const u16,
     ) -> i32;
     fn kv_byte_shuffle(dst: *mut u8, src: *const u8, n: usize, width: u32, decode: bool);
-    fn kv_page_split_shuffle(
+    pub(super) fn kv_page_split_shuffle(
         dst: *mut u8,
         src: *const u8,
         n: usize,

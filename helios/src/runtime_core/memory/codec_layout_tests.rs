@@ -92,6 +92,14 @@ fn exported_deepseek41_qualifies() {
         .iter()
         .filter(|f| f.buffer == geometry.row.name && f.encoding == 45);
     assert_eq!(windows.count(), 43);
+
+    // Only the continuation row's BF16 field needs a contiguous inverse shuffle.
+    let plans = flare_selene::shared::codec_layout::plans(&geometry).unwrap();
+    let scratch = plans.map(|plan| {
+        let gpu = flare_selene::shared::gpu_codec::GpuPlan::from_plan(&plan).unwrap();
+        (gpu.original_bytes(), gpu.cpu_transform_scratch_bytes())
+    });
+    assert_eq!(scratch, [(135_168, 0), (3_047_424, 10_240)]);
 }
 
 #[test]
