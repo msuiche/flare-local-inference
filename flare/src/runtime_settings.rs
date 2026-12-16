@@ -133,7 +133,8 @@ impl RuntimeSettings {
             "" | "auto" => None,
             "disk" => Some(Storage::Disk),
             "ram" => Some(Storage::Ram),
-            _ => return Err("Embedding storage must be auto, disk, or ram".into()),
+            "hybrid" => Some(Storage::Hybrid),
+            _ => return Err("Embedding storage must be auto, disk, ram, or hybrid".into()),
         };
         base.embedding_table_cache_bytes =
             budget(&self.embedding_table_cache_size, "Embedding row cache")?;
@@ -372,5 +373,16 @@ mod tests {
             .validate()
             .is_ok()
         );
+        let hybrid = RuntimeSettings {
+            embedding_table_storage: "hybrid".into(),
+            embedding_table_cache_size: "23G".into(),
+            ..Default::default()
+        };
+        assert!(hybrid.validate().is_ok());
+        let options = hybrid
+            .apply(LoadOptions::default(), PathBuf::from("prefix"))
+            .unwrap();
+        assert_eq!(options.embedding_table_storage, Some(Storage::Hybrid));
+        assert_eq!(options.embedding_table_cache_bytes, Some(23 << 30));
     }
 }

@@ -96,7 +96,7 @@ four desktop-specific rules:
 | Weight verification (`verify_weights`) | Off by default; scans stored weights before GPU load (signature/executable checks stay on) |
 | Host prefix cache | Disk defaults off unless `paths.prefix_cache` or saved desktop preference enables it (fallback `prefix-cache` beside model cache, automatic 10% free-space limit, transfer-staging RAM reserved even with RAM retention off); configures RAM budget, `max_age`, `drain_on_shutdown` |
 | Speculation (`mtp_draft_tokens`, `adaptive_verification`) | Draft count and tri-state verification policy (`default`, adaptive, fixed) within prepared graphs |
-| Embedding tables (`embedding_table_storage`, `embedding_table_cache_size`) | `auto`/`disk`/`ram` storage and disk row-cache budget |
+| Embedding tables (`embedding_table_storage`, `embedding_table_cache_size`) | `auto`/`disk`/`ram`/`hybrid` storage and disk row-cache budget |
 
 ### Snapshot limits, lifecycle, and qualification
 

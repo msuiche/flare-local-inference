@@ -1601,7 +1601,7 @@ fn duration_ns_u64(duration: std::time::Duration) -> u64 {
     duration.as_nanos().min(u64::MAX as u128) as u64
 }
 
-struct CachedReader {
+pub(super) struct CachedReader {
     disk: DiskReader,
     cache: RowCache,
     requests: Vec<(i64, usize)>,
@@ -1679,12 +1679,12 @@ fn copy_cached_hits(
 }
 
 impl CachedReader {
-    fn new(disk: DiskReader, planes: &Planes, budget: usize, max_rows: usize) -> Result<Self> {
+    pub(crate) fn workspace_bytes(planes: &Planes, max_rows: usize) -> Result<usize> {
         if max_rows == 0 {
             return Err("embedding row cache requires a nonzero gather capacity".into());
         }
         let row_bytes = planes.row_bytes();
-        let workspace = max_rows
+        max_rows
             .checked_mul(
                 size_of::<(i64, usize)>()
                     + size_of::<i64>()
@@ -1693,7 +1693,25 @@ impl CachedReader {
                     + row_bytes,
             )
             .and_then(|n| n.checked_add(size_of::<Self>()))
-            .ok_or("embedding row cache workspace size overflow")?;
+            .ok_or_else(|| "embedding row cache workspace size overflow".into())
+    }
+
+    pub(crate) fn supports_budget(planes: &Planes, budget: usize, max_rows: usize) -> bool {
+        let Ok(workspace) = Self::workspace_bytes(planes, max_rows) else {
+            return false;
+        };
+        let Some(payload_budget) = budget.checked_sub(workspace) else {
+            return false;
+        };
+        let Some(rows) = planes.weights.nbytes.checked_div(planes.weights.row_bytes) else {
+            return false;
+        };
+        RowCache::check_budget(payload_budget, rows, planes.row_bytes()).is_ok()
+    }
+
+    fn new(disk: DiskReader, planes: &Planes, budget: usize, max_rows: usize) -> Result<Self> {
+        let row_bytes = planes.row_bytes();
+        let workspace = Self::workspace_bytes(planes, max_rows)?;
         let payload_budget = budget
             .checked_sub(workspace)
             .ok_or("embedding row cache budget cannot hold its bounded miss workspace")?;
@@ -3118,6 +3136,10 @@ impl Reader {
             Data::Ram(weights, scales) => Some((weights, scales.as_ref())),
             Data::Disk(_) | Data::Cached(_) => None,
         }
+    }
+
+    pub(super) fn has_row_cache(&self) -> bool {
+        matches!(self.data, Data::Cached(_))
     }
 
     pub(super) fn resident(

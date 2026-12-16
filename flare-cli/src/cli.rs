@@ -1447,13 +1447,20 @@ pub struct ServingOptions {
     pub max_concurrency: Option<NonZeroUsize>,
 
     /// Storage for auxiliary embedding tables (PLE/Engram) [default: disk].
+    /// `hybrid` retains complete tables in RAM in ascending layer order within
+    /// `--embedding-table-cache-size` and serves remaining tables from disk.
     #[arg(long, value_name = "MODE", help_heading = "Serving options",
-        value_parser = PossibleValuesParser::new(["disk", "ram"])
-            .map(|value| if value == "disk" { Storage::Disk } else { Storage::Ram }))]
+        value_parser = PossibleValuesParser::new(["disk", "ram", "hybrid"])
+            .map(|value| match value.as_str() {
+                "disk" => Storage::Disk,
+                "ram" => Storage::Ram,
+                _ => Storage::Hybrid,
+            }))]
     pub embedding_table_storage: Option<Storage>,
 
-    /// Per-host RAM budget for disk-backed embedding rows, including index, counters and miss
-    /// workspace; 0 disables [default: 4GiB on discrete GPUs, 1GiB on unified-memory GPUs].
+    /// Per-host RAM budget for disk-backed embedding rows (and promoted resident tables under
+    /// `--embedding-table-storage hybrid`), including index, counters and miss workspace; 0
+    /// disables [default: 4GiB on discrete GPUs, 1GiB on unified-memory GPUs].
     #[arg(long, value_name = "SIZE", value_parser = parse_size, help_heading = "Serving options")]
     pub embedding_table_cache_size: Option<u64>,
 
@@ -1847,10 +1854,10 @@ impl ServingOptions {
         if let Some(storage) = self.embedding_table_storage {
             options.extend([
                 "--embedding-table-storage".into(),
-                if storage == Storage::Disk {
-                    "disk"
-                } else {
-                    "ram"
+                match storage {
+                    Storage::Disk => "disk",
+                    Storage::Ram => "ram",
+                    Storage::Hybrid => "hybrid",
                 }
                 .into(),
             ]);
@@ -2502,6 +2509,26 @@ mod tests {
         assert_eq!(options.embedding_table_storage, Some(Storage::Ram));
         assert_eq!(options.max_concurrency, Some(3));
         assert_eq!(options.mtp_draft_tokens, Some(0));
+
+        let hybrid = run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--embedding-table-storage",
+            "hybrid",
+            "--embedding-table-cache-size",
+            "23GiB",
+        ]);
+        let hybrid_opts = hybrid.load_options();
+        assert_eq!(hybrid_opts.embedding_table_storage, Some(Storage::Hybrid));
+        assert_eq!(hybrid_opts.embedding_table_cache_bytes, Some(23 << 30));
+        let forwarded = hybrid.serving.rank_options(Shape::Mesh);
+        assert!(
+            forwarded
+                .windows(2)
+                .any(|w| w[0] == "--embedding-table-storage" && w[1] == "hybrid"),
+            "forwarded args missing hybrid storage: {forwarded:?}"
+        );
         assert_eq!(
             options.prefix_cache,
             PrefixCacheOffload {

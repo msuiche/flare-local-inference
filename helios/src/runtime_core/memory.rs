@@ -1884,7 +1884,7 @@ pub(super) fn should_defer_engram_row_cache(
     storage: crate::engram::Storage,
     cache_bytes: u64,
 ) -> bool {
-    has_tables && any_integrated && storage == crate::engram::Storage::Disk && cache_bytes != 0
+    has_tables && any_integrated && storage.uses_disk_cache() && cache_bytes != 0
 }
 
 /// Resolve the integrated-GPU `loaded` footprint and `future` reservation when
@@ -1936,9 +1936,20 @@ pub(super) fn plan_engram_host_memory(
     if !has_tables {
         return Ok(EngramHostPlan::default());
     }
-    let ram = options.embedding_table_storage == Some(crate::engram::Storage::Ram);
+    let storage = options.embedding_table_storage.unwrap_or_default();
+    let ram = storage == crate::engram::Storage::Ram;
     let resident_scales = options.embedding_resident_scales(has_scale_planes, integrated);
-    let resident_bytes = if ram {
+    let mut cache_bytes = options.embedding_cache_bytes(true, integrated);
+    let promo_total = if resident_scales {
+        weight_bytes
+    } else {
+        weight_bytes
+            .checked_add(scale_bytes)
+            .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))?
+    };
+    let hybrid_all_fit =
+        storage == crate::engram::Storage::Hybrid && promo_total > 0 && cache_bytes >= promo_total;
+    let resident_bytes = if ram || hybrid_all_fit {
         weight_bytes
             .checked_add(scale_bytes)
             .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))?
@@ -1947,7 +1958,9 @@ pub(super) fn plan_engram_host_memory(
     } else {
         0
     };
-    let cache_bytes = options.embedding_cache_bytes(true, integrated);
+    if hybrid_all_fit {
+        cache_bytes = 0;
+    }
     let prefetch_enabled = options.embedding_prefetch(cache_bytes);
     let prefetch_queue_bytes = if prefetch_enabled {
         prefetch_queue_bytes
@@ -1970,6 +1983,70 @@ pub(super) fn plan_engram_host_memory(
         prefetch_queue_bytes,
         total_bytes,
     })
+}
+
+/// Compute single-source-of-truth per-group embedding table storage plans and refine `plan` for
+/// `Storage::Hybrid` using the concrete table catalog so RAM-promoted tables are counted in
+/// `resident_bytes` (loaded before KV sizing) while only leftover disk row-cache bytes and their
+/// prefetch queues remain in `cache_bytes` / `prefetch_queue_bytes`.
+pub(super) fn refine_hybrid_engram_plan(
+    mut plan: EngramHostPlan,
+    engram_groups: &[(crate::engram::Index, Vec<usize>)],
+    engram_tokens: &[usize],
+    integrated: bool,
+    options: &LoadOptions,
+) -> Result<(EngramHostPlan, usize, usize, Vec<Vec<crate::engram::TableStoragePlan>>)> {
+    if engram_groups.is_empty() {
+        return Ok((plan, 0, 0, Vec::new()));
+    }
+    let storage = options.embedding_table_storage.unwrap_or_default();
+    let loader_cache_budget = options.embedding_cache_bytes(true, integrated);
+    let planned = crate::engram::plan_groups_storage(
+        engram_groups,
+        engram_tokens,
+        storage,
+        loader_cache_budget,
+        plan.resident_scales,
+    )?;
+    if storage != crate::engram::Storage::Hybrid {
+        return Ok((
+            plan,
+            planned.resident_tables,
+            planned.total_tables,
+            planned.group_plans,
+        ));
+    }
+    let prefetch_enabled = options.embedding_prefetch(planned.cache_bytes);
+    let mut prefetch_queue_bytes = 0u64;
+    if prefetch_enabled {
+        for ((index, ranks), table_plans) in engram_groups.iter().zip(&planned.group_plans) {
+            prefetch_queue_bytes = prefetch_queue_bytes
+                .checked_add(crate::engram::prefetch_queue_bytes_filtered(
+                    index,
+                    ranks.len(),
+                    Some(table_plans),
+                )?)
+                .ok_or_else(|| invalid("Engram prefetch queue size overflow"))?;
+        }
+    }
+    plan.resident_bytes = planned.resident_bytes;
+    plan.cache_bytes = planned.cache_bytes;
+    plan.prefetch_enabled = prefetch_enabled;
+    plan.prefetch_queue_bytes = prefetch_queue_bytes;
+    plan.total_bytes = plan
+        .resident_bytes
+        .checked_add(plan.staging_bytes)
+        .and_then(|bytes| bytes.checked_add(plan.cache_bytes))
+        .and_then(|bytes| bytes.checked_add(plan.prefetch_queue_bytes))
+        .ok_or_else(|| {
+            invalid("embedding tables, staging, and row cache exceed the memory budget")
+        })?;
+    Ok((
+        plan,
+        planned.resident_tables,
+        planned.total_tables,
+        planned.group_plans,
+    ))
 }
 
 /// Pre-KV device and host memory reservations planned for prefix-cache offload, checkpoint
@@ -5850,6 +5927,24 @@ SwapTotal:              0 kB
             crate::engram::Storage::Disk,
             0,
         ));
+        assert!(should_defer_engram_row_cache(
+            true,
+            true,
+            crate::engram::Storage::Hybrid,
+            22 << 30,
+        ));
+        assert!(!should_defer_engram_row_cache(
+            true,
+            true,
+            crate::engram::Storage::Hybrid,
+            0,
+        ));
+        assert!(!should_defer_engram_row_cache(
+            true,
+            false,
+            crate::engram::Storage::Hybrid,
+            22 << 30,
+        ));
 
         let mut options = LoadOptions::default();
         options.embedding_table_storage = Some(crate::engram::Storage::Disk);
@@ -5941,6 +6036,236 @@ SwapTotal:              0 kB
                 );
             }
         }
+    }
+
+    #[test]
+    fn hybrid_engram_defaults_all_fit_cap_and_refinement() {
+        use crate::engram::{Index, Plane, Planes, Storage, Table};
+
+        // 1. LoadOptions hybrid defaults match Disk on discrete and integrated GPUs.
+        let mut opts = LoadOptions::default();
+        opts.embedding_table_storage = Some(Storage::Hybrid);
+        assert!(opts.embedding_resident_scales(true, false));
+        assert!(!opts.embedding_resident_scales(true, true));
+        assert_eq!(opts.embedding_cache_bytes(true, false), 4 << 30);
+        assert_eq!(opts.embedding_cache_bytes(true, true), 1 << 30);
+        assert!(opts.embedding_prefetch(1 << 30));
+        assert!(!opts.embedding_prefetch(0));
+
+        // 2. plan_engram_host_memory caps unused cache & prefetch when all tables fit in budget.
+        let mut fit_opts = LoadOptions::default();
+        fit_opts.embedding_table_storage = Some(Storage::Hybrid);
+        fit_opts.embedding_table_resident_scales = Some(true);
+        fit_opts.embedding_table_cache_bytes = Some(24 << 30);
+        let all_fit = plan_engram_host_memory(
+            true,
+            true,
+            10 << 30,
+            1 << 30,
+            64 << 20,
+            8 << 20,
+            true,
+            &fit_opts,
+        )
+        .unwrap();
+        assert_eq!(all_fit.resident_bytes, 11 << 30);
+        assert_eq!(all_fit.cache_bytes, 0);
+        assert!(!all_fit.prefetch_enabled);
+        assert_eq!(all_fit.prefetch_queue_bytes, 0);
+        assert_eq!(all_fit.total_bytes, (11 << 30) + (64 << 20));
+
+        // 3. refine_hybrid_engram_plan: partial promotion, resident_scales=true/false,
+        //    all-promoted zeroing, prefetch queue exclusion for promoted tables, and multi-group split.
+        let make_table = |layer: u32, w_bytes: usize, s_bytes: usize| Table {
+            layer,
+            planes: Planes::two(Plane::single(0, 0, w_bytes, 64), Plane::single(0, 0, s_bytes, 8)),
+            partition: None,
+            heads: 1,
+            per_rank: false,
+            weights: format!("w{layer}"),
+            scales: Some(format!("s{layer}")),
+            hashes: format!("h{layer}"),
+            event: format!("e{layer}"),
+            request: None,
+            prefetch: Some((format!("p{layer}"), 64)),
+        };
+        let group = (
+            Index {
+                tables: vec![
+                    make_table(14, 200 << 20, 10 << 20),
+                    make_table(1, 100 << 20, 5 << 20),
+                ],
+            },
+            vec![0usize],
+        );
+
+        // Partial promotion with resident_scales=true: only weight plane counts against budget.
+        let mut p_opts = LoadOptions::default();
+        p_opts.embedding_table_storage = Some(Storage::Hybrid);
+        p_opts.embedding_table_resident_scales = Some(true);
+        p_opts.embedding_table_cache_bytes = Some(150 << 20);
+        let base = plan_engram_host_memory(
+            true,
+            true,
+            300 << 20,
+            15 << 20,
+            4 << 20,
+            2 * 64 * 8,
+            true,
+            &p_opts,
+        )
+        .unwrap();
+        let (refined, res_n, tot_n, gplans) =
+            refine_hybrid_engram_plan(base, std::slice::from_ref(&group), &[64], true, &p_opts)
+                .unwrap();
+        assert_eq!((res_n, tot_n), (1, 2));
+        assert!(!gplans[0][0].resident);
+        assert!(gplans[0][1].resident);
+        assert_eq!(refined.resident_bytes, (100 + 5 + 10) << 20);
+        assert_eq!(refined.cache_bytes, 50 << 20);
+        assert!(refined.prefetch_enabled);
+        assert_eq!(refined.prefetch_queue_bytes, 64 * 8);
+
+        // Sub-minimum post-promotion leftover (1024 B over L1 weights) must clamp L14 to uncached
+        // disk (`cache_bytes == 0`, `prefetch_enabled == false`, `prefetch_queue_bytes == 0`).
+        p_opts.embedding_table_cache_bytes = Some((100 << 20) + 1024);
+        let base_tiny_left = plan_engram_host_memory(
+            true,
+            true,
+            300 << 20,
+            15 << 20,
+            4 << 20,
+            2 * 64 * 8,
+            true,
+            &p_opts,
+        )
+        .unwrap();
+        let (refined_clamped, res_c, tot_c, gplans_c) = refine_hybrid_engram_plan(
+            base_tiny_left,
+            std::slice::from_ref(&group),
+            &[64],
+            true,
+            &p_opts,
+        )
+        .unwrap();
+        assert_eq!((res_c, tot_c), (1, 2));
+        assert!(gplans_c[0][1].resident);
+        assert!(!gplans_c[0][0].resident);
+        assert_eq!(gplans_c[0][0].cache_bytes, 0);
+        assert_eq!(refined_clamped.resident_bytes, (100 + 5 + 10) << 20);
+        assert_eq!(refined_clamped.cache_bytes, 0);
+        assert!(!refined_clamped.prefetch_enabled);
+        assert_eq!(refined_clamped.prefetch_queue_bytes, 0);
+
+        // Partial promotion with resident_scales=false: weight + scale count against budget.
+        p_opts.embedding_table_resident_scales = Some(false);
+        p_opts.embedding_table_cache_bytes = Some(102 << 20);
+        let base_no_rs = plan_engram_host_memory(
+            true,
+            true,
+            300 << 20,
+            15 << 20,
+            4 << 20,
+            2 * 64 * 8,
+            true,
+            &p_opts,
+        )
+        .unwrap();
+        let (refined_no_rs, res_n2, _, _) = refine_hybrid_engram_plan(
+            base_no_rs,
+            std::slice::from_ref(&group),
+            &[64],
+            true,
+            &p_opts,
+        )
+        .unwrap();
+        assert_eq!(res_n2, 0);
+        assert_eq!(refined_no_rs.resident_bytes, 0);
+        assert_eq!(refined_no_rs.cache_bytes, 102 << 20);
+
+        // Symmetric 2-group TP layout: partial budget (250 MiB) promotes L1 atomically on BOTH
+        // ranks (200 MiB total, zero TP stragglers) and splits leftover 50 MiB across L14 shards.
+        p_opts.embedding_table_resident_scales = Some(true);
+        p_opts.embedding_table_cache_bytes = Some(250 << 20);
+        let base_2g_partial = plan_engram_host_memory(
+            true,
+            true,
+            600 << 20,
+            30 << 20,
+            8 << 20,
+            4 * 64 * 8,
+            true,
+            &p_opts,
+        )
+        .unwrap();
+        let groups = vec![group.clone(), group];
+        let (refined_2g_partial, res_2gp, tot_2gp, gplans_2gp) =
+            refine_hybrid_engram_plan(base_2g_partial, &groups, &[64, 64], true, &p_opts).unwrap();
+        assert_eq!((res_2gp, tot_2gp), (2, 4));
+        assert!(gplans_2gp[0][1].resident && gplans_2gp[1][1].resident);
+        assert!(!gplans_2gp[0][0].resident && !gplans_2gp[1][0].resident);
+        assert_eq!(gplans_2gp[0][0].cache_bytes, 25 << 20);
+        assert_eq!(gplans_2gp[1][0].cache_bytes, 25 << 20);
+        assert_eq!(refined_2g_partial.resident_bytes, (200 + 30) << 20);
+        assert_eq!(refined_2g_partial.cache_bytes, 50 << 20);
+        assert!(refined_2g_partial.prefetch_enabled);
+        assert_eq!(refined_2g_partial.prefetch_queue_bytes, 2 * 64 * 8);
+
+        // All-promoted across 2 groups zeroes disk cache & prefetch.
+        p_opts.embedding_table_cache_bytes = Some(700 << 20);
+        let base_2g = plan_engram_host_memory(
+            true,
+            true,
+            600 << 20,
+            30 << 20,
+            8 << 20,
+            4 * 64 * 8,
+            true,
+            &p_opts,
+        )
+        .unwrap();
+        let (refined_2g, res_2g, tot_2g, _) =
+            refine_hybrid_engram_plan(base_2g, &groups, &[64, 64], true, &p_opts).unwrap();
+        assert_eq!((res_2g, tot_2g), (4, 4));
+        assert_eq!(refined_2g.resident_bytes, 630 << 20);
+        assert_eq!(refined_2g.cache_bytes, 0);
+        assert!(!refined_2g.prefetch_enabled);
+        assert_eq!(refined_2g.prefetch_queue_bytes, 0);
+
+        // Asymmetric multi-group case where aggregate budget == aggregate weights:
+        // global atomic promotion strands zero surplus and agrees identically with
+        // `plan_engram_host_memory`'s `hybrid_all_fit` estimate.
+        let small_group = (
+            Index {
+                tables: vec![make_table(1, 100 << 20, 5 << 20)],
+            },
+            vec![0usize],
+        );
+        let large_group = (
+            Index {
+                tables: vec![make_table(14, 300 << 20, 15 << 20)],
+            },
+            vec![1usize],
+        );
+        p_opts.embedding_table_resident_scales = Some(true);
+        p_opts.embedding_table_cache_bytes = Some(400 << 20);
+        let base_asym = plan_engram_host_memory(
+            true,
+            true,
+            400 << 20,
+            20 << 20,
+            8 << 20,
+            2 * 64 * 8,
+            true,
+            &p_opts,
+        )
+        .unwrap();
+        assert!(!base_asym.prefetch_enabled);
+        let asym_groups = vec![small_group, large_group];
+        let (refined_asym, res_asym, tot_asym, _) =
+            refine_hybrid_engram_plan(base_asym, &asym_groups, &[64, 64], true, &p_opts).unwrap();
+        assert_eq!((res_asym, tot_asym), (2, 2));
+        assert_eq!(refined_asym, base_asym);
     }
 
     #[test]

@@ -159,9 +159,10 @@ share DRAM, so reserve host headroom via `[memory] reserve` (for example,
 `reserve = "4G"` leaves 4 GiB outside the cache budget). RAM embedding tables
 load before cache sizing; disk tables default to a 1 GiB host-RAM row cache
 (`--embedding-table-cache-size`, `0` disables) and optionally pin scales with
-`--embedding-table-resident-scales`. Both are accounted for before KV sizing,
-while disk row-cache allocation and pre-faulting are deferred until after KV,
-prefix-cache offload, and async-transfer allocations complete so unified-memory
+`--embedding-table-resident-scales`. `--embedding-table-storage hybrid` promotes
+complete tables in ascending layer order within `--embedding-table-cache-size`
+before KV sizing and defers only the remaining disk row-cache allocation past
+KV, prefix-cache offload, and async-transfer allocations so unified-memory
 `cuMemAlloc` does not push an already pre-faulted row cache into Linux swap.
 
 NVML does not report VRAM capacity on Spark. Ignition detects integrated GPUs

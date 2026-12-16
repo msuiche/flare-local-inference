@@ -319,6 +319,290 @@ pub enum Storage {
     #[default]
     Disk,
     Ram,
+    /// Greedily retain complete embedding tables in host RAM in ascending layer order while they
+    /// fit inside the embedding cache budget, and serve remaining tables from disk using the
+    /// leftover cache budget.
+    Hybrid,
+}
+
+impl Storage {
+    pub(crate) const fn uses_disk_cache(self) -> bool {
+        matches!(self, Self::Disk | Self::Hybrid)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TableStoragePlan {
+    pub(crate) resident: bool,
+    pub(crate) cache_bytes: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GroupsStoragePlan {
+    pub(crate) group_plans: Vec<Vec<TableStoragePlan>>,
+    pub(crate) resident_tables: usize,
+    pub(crate) total_tables: usize,
+    pub(crate) resident_bytes: u64,
+    pub(crate) cache_bytes: u64,
+}
+
+pub(crate) fn plan_groups_storage(
+    groups: &[(Index, Vec<usize>)],
+    group_tokens: &[usize],
+    storage: Storage,
+    cache_bytes: u64,
+    resident_scales: bool,
+) -> Result<GroupsStoragePlan> {
+    if groups.len() != group_tokens.len() {
+        return Err("embedding group token capacity count mismatch".into());
+    }
+    let total_tables: usize = groups.iter().map(|(index, _)| index.tables.len()).sum();
+    if storage == Storage::Ram {
+        if cache_bytes != 0 {
+            return Err("embedding row cache requires disk table storage".into());
+        }
+        let mut resident_bytes = 0u64;
+        let group_plans = groups
+            .iter()
+            .map(|(index, _)| {
+                for table in &index.tables {
+                    resident_bytes = resident_bytes
+                        .checked_add(table.planes.weights.resident_bytes()? as u64)
+                        .ok_or("resident embedding tables exceed the memory budget")?;
+                    if let Some(scale_plane) = &table.planes.scales {
+                        resident_bytes = resident_bytes
+                            .checked_add(scale_plane.resident_bytes()? as u64)
+                            .ok_or("resident embedding tables exceed the memory budget")?;
+                    }
+                }
+                Ok(vec![
+                    TableStoragePlan {
+                        resident: true,
+                        cache_bytes: 0,
+                    };
+                    index.tables.len()
+                ])
+            })
+            .collect::<Result<Vec<_>>>()?;
+        return Ok(GroupsStoragePlan {
+            group_plans,
+            resident_tables: total_tables,
+            total_tables,
+            resident_bytes,
+            cache_bytes: 0,
+        });
+    }
+
+    let mut group_plans: Vec<Vec<TableStoragePlan>> = groups
+        .iter()
+        .map(|(index, _)| {
+            vec![
+                TableStoragePlan {
+                    resident: false,
+                    cache_bytes: 0,
+                };
+                index.tables.len()
+            ]
+        })
+        .collect();
+
+    if storage == Storage::Disk {
+        let group_budget = if groups.is_empty() {
+            0
+        } else {
+            cache_bytes / groups.len() as u64
+        };
+        let mut resident_bytes = 0u64;
+        let mut total_cache_bytes = 0u64;
+        for ((index, _), plans) in groups.iter().zip(&mut group_plans) {
+            let disk_total: u128 = index
+                .tables
+                .iter()
+                .map(|table| table.planes.total_nbytes())
+                .sum::<u128>()
+                .max(1);
+            for (table, plan) in index.tables.iter().zip(plans.iter_mut()) {
+                if resident_scales
+                    && let Some(scale_plane) = &table.planes.scales
+                {
+                    resident_bytes = resident_bytes
+                        .checked_add(scale_plane.resident_bytes()? as u64)
+                        .ok_or("resident embedding tables exceed the memory budget")?;
+                }
+                let share = usize::try_from(
+                    group_budget as u128 * table.planes.total_nbytes() / disk_total,
+                )
+                .map_err(|_| "embedding row cache exceeds host address range")?;
+                plan.cache_bytes = share;
+                total_cache_bytes = total_cache_bytes
+                    .checked_add(share as u64)
+                    .ok_or("embedding row cache exceeds the memory budget")?;
+            }
+        }
+        return Ok(GroupsStoragePlan {
+            group_plans,
+            resident_tables: 0,
+            total_tables,
+            resident_bytes,
+            cache_bytes: total_cache_bytes,
+        });
+    }
+
+    // Storage::Hybrid: greedily promote complete logical tables atomically across all local
+    // groups in ascending `(layer, event)` order so partitioned TP ranks stay symmetric and
+    // no surplus is stranded across unequal shards.
+    let mut remaining = cache_bytes;
+    let mut resident_tables = 0usize;
+    if remaining > 0 {
+        let mut logical_tables: std::collections::BTreeMap<(u32, &str), Vec<(usize, usize)>> =
+            std::collections::BTreeMap::new();
+        for (group_idx, (index, _)) in groups.iter().enumerate() {
+            for (table_idx, table) in index.tables.iter().enumerate() {
+                logical_tables
+                    .entry((table.layer, table.event.as_str()))
+                    .or_default()
+                    .push((group_idx, table_idx));
+            }
+        }
+        for slots in logical_tables.values() {
+            let mut slot_promo = 0u64;
+            for &(group_idx, table_idx) in slots {
+                let table = &groups[group_idx].0.tables[table_idx];
+                let weight_bytes = table.planes.weights.resident_bytes()? as u64;
+                let scale_bytes = match &table.planes.scales {
+                    Some(plane) if !resident_scales => plane.resident_bytes()? as u64,
+                    _ => 0,
+                };
+                let table_promo = weight_bytes
+                    .checked_add(scale_bytes)
+                    .ok_or("resident embedding tables exceed the memory budget")?;
+                slot_promo = slot_promo
+                    .checked_add(table_promo)
+                    .ok_or("resident embedding tables exceed the memory budget")?;
+            }
+            if slot_promo > 0 && remaining >= slot_promo {
+                for &(group_idx, table_idx) in slots {
+                    group_plans[group_idx][table_idx].resident = true;
+                    resident_tables += 1;
+                }
+                remaining -= slot_promo;
+            }
+        }
+    }
+
+    // Distribute leftover budget proportionally across unpromoted disk tables. When at least one
+    // table was promoted, drop any unpromoted table whose proportional leftover falls below
+    // `CachedReader`'s exact minimum (leaving it uncached on disk and redistributing the surplus
+    // to remaining tables) so promotion thresholds never create a startup-failure cliff.
+    let mut eligible = Vec::new();
+    for (group_idx, plans) in group_plans.iter().enumerate() {
+        for (table_idx, plan) in plans.iter().enumerate() {
+            if !plan.resident {
+                eligible.push((group_idx, table_idx));
+            }
+        }
+    }
+    if remaining > 0 && !eligible.is_empty() {
+        loop {
+            let disk_total: u128 = eligible
+                .iter()
+                .map(|&(g, t)| groups[g].0.tables[t].planes.total_nbytes())
+                .sum::<u128>()
+                .max(1);
+            let mut shares = Vec::with_capacity(eligible.len());
+            for &(g, t) in &eligible {
+                let bytes = groups[g].0.tables[t].planes.total_nbytes();
+                let share = usize::try_from(remaining as u128 * bytes / disk_total)
+                    .map_err(|_| "embedding row cache exceeds host address range")?;
+                shares.push((g, t, share));
+            }
+            if resident_tables == 0 {
+                for (g, t, share) in shares {
+                    group_plans[g][t].cache_bytes = share;
+                }
+                break;
+            }
+            let mut next_eligible = Vec::with_capacity(eligible.len());
+            let mut dropped_any = false;
+            for &(g, t, share) in &shares {
+                let table = &groups[g].0.tables[t];
+                let max_rows = group_tokens[g]
+                    .checked_mul(table.heads)
+                    .ok_or("embedding row capacity exceeds host range")?;
+                if share > 0 && reader::CachedReader::supports_budget(&table.planes, share, max_rows)
+                {
+                    next_eligible.push((g, t));
+                } else {
+                    dropped_any = true;
+                }
+            }
+            if !dropped_any {
+                for (g, t, share) in shares {
+                    group_plans[g][t].cache_bytes = share;
+                }
+                break;
+            }
+            if next_eligible.is_empty() {
+                break;
+            }
+            eligible = next_eligible;
+        }
+    }
+
+    let mut resident_bytes = 0u64;
+    let mut total_cache_bytes = 0u64;
+    for ((index, _), plans) in groups.iter().zip(&group_plans) {
+        for (table, plan) in index.tables.iter().zip(plans) {
+            if plan.resident {
+                resident_bytes = resident_bytes
+                    .checked_add(table.planes.weights.resident_bytes()? as u64)
+                    .ok_or("resident embedding tables exceed the memory budget")?;
+                if let Some(scale_plane) = &table.planes.scales {
+                    resident_bytes = resident_bytes
+                        .checked_add(scale_plane.resident_bytes()? as u64)
+                        .ok_or("resident embedding tables exceed the memory budget")?;
+                }
+            } else {
+                if resident_scales
+                    && let Some(scale_plane) = &table.planes.scales
+                {
+                    resident_bytes = resident_bytes
+                        .checked_add(scale_plane.resident_bytes()? as u64)
+                        .ok_or("resident embedding tables exceed the memory budget")?;
+                }
+                total_cache_bytes = total_cache_bytes
+                    .checked_add(plan.cache_bytes as u64)
+                    .ok_or("embedding row cache exceeds the memory budget")?;
+            }
+        }
+    }
+
+    Ok(GroupsStoragePlan {
+        group_plans,
+        resident_tables,
+        total_tables,
+        resident_bytes,
+        cache_bytes: total_cache_bytes,
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn plan_table_storage(
+    tables: &[Table],
+    max_tokens: usize,
+    storage: Storage,
+    cache_bytes: u64,
+    resident_scales: bool,
+) -> Result<Vec<TableStoragePlan>> {
+    let groups = [(
+        Index {
+            tables: tables.to_vec(),
+        },
+        vec![0usize],
+    )];
+    let mut planned =
+        plan_groups_storage(&groups, &[max_tokens], storage, cache_bytes, resident_scales)?;
+    Ok(planned.group_plans.pop().unwrap_or_default())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -378,19 +662,39 @@ pub(crate) fn staging_bytes(index: &Index, max_tokens: usize, ranks: usize) -> R
 }
 
 pub(crate) fn prefetch_queue_bytes(index: &Index, ranks: usize) -> Result<u64> {
-    index.tables.iter().try_fold(0u64, |total, table| {
-        let lanes = if table.per_rank { ranks.max(1) } else { 1 } as u64;
-        let queue = table
-            .prefetch
-            .as_ref()
-            .map_or(0u64, |&(_, cap)| cap as u64)
-            .checked_mul(lanes)
-            .and_then(|rows| rows.checked_mul(std::mem::size_of::<i64>() as u64))
-            .ok_or("embedding prefetch queue exceeds the memory budget")?;
-        total
-            .checked_add(queue)
-            .ok_or_else(|| "embedding prefetch queue exceeds the memory budget".into())
-    })
+    prefetch_queue_bytes_filtered(index, ranks, None)
+}
+
+pub(crate) fn prefetch_queue_bytes_filtered(
+    index: &Index,
+    ranks: usize,
+    plans: Option<&[TableStoragePlan]>,
+) -> Result<u64> {
+    if let Some(plans) = plans
+        && plans.len() != index.tables.len()
+    {
+        return Err("embedding table plan count mismatch".into());
+    }
+    index
+        .tables
+        .iter()
+        .enumerate()
+        .filter(|&(idx, _)| {
+            plans.is_none_or(|p| !p[idx].resident && p[idx].cache_bytes > 0)
+        })
+        .try_fold(0u64, |total, (_, table)| {
+            let lanes = if table.per_rank { ranks.max(1) } else { 1 } as u64;
+            let queue = table
+                .prefetch
+                .as_ref()
+                .map_or(0u64, |&(_, cap)| cap as u64)
+                .checked_mul(lanes)
+                .and_then(|rows| rows.checked_mul(std::mem::size_of::<i64>() as u64))
+                .ok_or("embedding prefetch queue exceeds the memory budget")?;
+            total
+                .checked_add(queue)
+                .ok_or_else(|| "embedding prefetch queue exceeds the memory budget".into())
+        })
 }
 
 /// Abstract staging frame interface shared between production pinned-host CUDA staging
@@ -2229,6 +2533,7 @@ impl Shared {
         })
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn load_readers_with_progress_cancel(
         index: Index,
@@ -2247,33 +2552,57 @@ impl Shared {
         progress_bytes: Option<&AtomicU64>,
         cancel: Option<&AtomicBool>,
     ) -> Result<PreparedReaders> {
-        let ram = storage == Storage::Ram;
-        if cache_bytes != 0 && ram {
-            return Err("embedding row cache requires disk table storage".into());
+        let table_storage =
+            plan_table_storage(&index.tables, max_tokens, storage, cache_bytes, resident_scales)?;
+        Self::load_readers_with_plans(
+            index,
+            files,
+            max_tokens,
+            &table_storage,
+            defer_row_cache,
+            workers,
+            gather_threads,
+            resident_scales,
+            thp,
+            load_readers,
+            budget,
+            progress_phase,
+            progress_bytes,
+            cancel,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn load_readers_with_plans(
+        index: Index,
+        files: &[Arc<std::fs::File>],
+        max_tokens: usize,
+        table_storage: &[TableStoragePlan],
+        defer_row_cache: bool,
+        workers: usize,
+        gather_threads: usize,
+        resident_scales: bool,
+        thp: ThpAdvice,
+        load_readers: usize,
+        budget: Option<&reader::LoaderBudget>,
+        progress_phase: Option<&Phase>,
+        progress_bytes: Option<&AtomicU64>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<PreparedReaders> {
+        if table_storage.len() != index.tables.len() {
+            return Err("embedding table plan count mismatch".into());
         }
         let index = Arc::new(index);
         let stats = Arc::new(Stats::default());
-        let total_bytes: u128 = index
-            .tables
-            .iter()
-            .map(|table| table.planes.total_nbytes())
-            .sum::<u128>()
-            .max(1);
         let table_readers = (load_readers / index.tables.len().max(1)).max(1);
         let mut table_plans = Vec::with_capacity(index.tables.len());
         let mut deferred_caches = Vec::with_capacity(index.tables.len());
-        for table in &index.tables {
-            let bytes = table.planes.total_nbytes();
-            let budget_bytes = if ram {
-                0
-            } else {
-                usize::try_from(cache_bytes as u128 * bytes / total_bytes)
-                    .map_err(|_| "embedding row cache exceeds host address range")?
-            };
+        for (table, storage_plan) in index.tables.iter().zip(table_storage) {
+            let budget_bytes = storage_plan.cache_bytes;
             let rows = max_tokens
                 .checked_mul(table.heads)
                 .ok_or("embedding row capacity exceeds host range")?;
-            let (row_cache, deferred) = if budget_bytes == 0 {
+            let (row_cache, deferred) = if storage_plan.resident || budget_bytes == 0 {
                 (reader::RowCacheInit::Disabled, None)
             } else if defer_row_cache {
                 (
@@ -2286,7 +2615,7 @@ impl Shared {
             } else {
                 (reader::RowCacheInit::Immediate(budget_bytes), None)
             };
-            table_plans.push((row_cache, rows));
+            table_plans.push((storage_plan.resident, row_cache, rows));
             deferred_caches.push(deferred);
         }
         let readers = if index.tables.len() > 1 {
@@ -2295,19 +2624,19 @@ impl Shared {
                 .iter()
                 .zip(&table_plans)
                 .enumerate()
-                .map(|(table_idx, (table, &(row_cache, rows)))| {
+                .map(|(table_idx, (table, &(table_ram, row_cache, rows)))| {
                     let stats = stats.clone();
                     let work: Box<dyn FnOnce() -> Result<reader::Reader> + Send + '_> =
                         Box::new(move || {
                             reader::Reader::from_files_with_progress_cancel(
                                 files,
                                 &table.planes,
-                                ram,
+                                table_ram,
                                 row_cache,
                                 rows,
                                 stats,
                                 workers,
-                                resident_scales && !ram,
+                                resident_scales && !table_ram,
                                 thp,
                                 table_readers,
                                 budget,
@@ -2329,16 +2658,16 @@ impl Shared {
                 .tables
                 .iter()
                 .zip(&table_plans)
-                .map(|(table, &(row_cache, rows))| {
+                .map(|(table, &(table_ram, row_cache, rows))| {
                     reader::Reader::from_files_with_progress_cancel(
                         files,
                         &table.planes,
-                        ram,
+                        table_ram,
                         row_cache,
                         rows,
                         stats.clone(),
                         workers,
-                        resident_scales && !ram,
+                        resident_scales && !table_ram,
                         thp,
                         table_readers,
                         budget,
@@ -2468,7 +2797,7 @@ impl Shared {
             let host_targets = Arc::new(HostTargets::new(ranks, per_rank));
             let mut senders = Vec::with_capacity(lanes);
             let mut workers = Vec::new();
-            let prefetch_cap = if prefetch {
+            let prefetch_cap = if prefetch && reader.has_row_cache() {
                 table.prefetch.as_ref().map_or(0, |&(_, cap)| cap)
             } else {
                 0
@@ -2582,6 +2911,10 @@ impl Shared {
 
     pub(crate) fn cache_bytes(&self) -> u64 {
         self.stats.cache_bytes.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn worker_count(&self) -> usize {
+        self.layers.iter().map(|layer| layer.workers.len()).sum()
     }
 
     fn validate_start(&self, table: usize, rank: usize, sequence: u64, rows: usize) -> Result<()> {
@@ -5801,5 +6134,207 @@ mod tests {
         )
         .unwrap();
         assert!(disk_reader.into_cached(&planes, 0, 8).is_err());
+    }
+
+    #[test]
+    fn hybrid_storage_promotes_earliest_layers_to_ram_and_caches_remaining_disk_tables() {
+        let small_rows = 64usize;
+        let large_rows = 4096usize;
+        let w_row = 64usize;
+        let s_row = 16usize;
+        let row_bytes = w_row + s_row;
+        let small_w = small_rows * w_row;
+        let small_s = small_rows * s_row;
+        let large_w = large_rows * w_row;
+        let large_s = large_rows * s_row;
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-hybrid-storage-{}.bin",
+            std::process::id()
+        ));
+        let _cleanup = TempFile(path.clone());
+        let mut data = vec![0u8; large_w + large_s];
+        for r in 0..large_rows {
+            for b in 0..w_row {
+                data[r * w_row + b] = ((r * 29 + b + 5) & 0xff) as u8;
+            }
+            for b in 0..s_row {
+                data[large_w + r * s_row + b] = ((r * 13 + b + 7) & 0xff) as u8;
+            }
+        }
+        std::fs::write(&path, &data).unwrap();
+        let file = Arc::new(crate::os::direct_file(&path, false).unwrap());
+        let planes_small = Planes::two(
+            Plane::single(0, 0, small_w, w_row),
+            Plane::single(0, large_w as u64, small_s, s_row),
+        );
+        let planes_large = Planes::two(
+            Plane::single(0, 0, large_w, w_row),
+            Plane::single(0, large_w as u64, large_s, s_row),
+        );
+        // Deliberately list layer 14 before layer 1 so ascending-layer promotion is exercised.
+        let index = Index {
+            tables: vec![
+                Table {
+                    layer: 14,
+                    planes: planes_large.clone(),
+                    partition: None,
+                    heads: 2,
+                    per_rank: false,
+                    weights: "w0".into(),
+                    scales: Some("s0".into()),
+                    hashes: "h0".into(),
+                    event: "e0".into(),
+                    request: None,
+                    prefetch: None,
+                },
+                Table {
+                    layer: 1,
+                    planes: planes_small.clone(),
+                    partition: None,
+                    heads: 2,
+                    per_rank: false,
+                    weights: "w1".into(),
+                    scales: Some("s1".into()),
+                    hashes: "h1".into(),
+                    event: "e1".into(),
+                    request: None,
+                    prefetch: None,
+                },
+            ],
+        };
+        let small_res = planes_small.weights.resident_bytes().unwrap() as u64;
+        // Budget fits layer 1 weights plus 128 KiB leftover row cache (smaller than layer 14's 256 KiB).
+        let budget = small_res + 128 * 1024;
+        let plans = plan_table_storage(&index.tables, 8, Storage::Hybrid, budget, true).unwrap();
+        assert!(!plans[0].resident, "later layer 14 should remain on disk");
+        assert!(plans[1].resident, "earlier layer 1 should promote to RAM");
+        assert_eq!(plans[0].cache_bytes, 128 * 1024);
+        assert_eq!(plans[1].cache_bytes, 0);
+
+        // Regression test: a nonzero post-promotion leftover smaller than CachedReader's minimum
+        // workspace + 1 four-row set must clamp to uncached disk (`cache_bytes == 0`) rather than
+        // failing startup inside `CachedReader::new` / `materialize_deferred_caches`.
+        let tiny_leftover = small_res + 1024;
+        let clamped_plans =
+            plan_table_storage(&index.tables, 8, Storage::Hybrid, tiny_leftover, true).unwrap();
+        assert!(clamped_plans[1].resident);
+        assert!(!clamped_plans[0].resident);
+        assert_eq!(clamped_plans[0].cache_bytes, 0);
+        let prepared_clamped = Shared::load_readers_with_progress_cancel(
+            index.clone(),
+            std::slice::from_ref(&file),
+            8,
+            Storage::Hybrid,
+            tiny_leftover,
+            true,
+            1,
+            2,
+            true,
+            ThpAdvice::Default,
+            2,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!prepared_clamped.has_deferred_caches());
+        let prepared_clamped = prepared_clamped.materialize_deferred_caches().unwrap();
+        assert!(!prepared_clamped.readers[0].has_row_cache());
+        assert!(!prepared_clamped.readers[1].has_row_cache());
+
+        // When no table promotes (`budget < small_res`), an intentionally tiny budget still fails
+        // explicitly rather than silently dropping the cache.
+        let tiny_unpromoted = Shared::load_readers_with_progress_cancel(
+            index.clone(),
+            std::slice::from_ref(&file),
+            8,
+            Storage::Hybrid,
+            1024,
+            false,
+            1,
+            2,
+            true,
+            ThpAdvice::Default,
+            2,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(tiny_unpromoted.is_err());
+
+        let prepared = Shared::load_readers_with_progress_cancel(
+            index,
+            std::slice::from_ref(&file),
+            8,
+            Storage::Hybrid,
+            budget,
+            true,
+            1,
+            2,
+            true,
+            ThpAdvice::Default,
+            2,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(prepared.has_deferred_caches());
+        let mut prepared = prepared.materialize_deferred_caches().unwrap();
+        assert!(!prepared.has_deferred_caches());
+        // Promoted RAM table skips advisory prefetch; cached disk table retains row cache.
+        assert!(!prepared.readers[1].has_row_cache());
+        assert!(prepared.readers[0].has_row_cache());
+        let mut index_with_prefetch = (*prepared.index).clone();
+        index_with_prefetch.tables[0].prefetch = Some(("p0".into(), 64));
+        index_with_prefetch.tables[1].prefetch = Some(("p1".into(), 64));
+        assert_eq!(
+            prefetch_queue_bytes_filtered(&index_with_prefetch, 2, Some(&plans)).unwrap(),
+            64 * std::mem::size_of::<i64>() as u64,
+            "prefetch queue budget must exclude RAM-promoted tables"
+        );
+
+        let ids = [2i64, 17, 41, 2];
+        let mut expected = vec![0u8; ids.len() * row_bytes];
+        for (slot, &id) in ids.iter().enumerate() {
+            let row = id as usize;
+            expected[slot * w_row..(slot + 1) * w_row]
+                .copy_from_slice(&data[row * w_row..(row + 1) * w_row]);
+            expected[ids.len() * w_row + slot * s_row..ids.len() * w_row + (slot + 1) * s_row]
+                .copy_from_slice(&data[large_w + row * s_row..large_w + (row + 1) * s_row]);
+        }
+
+        // Layer 1 (index 1) is RAM-resident: zero misses, served from RAM.
+        let mut out_ram = vec![0u8; ids.len() * row_bytes];
+        assert!(
+            !prepared.readers[1]
+                .gather_into_output(&planes_small, &ids, &mut out_ram)
+                .unwrap()
+        );
+        assert_eq!(out_ram, expected);
+        assert_eq!(prepared.stats.gathers_ram.load(Ordering::Relaxed), 1);
+        assert_eq!(prepared.stats.gathers_disk.load(Ordering::Relaxed), 0);
+
+        // Layer 14 (index 0) is disk-backed with row cache: misses first, hits second.
+        let mut out_disk = vec![0u8; ids.len() * row_bytes];
+        assert!(
+            prepared.readers[0]
+                .gather_into_output(&planes_large, &ids, &mut out_disk)
+                .unwrap()
+        );
+        assert_eq!(out_disk, expected);
+        prepared.readers[0].commit_misses();
+        out_disk.fill(0);
+        assert!(
+            !prepared.readers[0]
+                .gather_into_output(&planes_large, &ids, &mut out_disk)
+                .unwrap()
+        );
+        assert_eq!(out_disk, expected);
+        assert_eq!(prepared.stats.gathers_disk.load(Ordering::Relaxed), 1);
+        assert_eq!(prepared.stats.gathers_cache.load(Ordering::Relaxed), 1);
     }
 }

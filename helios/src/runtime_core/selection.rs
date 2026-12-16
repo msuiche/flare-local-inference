@@ -80,21 +80,19 @@ impl LoadOptions {
 
     pub(super) fn embedding_resident_scales(&self, has_scale_planes: bool, integrated: bool) -> bool {
         has_scale_planes
-            && self.embedding_table_storage.unwrap_or_default() == crate::engram::Storage::Disk
+            && self.embedding_table_storage.unwrap_or_default().uses_disk_cache()
             && self.embedding_table_resident_scales.unwrap_or(!integrated)
     }
 
     pub(super) fn embedding_prefetch(&self, cache_bytes: u64) -> bool {
         cache_bytes != 0
-            && self.embedding_table_storage.unwrap_or_default() == crate::engram::Storage::Disk
+            && self.embedding_table_storage.unwrap_or_default().uses_disk_cache()
             && !self.no_embedding_table_prefetch
     }
 
     pub(super) fn embedding_cache_bytes(&self, has_tables: bool, integrated: bool) -> u64 {
         self.embedding_table_cache_bytes.unwrap_or_else(|| {
-            if has_tables
-                && self.embedding_table_storage.unwrap_or_default() == crate::engram::Storage::Disk
-            {
+            if has_tables && self.embedding_table_storage.unwrap_or_default().uses_disk_cache() {
                 if integrated { 1 << 30 } else { 4 << 30 }
             } else {
                 0

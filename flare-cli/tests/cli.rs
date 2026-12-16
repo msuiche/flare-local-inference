@@ -464,7 +464,7 @@ fn usage_errors_identify_the_problem_before_accessing_files() {
                 "--embedding-table-storage",
                 "bad",
             ],
-            "possible values: disk, ram",
+            "possible values: disk, ram, hybrid",
         ),
         (
             vec!["run", "/nonexistent/model", "--max-concurrency", "0"],

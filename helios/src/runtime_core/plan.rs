@@ -215,8 +215,31 @@ pub fn plan_memory(
             "memory planning (--plan-memory) plans a single-host core; multi-host ranks agree on capacity at rendezvous",
         ));
     }
-    let engram_weight_bytes = staged
-        .engram
+    let embedding = plan_engram_accounting(
+        &staged.engram,
+        &staged.engram_tokens,
+        staged.has_scale_planes,
+        staged.staging_bytes,
+        &staged.options,
+    )?;
+    plan_ranks(
+        &staged.cores,
+        &staged.server_config,
+        &staged.options,
+        staged.active,
+        devices,
+        embedding,
+    )
+}
+
+fn plan_engram_accounting(
+    engram: &[(crate::engram::Index, Vec<usize>)],
+    engram_tokens: &[usize],
+    has_scale_planes: bool,
+    staging_bytes: u64,
+    options: &LoadOptions,
+) -> Result<EmbeddingAccounting> {
+    let engram_weight_bytes = engram
         .iter()
         .flat_map(|(index, _)| &index.tables)
         .try_fold(0u64, |bytes, table| {
@@ -224,8 +247,7 @@ pub fn plan_memory(
                 .checked_add(table.planes.weights.resident_bytes()? as u64)
                 .ok_or_else(|| invalid("embedding table weight size overflow"))
         })?;
-    let engram_scale_bytes = staged
-        .engram
+    let engram_scale_bytes = engram
         .iter()
         .flat_map(|(index, _)| &index.tables)
         .filter_map(|table| table.planes.scales.as_ref())
@@ -235,34 +257,28 @@ pub fn plan_memory(
                 .ok_or_else(|| invalid("embedding table scale size overflow"))
         })?;
     let engram_prefetch_queue_bytes =
-        staged.engram.iter().try_fold(0u64, |total, (index, ranks)| {
+        engram.iter().try_fold(0u64, |total, (index, ranks)| {
             total
                 .checked_add(crate::engram::prefetch_queue_bytes(index, ranks.len())?)
                 .ok_or_else(|| invalid("Engram prefetch queue size overflow"))
         })?;
-    let engram_plan = memory::plan_engram_host_memory(
-        !staged.engram.is_empty(),
-        staged.has_scale_planes,
+    let base_engram_plan = memory::plan_engram_host_memory(
+        !engram.is_empty(),
+        has_scale_planes,
         engram_weight_bytes,
         engram_scale_bytes,
-        staged.staging_bytes,
+        staging_bytes,
         engram_prefetch_queue_bytes,
         false,
-        &staged.options,
+        options,
     )?;
-    let embedding = EmbeddingAccounting {
+    let (engram_plan, _, _, _) =
+        memory::refine_hybrid_engram_plan(base_engram_plan, engram, engram_tokens, false, options)?;
+    Ok(EmbeddingAccounting {
         resident_bytes: engram_plan.resident_bytes,
-        staging_bytes: staged.staging_bytes,
+        staging_bytes,
         cache_bytes: engram_plan.cache_bytes,
-    };
-    plan_ranks(
-        &staged.cores,
-        &staged.server_config,
-        &staged.options,
-        staged.active,
-        devices,
-        embedding,
-    )
+    })
 }
 
 /// Size caches for `cores` as the loader would, from assumed device memory instead of
@@ -1249,5 +1265,62 @@ mod tests {
                 "expected ImageLimits::for_vision error, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn plan_engram_accounting_refines_hybrid_tables() {
+        use crate::engram::{Index, Plane, Planes, Storage, Table};
+
+        let make_table = |layer: u32, w_bytes: usize, s_bytes: usize| Table {
+            layer,
+            planes: Planes::two(Plane::single(0, 0, w_bytes, 64), Plane::single(0, 0, s_bytes, 8)),
+            partition: None,
+            heads: 1,
+            per_rank: false,
+            weights: format!("w{layer}"),
+            scales: Some(format!("s{layer}")),
+            hashes: format!("h{layer}"),
+            event: format!("e{layer}"),
+            request: None,
+            prefetch: Some((format!("p{layer}"), 64)),
+        };
+        let engram = vec![(
+            Index {
+                tables: vec![
+                    make_table(14, 200 << 20, 10 << 20),
+                    make_table(1, 100 << 20, 5 << 20),
+                ],
+            },
+            vec![0usize],
+        )];
+        let mut opts = LoadOptions::default();
+        opts.embedding_table_storage = Some(Storage::Hybrid);
+        opts.embedding_table_cache_bytes = Some(150 << 20);
+        // Discrete default (`integrated=false`) sets resident_scales=true, so L1 (100 MiB weights)
+        // promotes into RAM alongside both scale planes (15 MiB) and 50 MiB remains for L14's cache.
+        let partial = plan_engram_accounting(&engram, &[64], true, 8 << 20, &opts).unwrap();
+        assert_eq!(partial.resident_bytes, (100 + 5 + 10) << 20);
+        assert_eq!(partial.cache_bytes, 50 << 20);
+        assert_eq!(partial.staging_bytes, 8 << 20);
+
+        // Sub-minimum post-promotion leftover reports 0 cache_bytes in --plan-memory.
+        opts.embedding_table_cache_bytes = Some((100 << 20) + 1024);
+        let clamped = plan_engram_accounting(&engram, &[64], true, 8 << 20, &opts).unwrap();
+        assert_eq!(clamped.resident_bytes, (100 + 5 + 10) << 20);
+        assert_eq!(clamped.cache_bytes, 0);
+
+        // When all tables fit, resident_bytes covers every weight+scale plane and cache_bytes is 0.
+        opts.embedding_table_cache_bytes = Some(400 << 20);
+        let full = plan_engram_accounting(&engram, &[64], true, 8 << 20, &opts).unwrap();
+        assert_eq!(full.resident_bytes, (300 + 15) << 20);
+        assert_eq!(full.cache_bytes, 0);
+
+        // Verify plan_ranks propagates refined hybrid accounting into HostPlan.
+        let cores = [core(10 * GIB as usize, 4096, 1 << 20)];
+        let devices = [device(0, 20 * GIB)];
+        let plan = plan_ranks(&cores, &server_config(), &opts, 4, &devices, partial).unwrap();
+        assert_eq!(plan.host.engram_resident_bytes, (100 + 5 + 10) << 20);
+        assert_eq!(plan.host.embedding_cache_bytes, 50 << 20);
+        assert_eq!(plan.host.engram_staging_bytes, 8 << 20);
     }
 }

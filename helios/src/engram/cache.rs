@@ -85,7 +85,7 @@ pub(super) struct Insertion {
 }
 
 impl RowCache {
-    pub fn new(budget: usize, rows: usize, row_bytes: usize) -> Result<Self> {
+    pub(super) fn check_budget(budget: usize, rows: usize, row_bytes: usize) -> Result<(usize, usize)> {
         let history_bytes = (budget / 64).clamp(16, 1 << 20).next_power_of_two();
         let payload_budget = budget
             .checked_sub(history_bytes)
@@ -98,7 +98,11 @@ impl RowCache {
         if sets == 0 {
             return Err("embedding row cache budget cannot hold one four-row set".into());
         }
-        let capacity = sets * WAYS;
+        Ok((history_bytes, sets * WAYS))
+    }
+
+    pub fn new(budget: usize, rows: usize, row_bytes: usize) -> Result<Self> {
+        let (history_bytes, capacity) = Self::check_budget(budget, rows, row_bytes)?;
         let mut entries = Vec::new();
         entries
             .try_reserve_exact(capacity)

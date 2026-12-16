@@ -284,14 +284,28 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   all-pinned cores (explicit token targets fail cleanly when all KV planes are
   pinned and target exceeds device capacity).
 - **Auxiliary embedding tables (PLE / Engram).** `--embedding-table-storage
-  disk|ram` defaults to `disk`. `--embedding-table-workers 1|2|4|8` (disk-only;
+  disk|ram|hybrid` defaults to `disk`. `hybrid` greedily promotes complete
+  logical tables into host RAM in ascending layer order (atomically across
+  local rank groups on single-host multi-rank cores) while they fit inside
+  `--embedding-table-cache-size` (when `--embedding-table-resident-scales` is
+  active, scales are budgeted separately and only weight planes count against
+  `--embedding-table-cache-size`; `--embedding-table-cache-size 0` promotes no
+  tables and serves all tables uncached from disk). On integrated GPUs, promoted
+  tables commit as resident bytes before KV sizing while only leftover disk
+  row-cache bytes defer past KV, prefix-cache offload, and async-transfer
+  allocations; any remaining cache budget is split proportionally across
+  disk-backed tables (dropping any post-promotion leftover below `CachedReader`'s
+  minimum to uncached disk), and advisory lookahead prefetch runs only for
+  cached disk tables. `--embedding-table-workers 1|2|4|8` (disk and
+  hybrid disk-backed tables;
   default `4` Windows, `1` elsewhere) shares 128 I/O slots and 8 MiB staging
   per table (overlapping worker counters must not be subtracted from elapsed
   gather time). `--embedding-table-cache-size` defaults to `4 GiB` discrete /
   `1 GiB` unified memory (`0` disables; shared across tables and local ranks;
-  budgeted before KV sizing, committed before KV sizing on discrete GPUs and
-  after KV, prefix-cache offload, and async-transfer allocations on integrated
-  GPUs). `--embedding-table-resident-scales` /
+  in `hybrid` mode it also bounds promoted resident tables, which commit before
+  KV sizing on all GPUs, while disk row-cache bytes are budgeted before KV
+  sizing and committed before KV sizing on discrete GPUs or after KV,
+  prefix-cache offload, and async-transfer allocations on integrated GPUs). `--embedding-table-resident-scales` /
   `--no-embedding-table-resident-scales` defaults on discrete / off unified for
   tables with a scale plane (explicit enable fails without scale planes;
   additive to row cache; `flare_engram_resident_scale_bytes`). Advisory
