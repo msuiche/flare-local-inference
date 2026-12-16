@@ -608,6 +608,9 @@ impl Bootstrap {
             served_names,
             context_hint: optional_text("context_hint")?,
             capacity_hint: optional_text("capacity_hint")?,
+            video_dir: Some(optional_text("video_dir")?)
+                .filter(|dir| !dir.is_empty())
+                .map(std::path::PathBuf::from),
             bind: object
                 .get("bind")
                 .and_then(Value::as_str)

@@ -67,6 +67,11 @@ pub fn hub_cache_default(home: &Path) -> PathBuf {
     home.join(".cache/huggingface/hub")
 }
 
+/// Default directory for `/v1/videos` job records and completed MP4 files.
+pub fn default_video_root(home: &Path) -> PathBuf {
+    home.join(".cache/flare/videos")
+}
+
 fn cache_key(input: &str) -> Result<String, Failure> {
     flare_helios::core::cache::model_key(input).map_err(|error| error.to_string().into())
 }

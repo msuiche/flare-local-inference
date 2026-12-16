@@ -145,12 +145,13 @@ _FRAME_TELEMETRY_OUTPUT_KINDS = {
     p.LOGPROBS: "completion_logprobs",
     p.PROMPT_LOGPROBS: "prompt_logprobs",
 }
-_RATED_OUTPUT_KINDS = frozenset({p.VIDEO_RGB_U8, p.AUDIO_PCM_F32})
+_RATED_OUTPUT_KINDS = frozenset({p.VIDEO_RGB_U8, p.VIDEO_NV12_U8, p.AUDIO_PCM_F32})
 _VALID_OUTPUT_KINDS = frozenset({
     p.IMAGE_RGB_U8,
     p.IMAGE_RGBA_U8,
     p.IMAGE_PREVIEW_RGB_U8,
     p.VIDEO_RGB_U8,
+    p.VIDEO_NV12_U8,
     p.AUDIO_PCM_F32,
     p.TEXT_TOKENS,
     p.LOGPROBS,
@@ -257,6 +258,7 @@ def diffusion_inputs(kind, *, core_parameters=(), core_parameter_indexing=p.SUBM
         b("sampling_seed", p.SAMPLING_SEED),
         b("image_width", p.IMAGE_WIDTH),
         b("image_height", p.IMAGE_HEIGHT),
+        b("video_frames", p.VIDEO_FRAMES),
         b("diffusion_step_count", p.DIFFUSION_STEP_COUNT),
     ]
     if kind == "diffusion_encode":

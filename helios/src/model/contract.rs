@@ -61,7 +61,7 @@ contract_enum!(ValueSource {
     CopyConsumedTokens = 33, CopyGeneration = 34, CopyGrammarMask = 35,
     CopyGrammarCount = 36, ImageTensor = 37, ImageFeatureSlot = 38, PromptTargetToken = 39, SpeculativePrefixLimit = 40,
     PromptLookaheadToken = 41, PromptLookaheadLength = 42, CoreParameter = 43,
-    DiffusionStepIndex = 44, DiffusionStepCount = 45, ImageWidth = 46, ImageHeight = 47,
+    DiffusionStepIndex = 44, DiffusionStepCount = 45, ImageWidth = 46, ImageHeight = 47, VideoFrames = 48,
 });
 contract_enum!(InputIndexing { Scalar = 1, SubmissionRow = 2, RequestRow = 3, PackedToken = 4, ActiveRow = 5 });
 contract_enum!(StateAccessKind { Read = 1, Write = 2, ReadWrite = 3 });
@@ -83,6 +83,7 @@ contract_enum!(OutputKind {
     TextTokens = 6,
     Logprobs = 7,
     PromptLogprobs = 8,
+    VideoNv12U8 = 9,
 });
 
 impl GraphOperation {
@@ -112,6 +113,10 @@ impl OutputKind {
         matches!(self, Self::ImageRgbU8 | Self::ImageRgbaU8)
     }
 
+    pub const fn is_video_nv12_output(self) -> bool {
+        matches!(self, Self::VideoNv12U8)
+    }
+
     /// True for double-buffered per-frame telemetry outputs carried outside bulk `output_bindings`.
     pub const fn uses_frame_telemetry(self) -> bool {
         matches!(self, Self::TextTokens | Self::Logprobs | Self::PromptLogprobs)
@@ -129,11 +134,40 @@ impl OutputKind {
                 Some((width, height))
             }
             Self::VideoRgbU8
+            | Self::VideoNv12U8
             | Self::AudioPcmF32
             | Self::TextTokens
             | Self::Logprobs
             | Self::PromptLogprobs => None,
         }
+    }
+
+    /// Return `(width, height, frames)` for `[B, T, H * 3 / 2, W]` NV12 video buffer shapes.
+    pub fn video_nv12_dimensions(self, shape: &[usize]) -> Option<(u32, u32, u32)> {
+        if self != Self::VideoNv12U8 || shape.len() != 4 {
+            return None;
+        }
+        let frames = u32::try_from(shape[1]).ok().filter(|&t| t > 0)?;
+        let nv12_rows = shape[2];
+        if nv12_rows == 0 || nv12_rows % 3 != 0 {
+            return None;
+        }
+        let height = u32::try_from((nv12_rows / 3).checked_mul(2)?).ok()?;
+        let width = u32::try_from(shape[3]).ok().filter(|&w| w > 0 && w % 2 == 0)?;
+        Some((width, height, frames))
+    }
+
+    /// Return `(channels, samples_per_channel)` for `[B, C, S]` planar audio buffer shapes.
+    pub fn audio_geometry(self, shape: &[usize]) -> Option<(u8, usize)> {
+        if self != Self::AudioPcmF32 || shape.len() != 3 {
+            return None;
+        }
+        let channels = u8::try_from(shape[1]).ok().filter(|&c| c > 0)?;
+        let samples = shape[2];
+        if samples == 0 {
+            return None;
+        }
+        Some((channels, samples))
     }
 
     pub(crate) fn validate_buffer_layout_inner(
@@ -206,6 +240,27 @@ impl OutputKind {
                     .checked_mul(shape[2])
                     .and_then(|frames_h| frames_h.checked_mul(shape[3]))
                     .and_then(|voxels| voxels.checked_mul(3))
+            }
+            Self::VideoNv12U8 => {
+                if dtype != Dtype::Uint8
+                    || rate_hz == 0
+                    || shape.len() != 4
+                    || shape[1] == 0
+                    || u32::try_from(shape[1]).is_err()
+                    || shape[2] == 0
+                    || shape[2] % 3 != 0
+                    || (shape[2] / 3).checked_mul(2).and_then(|h| u32::try_from(h).ok()).is_none()
+                    || shape[3] == 0
+                    || shape[3] % 2 != 0
+                    || u32::try_from(shape[3]).is_err()
+                {
+                    return Err(
+                        "output buffer dtype, shape, or rate_hz violates canonical OutputKind layout",
+                    );
+                }
+                shape[1]
+                    .checked_mul(shape[2])
+                    .and_then(|rows| rows.checked_mul(shape[3]))
             }
             Self::AudioPcmF32 => {
                 if dtype != Dtype::Float32
@@ -1043,6 +1098,7 @@ impl PreparedContract {
                         | ValueSource::DiffusionStepCount
                         | ValueSource::ImageWidth
                         | ValueSource::ImageHeight
+                        | ValueSource::VideoFrames
                 ) && !is_diffusion_graph
                 {
                     return Err("diffusion value sources belong only to diffusion graphs".into());
@@ -1424,7 +1480,7 @@ mod tests {
             }, buffer],
             async_transfer_channels: 0,
             queued_upload_module: None,
-            graphs: vec![], peer_copy_graphs: vec![], tuning_graphs: vec![], persistent_workers: vec![],
+            graphs: vec![], peer_copy_graphs: vec![], tuning_graphs: vec![], persistent_workers: vec![], video_outputs: vec![],
         };
         view.validate(&manifest).unwrap();
         let mut missing = view.clone();
@@ -1912,7 +1968,7 @@ mod tests {
                     input_bindings: base_bindings, tuned_bindings: vec![],
                 },
             ],
-            peer_copy_graphs: vec![], tuning_graphs: vec![], persistent_workers: vec![],
+            peer_copy_graphs: vec![], video_outputs: Vec::new(), tuning_graphs: vec![], persistent_workers: vec![],
         };
 
         let contract = PreparedContract {

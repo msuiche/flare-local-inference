@@ -7,7 +7,7 @@
 use std::{fmt::Write as _, time::Duration};
 
 use super::{ExecutionManifest, Fence, FrameCompletion, Result, VecDeque, invalid};
-use crate::execution::{GraphDescriptor, GraphKind};
+use crate::execution::{GraphDescriptor, GraphKind, OutputReadback};
 
 pub(crate) trait PendingFrame {
     fn fence(&self) -> Fence;
@@ -204,43 +204,81 @@ pub(crate) fn pop_completed_front<P: PendingFrame>(pending: &mut VecDeque<P>) ->
     pending.pop_front()
 }
 
+fn host_output_bindings<'a>(
+    manifest: &'a ExecutionManifest,
+    graph_index: usize,
+    descriptor: &'a GraphDescriptor,
+) -> impl Iterator<Item = &'a OutputReadback> + 'a {
+    descriptor
+        .output_bindings
+        .iter()
+        .filter(move |binding| !manifest.is_video_output(graph_index, &binding.buffer_name))
+}
+
 /// Verify that a peer rank's bulk output readbacks agree with rank zero's copies.
 ///
 /// A binding with `rank_zero_only == false` is copied on every rank, and every rank
 /// registers that buffer with the same dtype, shape, and extent. Rank zero reports one
-/// copy per declared binding in declaration order; the peer reports one copy per
-/// all-rank binding, also in declaration order. Each all-rank copy must be present on
-/// both ranks with equal dtype, shape, and bytes. The published completion keeps rank
-/// zero's copy. `OutputReadback` declares no shard layout, so distinct per-rank
-/// contents are a contract violation rather than an output to assemble.
-fn validate_root_outputs(
+/// host-readback copy per non-video declared binding in declaration order, and one
+/// NVENC-encoded entry in `video_outputs` per `VIDEO_NV12_U8` binding in declaration
+/// order; peers report one copy per all-rank binding in declaration order and no video
+/// outputs. Each all-rank copy must be present on both ranks with equal dtype, shape,
+/// and bytes. The published completion keeps rank zero's copy. `OutputReadback` declares
+/// no shard layout, so distinct per-rank contents are a contract violation rather than
+/// an output to assemble.
+fn validate_root_outputs<'a>(
     root: &FrameCompletion,
-    descriptor: &GraphDescriptor,
-) -> Result<()> {
-    if root.outputs.len() != descriptor.output_bindings.len()
+    manifest: &'a ExecutionManifest,
+) -> Result<&'a GraphDescriptor> {
+    let descriptor = manifest
+        .graphs
+        .get(root.graph_index)
+        .ok_or_else(|| invalid("rank-zero completion references an unknown graph"))?;
+    let host_count = host_output_bindings(manifest, root.graph_index, descriptor).count();
+    if root.outputs.len() != host_count
         || root
             .outputs
             .iter()
-            .zip(&descriptor.output_bindings)
+            .zip(host_output_bindings(manifest, root.graph_index, descriptor))
             .any(|(output, binding)| output.buffer_name != binding.buffer_name)
     {
         return Err(invalid(
             "rank-zero output readbacks differ from the graph bindings",
         ));
     }
-    Ok(())
+    let video_bindings = || {
+        descriptor
+            .output_bindings
+            .iter()
+            .filter(|binding| manifest.is_video_output(root.graph_index, &binding.buffer_name))
+    };
+    if root.video_outputs.len() != video_bindings().count()
+        || root
+            .video_outputs
+            .iter()
+            .zip(video_bindings())
+            .any(|(output, binding)| output.buffer_name != binding.buffer_name)
+    {
+        return Err(invalid(
+            "rank-zero video outputs differ from the graph bindings",
+        ));
+    }
+    Ok(descriptor)
 }
 
 pub(crate) fn agree_outputs(
     root: &FrameCompletion,
     peer: &FrameCompletion,
-    descriptor: &GraphDescriptor,
+    manifest: &ExecutionManifest,
 ) -> Result<()> {
-    validate_root_outputs(root, descriptor)?;
+    let descriptor = validate_root_outputs(root, manifest)?;
+    if !peer.video_outputs.is_empty() {
+        return Err(invalid(
+            "peer reported video outputs for a rank-zero-only binding",
+        ));
+    }
     let all_rank_copies = || {
-        descriptor
-            .output_bindings
-            .iter()
+        host_output_bindings(manifest, root.graph_index, descriptor)
             .zip(&root.outputs)
             .filter(|(binding, _)| !binding.rank_zero_only)
     };
@@ -281,15 +319,13 @@ pub(crate) fn output_digest(bytes: &[u8]) -> [u8; OUTPUT_DIGEST_BYTES] {
 }
 
 /// Compute rank zero's expected `(buffer_name, nbytes, blake2b-256)` digests for every
-/// all-rank output binding of `descriptor` once per completing frame.
+/// all-rank host output binding of `root.graph_index` once per completing frame.
 pub(crate) fn root_output_digests(
     root: &FrameCompletion,
-    descriptor: &GraphDescriptor,
+    manifest: &ExecutionManifest,
 ) -> Result<Vec<OutputDigest>> {
-    validate_root_outputs(root, descriptor)?;
-    Ok(descriptor
-        .output_bindings
-        .iter()
+    let descriptor = validate_root_outputs(root, manifest)?;
+    Ok(host_output_bindings(manifest, root.graph_index, descriptor)
         .zip(&root.outputs)
         .filter(|(binding, _)| !binding.rank_zero_only)
         .map(|(binding, output)| OutputDigest {

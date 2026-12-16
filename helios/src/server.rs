@@ -27,6 +27,7 @@ pub use request::{PreparedRequest, prepare as prepare_request};
 mod runtime;
 mod stops;
 mod tokenize;
+mod videos;
 mod websocket;
 #[cfg(feature = "runtime-core")]
 mod session;
@@ -38,8 +39,10 @@ pub use config::Bootstrap;
 pub(crate) use config::{PreloadedFrontend, preload_frontend};
 pub use dashboard::view;
 pub use diffusion_runtime::{
-    DecodedImage, DiffusionEvent, DiffusionGeneration, DiffusionRequest, DiffusionRuntime,
+    DecodedAudio, DecodedImage, DecodedVideo, DiffusionEvent, DiffusionGeneration,
+    DiffusionRequest, DiffusionRuntime,
 };
+pub use videos::{VideoJobError, VideoJobRecord, VideoJobStatus};
 pub use metrics::Snapshot;
 pub use runtime::{Generation, GenerationEvent, ModelRuntime, Prompt, SleepReport, WakeReport};
 pub use crate::execution::{
@@ -145,6 +148,9 @@ pub struct ServerConfig {
     pub context_hint: String,
     /// Setting that raises request or page capacity, appended to capacity rejections.
     pub capacity_hint: String,
+    /// Directory storing `/v1/videos` job records and completed MP4 clips.
+    /// Defaults to a per-process temporary directory when unset by the caller.
+    pub video_dir: Option<std::path::PathBuf>,
     pub scheduling_policy: crate::scheduler::PolicyConfig,
     pub diffusion_scheduling_policy: crate::scheduler::DiffusionPolicyConfig,
     /// Put the server to sleep automatically after this idle duration with no active requests.
@@ -169,6 +175,7 @@ impl Default for ServerConfig {
             thinking_token_budget: None,
             context_hint: String::new(),
             capacity_hint: String::new(),
+            video_dir: None,
             scheduling_policy: crate::scheduler::PolicyConfig::default(),
             diffusion_scheduling_policy: crate::scheduler::DiffusionPolicyConfig::default(),
             sleep_on_idle: None,
@@ -376,6 +383,7 @@ struct HttpState {
     run: u64,
     ids: AtomicU64,
     api_key: Option<String>,
+    videos: Option<Arc<videos::VideoStore>>,
     thinking_token_budget: Option<u32>,
     context_hint: String,
     capacity_hint: String,
@@ -478,6 +486,40 @@ impl HttpState {
             ServingRuntime::Diffusion(diffusion) => diffusion.generate(requests),
             ServingRuntime::Text { model, .. } => model.generate_diffusion(requests),
         }
+    }
+
+    fn supports_video_diffusion(&self) -> std::result::Result<(), Error> {
+        if !self.capabilities.serves_video() {
+            return Err(Error::admission(
+                AdmissionError::Feature,
+                "video generation is not supported by this model core",
+            ));
+        }
+        match &self.runtime {
+            ServingRuntime::Diffusion(_) => Ok(()),
+            ServingRuntime::Text { model, .. } if model.supports_diffusion() => Ok(()),
+            ServingRuntime::Text { .. } => Err(Error::admission(
+                AdmissionError::Feature,
+                "video generation is not supported by this model core",
+            )),
+        }
+    }
+
+    fn generate_video_diffusion(
+        &self,
+        request: DiffusionRequest,
+    ) -> std::result::Result<DiffusionGeneration, Error> {
+        self.supports_video_diffusion()?;
+        let mut gens = match &self.runtime {
+            ServingRuntime::Diffusion(diffusion) => diffusion.generate(vec![request])?,
+            ServingRuntime::Text { model, .. } => model.generate_diffusion(vec![request])?,
+        };
+        gens.pop().ok_or_else(|| {
+            Error::execution(
+                ExecutionError::Worker,
+                "diffusion runtime returned no generation handle for video request",
+            )
+        })
     }
 
     /// Records the generated-token counter, retaining one sample at or before the window start.
@@ -613,6 +655,27 @@ impl Server {
             &model.contract,
             &manifest,
         )?);
+        for variant in &capabilities.video_outputs {
+            if !manifest.is_video_output(variant.graph_index, &variant.buffer) {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    format!(
+                        "VIDEO_NV12_U8 output {:?} in graph {} is not bound in ExecutionManifest",
+                        variant.buffer, variant.graph_name
+                    ),
+                )
+                .into());
+            }
+        }
+        let run = run_id();
+        let video_store = if capabilities.serves_video() {
+            let dir = config.video_dir.clone().unwrap_or_else(|| {
+                std::env::temp_dir().join(format!("flare-videos-{}-{run:x}", std::process::id()))
+            });
+            Some(Arc::new(videos::VideoStore::open(dir)?))
+        } else {
+            None
+        };
         config.validate_thinking_budget(&frontend, &model)?;
         let ingress_capacity = config
             .queue_capacity
@@ -678,9 +741,10 @@ impl Server {
             max_body_bytes: config.max_body_bytes,
             frontend_capacity: config.frontend_workers,
             ingress_capacity,
-            run: run_id(),
+            run,
             ids: AtomicU64::new(1),
             api_key: config.api_key.clone(),
+            videos: video_store,
             thinking_token_budget: config.thinking_token_budget,
             context_hint: config.context_hint.clone(),
             capacity_hint: config.capacity_hint.clone(),
@@ -994,16 +1058,29 @@ impl Drop for Server {
 /// and metrics expose no request content and stay unauthenticated.
 fn router(state: Arc<HttpState>, served_names: &[String], max_body_bytes: usize) -> Router {
     let tokenizer_names: Arc<[String]> = models::model_names(state.runtime.config(), served_names).into();
+    let model_catalog = Arc::new(models::ModelCatalog::new(
+        state.runtime.config(),
+        &state.capabilities,
+        served_names,
+        state.thinking_token_budget,
+    ));
     Router::new()
-        .merge(models::router(
-            state.runtime.config(),
-            &state.capabilities,
-            served_names,
-            state.thinking_token_budget,
-        ))
+        .merge(models::router_with_catalog(model_catalog.clone()))
         .route("/v1/images/generations", post(images::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/images/edits", post(images::edit).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/tokenize", post(tokenize::handle).layer(Extension(tokenizer_names)).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
+        .route(
+            "/v1/videos",
+            MethodRouter::new()
+                .post(
+                    videos::create
+                        .layer(Extension(model_catalog))
+                        .layer(middleware::from_fn_with_state(state.clone(), admit_http)),
+                )
+                .get(videos::list),
+        )
+        .route("/v1/videos/{id}", get(videos::retrieve).delete(videos::delete))
+        .route("/v1/videos/{id}/content", get(videos::content))
         .route("/v1/chat/completions", post(http::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/completions", post(http::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/messages", post(http::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))

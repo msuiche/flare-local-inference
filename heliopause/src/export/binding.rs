@@ -1602,6 +1602,7 @@ pub(crate) fn serving_metadata(
                     let rated = matches!(
                         kind,
                         helios_core::model::contract::OutputKind::VideoRgbU8
+                            | helios_core::model::contract::OutputKind::VideoNv12U8
                             | helios_core::model::contract::OutputKind::AudioPcmF32
                     );
                     if rated != (output.rate_hz > 0) {

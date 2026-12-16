@@ -161,6 +161,12 @@ impl Configuration {
                     serving.prefix_cache_disk = nonempty(self.paths.prefix_cache.as_deref())
                         .map(|path| expand(home, Path::new(path)));
                 }
+                run.video_dir = Some(match run.video_dir.take() {
+                    Some(dir) => expand(home, &dir),
+                    None => self
+                        .video_dir(home)
+                        .unwrap_or_else(|| crate::cache_support::default_video_root(home)),
+                });
                 serving.roce = self.roce_selection();
                 serving.hub.core_cache.get_or_insert(cache);
                 serving.hub.hub_cache = Some(hub_cache.clone());
@@ -493,6 +499,7 @@ disk_limit = "20GiB"
 [paths]
 core_cache = "~/cores"
 prefix_cache = "~/prefix"
+video_dir = "~/videos"
 hub_cache = "/checkpoint-cache"
 kernel_cache = "/kernels"
 export_staging = "/staging"
@@ -525,6 +532,24 @@ namespace = "publisher"
         assert_eq!(
             run.hub.core_cache.as_deref(),
             Some(Path::new("/home/test/cores"))
+        );
+        assert_eq!(
+            run.video_dir.as_deref(),
+            Some(Path::new("/home/test/videos"))
+        );
+        let (_, cli_override) = configured(
+            SETTINGS,
+            &["flare", "run", "model", "--video-dir", "~/custom-videos"],
+            &["org/model", "recipe"],
+        );
+        assert_eq!(
+            cli_override.video_dir.as_deref(),
+            Some(Path::new("/home/test/custom-videos"))
+        );
+        let (_, default_run) = configured("", &["flare", "run", "model"], &["org/model"]);
+        assert_eq!(
+            default_run.video_dir.as_deref(),
+            Some(Path::new("/home/test/.cache/flare/videos"))
         );
         let options = run.load_options();
         assert_eq!(options.max_concurrency, Some(4));

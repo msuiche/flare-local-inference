@@ -431,6 +431,7 @@ pub(crate) fn execution_manifest(value: &Bound<'_, PyAny>) -> PyResult<Execution
         async_transfer_channels: 0,
         queued_upload_module: None,
         peer_copy_graphs: Vec::new(),
+        video_outputs: Vec::new(),
         tuning_graphs,
         persistent_workers,
     })
@@ -1057,8 +1058,12 @@ impl NativeServer {
                     .collect::<PyResult<Vec<_>>>()
             })
             .transpose()?;
+        let mut manifest = manifest;
         let bootstrap = py
             .detach(|| crate::server::Bootstrap::load(config_json, &manifest))
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        manifest
+            .bind_video_outputs(&bootstrap.model.contract)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
         let server = match py.detach(|| {
             // SAFETY: The prepared owner retains every captured allocation and

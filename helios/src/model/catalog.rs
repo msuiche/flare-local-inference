@@ -210,8 +210,9 @@ fn validate_diffusion_inner(
     }
 
     let capabilities = crate::model::CoreCapabilities::from_contract(&config.contract, manifest)?;
-    if capabilities.image_outputs.is_empty() {
-        return Err("prepared diffusion model declares no image output ports".into());
+    capabilities.validate_unique_video_variants(manifest)?;
+    if capabilities.image_outputs.is_empty() && capabilities.video_outputs.is_empty() {
+        return Err("prepared diffusion model declares no image or video output ports".into());
     }
     Ok(())
 }

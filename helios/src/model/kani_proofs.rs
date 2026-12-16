@@ -201,7 +201,7 @@ fn output_readback_bytes_matches_wide_arithmetic_and_rejects_overflow() {
 fn output_kind_canonical_layout_matches_wide_byte_arithmetic() {
     use crate::execution::Dtype;
 
-    let kind = match kani::any::<u8>() % 8 {
+    let kind = match kani::any::<u8>() % 9 {
         0 => OutputKind::ImageRgbU8,
         1 => OutputKind::ImageRgbaU8,
         2 => OutputKind::ImagePreviewRgbU8,
@@ -209,7 +209,8 @@ fn output_kind_canonical_layout_matches_wide_byte_arithmetic() {
         4 => OutputKind::AudioPcmF32,
         5 => OutputKind::TextTokens,
         6 => OutputKind::Logprobs,
-        _ => OutputKind::PromptLogprobs,
+        7 => OutputKind::PromptLogprobs,
+        _ => OutputKind::VideoNv12U8,
     };
     let dtype = match kani::any::<u8>() % 8 {
         0 => Dtype::Bool,
@@ -271,6 +272,18 @@ fn output_kind_canonical_layout_matches_wide_byte_arithmetic() {
                 {
                     Some((shape[1] as u128) * (shape[2] as u128) * (shape[3] as u128) * 3)
                 }
+                OutputKind::VideoNv12U8
+                    if dtype == Dtype::Uint8
+                        && rate_hz > 0
+                        && shape.len() == 4
+                        && shape[1] > 0
+                        && shape[2] > 0
+                        && shape[2] % 3 == 0
+                        && shape[3] > 0
+                        && shape[3] % 2 == 0 =>
+                {
+                    Some((shape[1] as u128) * (shape[2] as u128) * (shape[3] as u128))
+                }
                 OutputKind::AudioPcmF32
                     if dtype == Dtype::Float32
                         && rate_hz > 0
@@ -299,6 +312,14 @@ fn output_kind_canonical_layout_matches_wide_byte_arithmetic() {
             }
             OutputKind::VideoRgbU8 | OutputKind::AudioPcmF32 => {
                 assert_eq!(kind.image_dimensions(shape), None);
+                assert_eq!(kind.video_nv12_dimensions(shape), None);
+            }
+            OutputKind::VideoNv12U8 => {
+                assert_eq!(kind.image_dimensions(shape), None);
+                assert_eq!(
+                    kind.video_nv12_dimensions(shape),
+                    Some((shape[3] as u32, ((shape[2] / 3) * 2) as u32, shape[1] as u32))
+                );
             }
             OutputKind::TextTokens | OutputKind::Logprobs | OutputKind::PromptLogprobs => {
                 unreachable!();

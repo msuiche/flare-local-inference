@@ -370,6 +370,7 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
         ("paths", "core_cache"): '"/tmp/cores"',
         ("paths", "prefix_cache"): '"/tmp/prefix"',
         ("paths", "hub_cache"): '"/tmp/hub"',
+        ("paths", "video_dir"): '"/tmp/videos"',
         ("roce", "devices"): '["rocep1s0f1", "roceP2p1s0f1"]',
         ("roce", "traffic_class"): "106",
         ("preparation", "checkout"): '"/tmp/recipes"',

@@ -129,6 +129,7 @@ jobs:
             async_transfer::worker::cuda_tests \
             runtime_core::payload::tests \
             runtime_core::sleep::tests \
+            execution::transport::confidence_tests::video_nv12_graph_encodes_on_gpu_and_muxes_with_coemitted_audio \
             offload::transfer::gpu_codec::imp::tests::live_cuda_gpu_codec_sleep_release_and_wake_reallocate_round_trips_bit_exact
           cargo test --locked --release --manifest-path helios/Cargo.toml --features runtime-core,server --lib -- \
             --ignored --exact --test-threads=1 \

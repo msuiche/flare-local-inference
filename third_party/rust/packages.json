@@ -7182,6 +7182,30 @@
     ]
   },
   {
+    "name": "tinymp4",
+    "version": "0.1.0",
+    "license": "Apache-2.0",
+    "source": "git+https://github.com/lukealonso/tinymp4?rev=216edeaed38ee8c8bf9ac291fc5c529779eb1acf#216edeaed38ee8c8bf9ac291fc5c529779eb1acf",
+    "source_url": "https://github.com/lukealonso/tinymp4/tree/216edeaed38ee8c8bf9ac291fc5c529779eb1acf",
+    "targets": {
+      "x86_64-unknown-linux-gnu": [
+        "runtime"
+      ],
+      "aarch64-unknown-linux-gnu": [
+        "runtime"
+      ],
+      "x86_64-pc-windows-msvc": [
+        "runtime"
+      ],
+      "aarch64-pc-windows-msvc": [
+        "runtime"
+      ]
+    },
+    "license_files": [
+      "tinymp4-0.1.0/LICENSE"
+    ]
+  },
+  {
     "name": "tinystr",
     "version": "0.8.4",
     "license": "Unicode-3.0",

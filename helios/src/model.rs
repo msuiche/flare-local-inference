@@ -23,7 +23,9 @@ use crate::{
     scheduler::{SchedulerCapabilities, SchedulerLimits},
 };
 pub use admission::{Admission, AdmissionGrammar};
-pub use capabilities::{CoreCapabilities, ImageOutputVariant, Modality};
+pub use capabilities::{
+    AudioOutputSpec, CoreCapabilities, ImageOutputVariant, Modality, VideoOutputVariant,
+};
 pub use contract::PreparedContract;
 pub use inputs::{InputStep, pack_inputs};
 pub use packing::Inputs;

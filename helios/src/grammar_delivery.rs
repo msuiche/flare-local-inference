@@ -3297,6 +3297,7 @@ mod cuda_tests {
             async_transfer_channels: 0,
             queued_upload_module: None,
             peer_copy_graphs: vec![],
+            video_outputs: vec![],
             tuning_graphs: vec![],
             persistent_workers: vec![],
         };

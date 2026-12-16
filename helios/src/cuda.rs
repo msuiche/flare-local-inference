@@ -1296,6 +1296,10 @@ impl Stream {
         })
     }
 
+    pub(crate) fn raw_handle(&self) -> *mut c_void {
+        self.handle as *mut c_void
+    }
+
     pub(crate) fn synchronize(&self) -> Result<()> {
         self.driver.check("cuStreamSynchronize", unsafe {
             (self.driver.stream_synchronize)(self.handle as Handle)

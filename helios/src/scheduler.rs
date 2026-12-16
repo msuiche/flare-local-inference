@@ -12,8 +12,8 @@ pub use checkpoints::CheckpointAccounting;
 pub mod diffusion;
 pub use diffusion::{
     DiffusionCatalog, DiffusionCompletionEvent, DiffusionCostKey, DiffusionGraphEntry,
-    DiffusionLane, DiffusionPhase, DiffusionPlan, DiffusionPolicyConfig, DiffusionRequestSpec,
-    DiffusionResolution, DiffusionScheduler, DiffusionStep,
+    DiffusionLane, DiffusionOutputKind, DiffusionPhase, DiffusionPlan, DiffusionPolicyConfig,
+    DiffusionRequestSpec, DiffusionResolution, DiffusionScheduler, DiffusionStep,
 };
 mod learning;
 mod policy;
@@ -5906,14 +5906,17 @@ mod tail_balance_tests {
             resolutions: vec![diffusion::DiffusionResolution {
                 width: 512,
                 height: 512,
-                channels: 3,
+                output_kind: diffusion::DiffusionOutputKind::Image { channels: 3 },
                 patch_tokens: 1024,
             }],
             output_buffers: vec!["image".into()],
+            audio_outputs: vec![None],
+            image_variant_count: 1,
             min_steps: 1,
             max_steps: 16,
             default_steps: 4,
             default_resolution: 0,
+            default_video_resolution: None,
             encode_graphs: vec![diffusion::DiffusionGraphEntry {
                 graph_index: 100,
                 kind: GraphKind::DiffusionEncode,

@@ -41,6 +41,7 @@ Embedded native code may have additional terms in the linked license files.
 | pulldown-cmark-to-cmark 22.0.3 | Build/proc-macro only | [source](https://crates.io/api/v1/crates/pulldown-cmark-to-cmark/22.0.3/download) | [LICENSE-APACHE](pulldown-cmark-to-cmark-22.0.3/LICENSE-APACHE) |
 | spm_precompiled 0.1.4 | Runtime | [source](https://crates.io/api/v1/crates/spm_precompiled/0.1.4/download) | [LICENSE](spm_precompiled-0.1.4/LICENSE) |
 | sync_wrapper 1.0.2 | Runtime | [source](https://crates.io/api/v1/crates/sync_wrapper/1.0.2/download) | [LICENSE](sync_wrapper-1.0.2/LICENSE) |
+| tinymp4 0.1.0 | Runtime | [source](https://github.com/lukealonso/tinymp4/tree/216edeaed38ee8c8bf9ac291fc5c529779eb1acf) | [LICENSE](tinymp4-0.1.0/LICENSE) |
 | tokenizers 0.23.2 | Runtime | [source](https://crates.io/api/v1/crates/tokenizers/0.23.2/download) | [LICENSE](tokenizers-0.23.2/LICENSE) |
 | unicode-general-category 1.1.0 | Runtime | [source](https://crates.io/api/v1/crates/unicode-general-category/1.1.0/download) | [LICENSE](unicode-general-category-1.1.0/LICENSE) |
 

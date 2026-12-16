@@ -9,7 +9,7 @@ use super::{
 };
 use crate::execution::{
     BufferDescriptor, BufferReadback, CompletionRecord, Dtype, ExecutionTiming, GraphKind,
-    OutputReadback,
+    OutputReadback, VideoOutputBinding, EncodedVideoOutput,
 };
 use std::collections::{BTreeSet, HashSet};
 
@@ -57,7 +57,7 @@ fn completion(fence: u64, graph: usize) -> FrameCompletion {
         prompt_logprobs: None,
         proposal_confidence: None,
         speculative_survival: None,
-        outputs: Vec::new(),
+        outputs: Vec::new(), video_outputs: Vec::new(),
     }
 }
 
@@ -764,8 +764,8 @@ fn single_flag_step_barriers_maps_grammar_non_pipelining_and_oob_graphs() {
 
 #[test]
 fn rank_outputs_agree_only_when_every_all_rank_copy_is_identical() {
-    let mut descriptor = manifest().graphs[0].clone();
-    descriptor.output_bindings = vec![
+    let mut base = manifest();
+    base.graphs[0].output_bindings = vec![
         OutputReadback {
             buffer_name: "rgb".into(),
             rank_zero_only: false,
@@ -803,11 +803,11 @@ fn rank_outputs_agree_only_when_every_all_rank_copy_is_identical() {
     let sound = || readback("audio", Dtype::Float32, &[1, 2], &audio);
 
     // A peer reports one copy per all-rank binding and no copy of the rank-zero-only binding.
-    agree_outputs(&root, &peer_copies(vec![rgb(), sound()]), &descriptor).unwrap();
+    agree_outputs(&root, &peer_copies(vec![rgb(), sound()]), &base).unwrap();
 
     // Rank zero keeps its own copy of a binding that peers skip.
-    let mut rank_zero_only = descriptor.clone();
-    for binding in &mut rank_zero_only.output_bindings {
+    let mut rank_zero_only = base.clone();
+    for binding in &mut rank_zero_only.graphs[0].output_bindings {
         binding.rank_zero_only = true;
     }
     agree_outputs(&root, &peer_copies(Vec::new()), &rank_zero_only).unwrap();
@@ -826,7 +826,7 @@ fn rank_outputs_agree_only_when_every_all_rank_copy_is_identical() {
                 readback("rgb", Dtype::Uint8, &[1, 2, 2, 2], &changed_image),
                 sound(),
             ]),
-            &descriptor,
+            &base,
         ),
         differs,
     );
@@ -837,7 +837,7 @@ fn rank_outputs_agree_only_when_every_all_rank_copy_is_identical() {
                 readback("rgb", Dtype::Uint8, &[1, 2, 2, 2], &image[..7]),
                 sound(),
             ]),
-            &descriptor,
+            &base,
         ),
         differs,
     );
@@ -848,7 +848,7 @@ fn rank_outputs_agree_only_when_every_all_rank_copy_is_identical() {
                 readback("rgb", Dtype::Int32, &[1, 2, 2, 2], &image),
                 sound(),
             ]),
-            &descriptor,
+            &base,
         ),
         differs,
     );
@@ -859,18 +859,18 @@ fn rank_outputs_agree_only_when_every_all_rank_copy_is_identical() {
                 readback("rgb", Dtype::Uint8, &[1, 4, 2], &image),
                 sound(),
             ]),
-            &descriptor,
+            &base,
         ),
         differs,
     );
 
     // A missing, extra, reordered, or rank-zero-only peer copy fails closed.
     error(
-        agree_outputs(&root, &peer_copies(vec![rgb()]), &descriptor),
+        agree_outputs(&root, &peer_copies(vec![rgb()]), &base),
         "peer output readback count differs from the graph bindings",
     );
     error(
-        agree_outputs(&root, &peer_copies(vec![rgb(), sound(), sound()]), &descriptor),
+        agree_outputs(&root, &peer_copies(vec![rgb(), sound(), sound()]), &base),
         "peer output readback count differs from the graph bindings",
     );
     error(
@@ -881,12 +881,12 @@ fn rank_outputs_agree_only_when_every_all_rank_copy_is_identical() {
                 rgb(),
                 sound(),
             ]),
-            &descriptor,
+            &base,
         ),
         "peer output readback count differs from the graph bindings",
     );
     error(
-        agree_outputs(&root, &peer_copies(vec![sound(), rgb()]), &descriptor),
+        agree_outputs(&root, &peer_copies(vec![sound(), rgb()]), &base),
         "output readback \"rgb\" differs between rank zero and the peer",
     );
 
@@ -896,7 +896,7 @@ fn rank_outputs_agree_only_when_every_all_rank_copy_is_identical() {
         ..completion(1, 0)
     };
     error(
-        agree_outputs(&incomplete, &peer_copies(vec![rgb(), sound()]), &descriptor),
+        agree_outputs(&incomplete, &peer_copies(vec![rgb(), sound()]), &base),
         "rank-zero output readbacks differ from the graph bindings",
     );
     let reordered = FrameCompletion {
@@ -908,7 +908,7 @@ fn rank_outputs_agree_only_when_every_all_rank_copy_is_identical() {
         ..completion(1, 0)
     };
     error(
-        agree_outputs(&reordered, &peer_copies(vec![rgb(), sound()]), &descriptor),
+        agree_outputs(&reordered, &peer_copies(vec![rgb(), sound()]), &base),
         "rank-zero output readbacks differ from the graph bindings",
     );
 }
@@ -916,8 +916,8 @@ fn rank_outputs_agree_only_when_every_all_rank_copy_is_identical() {
 
 #[test]
 fn rank_output_digests_agree_only_when_length_and_blake2b_match() {
-    let mut descriptor = manifest().graphs.remove(0);
-    descriptor.output_bindings = vec![
+    let mut base = manifest();
+    base.graphs[0].output_bindings = vec![
         OutputReadback {
             buffer_name: "rgb".into(),
             rank_zero_only: false,
@@ -947,7 +947,7 @@ fn rank_output_digests_agree_only_when_length_and_blake2b_match() {
         ],
         ..completion(1, 0)
     };
-    let expected = root_output_digests(&root, &descriptor).unwrap();
+    let expected = root_output_digests(&root, &base).unwrap();
     assert_eq!(expected.len(), 2);
     agree_output_digests(&expected, &expected).unwrap();
 
@@ -979,7 +979,115 @@ fn rank_output_digests_agree_only_when_length_and_blake2b_match() {
         ..completion(1, 0)
     };
     error(
-        root_output_digests(&bad_root, &descriptor).map(|_| ()),
+        root_output_digests(&bad_root, &base).map(|_| ()),
         "rank-zero output readbacks differ from the graph bindings",
+    );
+}
+
+#[test]
+fn rank_outputs_agree_for_nvenc_video_only_video_audio_and_video_before_all_rank() {
+    let video_result = |name: &str| EncodedVideoOutput {
+        buffer_name: name.into(),
+        result: Ok(tinymp4::EncodedH264Clip {
+            width: 640,
+            height: 360,
+            fps: 24,
+            sps: vec![0x67, 0x64],
+            pps: vec![0x68, 0xee],
+            frames: vec![],
+        }),
+    };
+    let readback = |name: &str, bytes: &[u8]| BufferReadback {
+        buffer_name: name.into(),
+        dtype: Dtype::Float32,
+        shape: vec![1, 2, bytes.len() / 8],
+        bytes: bytes.to_vec(),
+    };
+    let audio_bytes = vec![1u8, 2, 3, 4, 5, 6, 7, 8];
+
+    // 1. Video-only decode graph: rank 0 emits video_outputs and empty host outputs; peer emits empty.
+    let mut video_only = manifest();
+    video_only.graphs[0].output_bindings = vec![OutputReadback {
+        buffer_name: "video_nv12".into(),
+        rank_zero_only: true,
+    }];
+    video_only.video_outputs = vec![VideoOutputBinding {
+        graph_index: 0,
+        buffer_name: "video_nv12".into(),
+        width: 640,
+        height: 360,
+        frames: 24,
+        fps: 24,
+    }];
+    let root_video_only = FrameCompletion {
+        outputs: Vec::new(),
+        video_outputs: vec![video_result("video_nv12")],
+        ..completion(1, 0)
+    };
+    let peer_empty = completion(1, 0);
+    agree_outputs(&root_video_only, &peer_empty, &video_only).unwrap();
+    let digests = root_output_digests(&root_video_only, &video_only).unwrap();
+    assert!(digests.is_empty());
+    agree_output_digests(&digests, &[]).unwrap();
+
+    // Missing video_outputs on rank 0 or unexpected peer video_outputs must fail closed.
+    let root_missing_video = completion(1, 0);
+    error(
+        agree_outputs(&root_missing_video, &peer_empty, &video_only),
+        "rank-zero video outputs differ from the graph bindings",
+    );
+    error(
+        root_output_digests(&root_missing_video, &video_only).map(|_| ()),
+        "rank-zero video outputs differ from the graph bindings",
+    );
+    let peer_with_video = FrameCompletion {
+        video_outputs: vec![video_result("video_nv12")],
+        ..completion(1, 0)
+    };
+    error(
+        agree_outputs(&root_video_only, &peer_with_video, &video_only),
+        "peer reported video outputs for a rank-zero-only binding",
+    );
+
+    // 2. Video + co-emitted rank-zero-only audio: rank 0 has [audio] in outputs and [video_nv12] in video_outputs.
+    let mut video_plus_audio = video_only.clone();
+    video_plus_audio.graphs[0].output_bindings.push(OutputReadback {
+        buffer_name: "audio_pcm".into(),
+        rank_zero_only: true,
+    });
+    let root_va = FrameCompletion {
+        outputs: vec![readback("audio_pcm", &audio_bytes)],
+        video_outputs: vec![video_result("video_nv12")],
+        ..completion(1, 0)
+    };
+    agree_outputs(&root_va, &peer_empty, &video_plus_audio).unwrap();
+    assert!(root_output_digests(&root_va, &video_plus_audio).unwrap().is_empty());
+
+    // 3. Video declared BEFORE an all-rank host binding: zip must align the all-rank binding without shifting.
+    let mut video_before_all_rank = video_only.clone();
+    video_before_all_rank.graphs[0].output_bindings.push(OutputReadback {
+        buffer_name: "audio_pcm".into(),
+        rank_zero_only: false,
+    });
+    let peer_audio = FrameCompletion {
+        outputs: vec![readback("audio_pcm", &audio_bytes)],
+        ..completion(1, 0)
+    };
+    agree_outputs(&root_va, &peer_audio, &video_before_all_rank).unwrap();
+    let expected_digests = root_output_digests(&root_va, &video_before_all_rank).unwrap();
+    assert_eq!(expected_digests.len(), 1);
+    assert_eq!(expected_digests[0].buffer_name, "audio_pcm");
+    assert_eq!(expected_digests[0].nbytes, audio_bytes.len());
+    agree_output_digests(&expected_digests, &expected_digests).unwrap();
+
+    let mut wrong_audio = audio_bytes.clone();
+    wrong_audio[0] ^= 0xff;
+    let peer_wrong_audio = FrameCompletion {
+        outputs: vec![readback("audio_pcm", &wrong_audio)],
+        ..completion(1, 0)
+    };
+    error(
+        agree_outputs(&root_va, &peer_wrong_audio, &video_before_all_rank),
+        "output readback \"audio_pcm\" differs between rank zero and the peer",
     );
 }

@@ -109,8 +109,10 @@ docker run --rm --name flare \
   ([signing and local development](cli-design.md#signing-and-local-development)).
 - **GPU mapping.** Docker `--gpus` selects host devices with
   `capabilities=compute` (no CUDA runtime, cuBLAS, or NCCL required in the
-  image); Flare `--gpus` indexes container-visible devices (host `device=4,5`
-  maps to Flare `--gpus 0,1`).
+  image); video-generation cores require `capabilities=compute,video` so the
+  NVIDIA container runtime exposes the host NVENC library
+  (`libnvidia-encode.so.1`). Flare `--gpus` indexes container-visible devices
+  (host `device=4,5` maps to Flare `--gpus 0,1`).
 - **Signals, auth, and mDNS.** `flare` runs as PID 1 and drains replay on
   `SIGTERM` within `--stop-timeout` (pass `--api-key-file` for auth). A
   `0.0.0.0` listener triggers [mDNS advertisement](api.md#mdns-advertisement),

@@ -209,7 +209,7 @@ pub(super) fn manifest() -> ExecutionManifest {
         graphs: vec![graph],
         async_transfer_channels: 0,
         queued_upload_module: None,
-        peer_copy_graphs: vec![],
+        peer_copy_graphs: vec![], video_outputs: Vec::new(),
     }
 }
 
@@ -1030,7 +1030,7 @@ fn packed_combined_peer_agreement_checks_the_complete_committed_vector() {
     vector.offered_drafts = 1;
     let record = CompletionRecord { generation: 1, submission_sequence: 1, consumed_tokens: 65,
         token_id: -1, status: 1, vector: Some(vector), ..Default::default() };
-    let completion = || FrameCompletion { speculative_survival: None, prompt_logprobs: None, outputs: vec![], fence: crate::cache::Fence(1), graph_index: 0,
+    let completion = || FrameCompletion { speculative_survival: None, prompt_logprobs: None, outputs: vec![], video_outputs: Vec::new(), fence: crate::cache::Fence(1), graph_index: 0,
         records: vec![record.clone(); 4].into(), timing: Default::default(), logprobs: None, proposal_confidence: None };
     for mutation in 0..5 {
         let root = completion(); let mut peer = completion();
@@ -1052,7 +1052,7 @@ fn packed_combined_peer_agreement_ignores_only_undefined_inactive_vector_payload
     let active = CompletionRecord { generation: 1, submission_sequence: 1, consumed_tokens: 65,
         token_id: -1, status: 1, vector: Some(TokenVector { verification_width: 6, tokens: vec![-1; 16], ..Default::default() }),
         ..Default::default() };
-    let mut root = FrameCompletion { speculative_survival: None, prompt_logprobs: None, outputs: vec![], fence: crate::cache::Fence(1), graph_index: 0,
+    let mut root = FrameCompletion { speculative_survival: None, prompt_logprobs: None, outputs: vec![], video_outputs: Vec::new(), fence: crate::cache::Fence(1), graph_index: 0,
         records: vec![active.clone(); 4].into(), timing: Default::default(), logprobs: None, proposal_confidence: None };
     root.records[3].status = 0;
     let mut peer_records = root.records.clone();
@@ -1066,7 +1066,7 @@ fn packed_combined_peer_agreement_ignores_only_undefined_inactive_vector_payload
         let bytes: Vec<_> = records.iter().flat_map(|r| r.fields()).flat_map(i64::to_le_bytes).collect();
         transport::decode_records(&bytes, crate::cache::Fence(1), 4, VECTOR_RECORD_FIELDS).unwrap();
     }
-    let mut peer = FrameCompletion { speculative_survival: None, prompt_logprobs: None, outputs: vec![], records: peer_records, fence: root.fence, graph_index: root.graph_index,
+    let mut peer = FrameCompletion { speculative_survival: None, prompt_logprobs: None, outputs: vec![], video_outputs: Vec::new(), records: peer_records, fence: root.fence, graph_index: root.graph_index,
         timing: Default::default(), logprobs: None, proposal_confidence: None };
     parallel::agree_speculative(&root, &peer).unwrap();
     peer.records[3].generation += 1;
@@ -1902,4 +1902,150 @@ fn grammar_delivery_manifest_rejects_overlapping_engram_readiness_interval() {
 
     // Interval 1 with 2 total intervals (1 engram + 1 grammar) is accepted.
     make_manifest(2, 1).validate().unwrap();
+}
+
+#[test]
+fn video_outputs_require_rank_zero_output_binding_and_bypass_host_readback_budget() {
+    use crate::model::contract::{GraphContract, GraphOperation, OutputBinding, OutputKind};
+
+    let width = 64usize;
+    let height = 32usize;
+    let nv12_h = height * 3 / 2;
+    let frames = 8usize;
+    let video_bytes = frames * nv12_h * width;
+    let audio_samples = 8_000usize;
+    let audio_bytes = 2 * audio_samples * 4;
+
+    let mut base = manifest();
+    base.buffers.push(BufferDescriptor {
+        name: "video_nv12".into(),
+        address: 0x30_0000,
+        nbytes: video_bytes,
+        dtype: Dtype::Uint8,
+        shape: vec![1, frames, nv12_h, width],
+        strides: vec![video_bytes, nv12_h * width, width, 1],
+    });
+    base.buffers.push(BufferDescriptor {
+        name: "audio_pcm".into(),
+        address: 0x40_0000,
+        nbytes: audio_bytes,
+        dtype: Dtype::Float32,
+        shape: vec![1, 2, audio_samples],
+        strides: vec![2 * audio_samples, audio_samples, 1],
+    });
+    base.graphs.push(GraphDescriptor {
+        name: "decode_video".into(),
+        kind: GraphKind::DiffusionDecode,
+        sampling_mode: SamplingMode::General,
+        handle: 0x104,
+        batch_capacity: 1,
+        token_capacity: 64,
+        packed_token_capacity: 0,
+        prefill_capacity: 0,
+        confidence_width: 0,
+        draft_tokens: 0,
+        estimated_duration_ns: 0,
+        input_bindings: vec![
+            InputBinding {
+                buffer_name: "frame_index".into(),
+                host_offset: 0,
+                nbytes: 4,
+            },
+            InputBinding {
+                buffer_name: "submission_sequence".into(),
+                host_offset: 8,
+                nbytes: 8,
+            },
+        ],
+        tuned_bindings: vec![],
+        output_bindings: vec![
+            OutputReadback {
+                buffer_name: "video_nv12".into(),
+                rank_zero_only: true,
+            },
+            OutputReadback {
+                buffer_name: "audio_pcm".into(),
+                rank_zero_only: true,
+            },
+        ],
+        grammar_delivery: false,
+    });
+
+    let mut contract = crate::model::testing::metadata();
+    contract.graphs.push(GraphContract {
+        graph: "decode_video".into(),
+        kind: GraphOperation::DiffusionDecode,
+        inputs: vec![],
+        state: vec![],
+        state_rows_per_request: 1,
+        draft_cursor: None,
+        embedding_tables: vec![],
+        pending_token: None,
+        tuned_bindings: vec![],
+        outputs: vec![
+            OutputBinding {
+                buffer: "video_nv12".into(),
+                kind: OutputKind::VideoNv12U8,
+                rate_hz: 24,
+                default_variant: true,
+            },
+            OutputBinding {
+                buffer: "audio_pcm".into(),
+                kind: OutputKind::AudioPcmF32,
+                rate_hz: 24_000,
+                default_variant: false,
+            },
+        ],
+    });
+
+    // Valid rank_zero_only binding binds cleanly and excludes NV12 bytes from pinned readback.
+    let mut valid = base.clone();
+    valid.bind_video_outputs(&contract).unwrap();
+    valid.validate().unwrap();
+    assert_eq!(valid.video_outputs.len(), 1);
+    assert_eq!(valid.max_output_readback_bytes(true).unwrap(), audio_bytes);
+    assert_eq!(valid.max_output_readback_bytes(false).unwrap(), 0);
+
+    // rank_zero_only = false must be rejected by both bind_video_outputs and validate().
+    let mut not_rank_zero = base.clone();
+    not_rank_zero.graphs.last_mut().unwrap().output_bindings[0].rank_zero_only = false;
+    assert!(not_rank_zero.bind_video_outputs(&contract).is_err());
+
+    let mut tampered = valid.clone();
+    tampered.graphs.last_mut().unwrap().output_bindings[0].rank_zero_only = false;
+    assert!(tampered.validate().is_err());
+
+    // Missing output_bindings entry must be rejected by both bind_video_outputs and validate().
+    let mut missing = base.clone();
+    missing.graphs.last_mut().unwrap().output_bindings.remove(0);
+    assert!(missing.bind_video_outputs(&contract).is_err());
+
+    let mut tampered_missing = valid.clone();
+    tampered_missing.graphs.last_mut().unwrap().output_bindings.remove(0);
+    assert!(tampered_missing.validate().is_err());
+
+    // batch_capacity != 1 must be rejected by both bind_video_outputs and validate().
+    let mut batched = base.clone();
+    batched.graphs.last_mut().unwrap().batch_capacity = 2;
+    if let Some(buf) = batched.buffers.iter_mut().find(|b| b.name == "video_nv12") {
+        buf.shape[0] = 2;
+        buf.nbytes *= 2;
+    }
+    if let Some(buf) = batched.buffers.iter_mut().find(|b| b.name == "audio_pcm") {
+        buf.shape[0] = 2;
+        buf.nbytes *= 2;
+    }
+    assert!(batched.bind_video_outputs(&contract).is_err());
+
+    let mut tampered_batch = valid.clone();
+    tampered_batch.graphs.last_mut().unwrap().batch_capacity = 2;
+    if let Some(buf) = tampered_batch.buffers.iter_mut().find(|b| b.name == "video_nv12") {
+        buf.shape[0] = 2;
+        buf.nbytes *= 2;
+    }
+    if let Some(buf) = tampered_batch.buffers.iter_mut().find(|b| b.name == "audio_pcm") {
+        buf.shape[0] = 2;
+        buf.nbytes *= 2;
+    }
+    assert!(tampered_batch.validate().is_err());
 }

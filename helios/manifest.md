@@ -351,6 +351,21 @@ binding in declaration order); non-zero ranks skip copies marked
 device, any graph with non-empty `output_bindings` drains in-flight frames
 before launch and blocks subsequent frames until its transfer completes.
 
+When a graph declares a `VIDEO_NV12_U8` output in `ModelContract`,
+`ExecutionManifest::bind_video_outputs` records a `VideoOutputBinding` in
+`ExecutionManifest.video_outputs` (`graph_index`, `buffer_name`, `width`,
+`height`, `frames`, `fps`). Every `VIDEO_NV12_U8` output must appear in that
+graph's `output_bindings` with `rank_zero_only = true` so the graph still
+drains before and after launch while excluding non-zero ranks. On rank zero,
+`GraphExecutor` skips pinned-host `output_readback` allocation and D2H copy
+for buffers listed in `video_outputs` (and `max_output_readback_bytes` excludes
+them), probes NVENC H.264/NV12 support at startup, and encodes directly from
+device VRAM into `FrameCompletion.video_outputs` (`Vec<EncodedVideoOutput>`)
+during `poll()` before releasing the frame slot. If NVENC returns an unconfirmed
+drain (`!error.is_drained()`), the executor is poisoned and `close()` reports
+`Shutdown { drained: false, .. }` while retaining `NvencLibrary` and CUDA
+resources until process exit.
+
 On a multi-rank deployment (`world_size > 1`), a binding with
 `rank_zero_only = false` is copied on every rank, and rank zero verifies the
 copies against each other before publishing the frame. `ThreadedExecutor`

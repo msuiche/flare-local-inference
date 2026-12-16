@@ -290,7 +290,7 @@ pub(super) struct Metrics {
     swapped_requests: AtomicU64,
     pub(super) finished: [AtomicU64; FinishReason::LABELS.len()],
     pub admitted: AtomicU64,
-    pub http_requests: [AtomicU64; 8],
+    pub http_requests: [AtomicU64; 9],
     pub completed: AtomicU64,
     pub reasoning_budget_cuts: AtomicU64,
     pub cancelled: AtomicU64,
@@ -561,6 +561,7 @@ impl Metrics {
     pub const HTTP_REQUEST_IMAGES_GENERATIONS: usize = 5;
     pub const HTTP_REQUEST_IMAGES_EDITS: usize = 6;
     pub const HTTP_REQUEST_TOKENIZE: usize = 7;
+    pub const HTTP_REQUEST_VIDEOS: usize = 8;
 
     pub fn launched(&self, kind: GraphKind) {
         let index = match kind {
@@ -1207,6 +1208,7 @@ impl Metrics {
             "images_generations",
             "images_edits",
             "tokenize",
+            "videos",
         ]
         .into_iter()
         .zip(&self.http_requests)
@@ -2510,6 +2512,7 @@ mod tests {
         assert!(text.contains("flare_http_requests_total{api=\"images_generations\"} 0\n"));
         assert!(text.contains("flare_http_requests_total{api=\"images_edits\"} 0\n"));
         assert!(text.contains("flare_http_requests_total{api=\"tokenize\"} 0\n"));
+        assert!(text.contains("flare_http_requests_total{api=\"videos\"} 0\n"));
         assert!(text.contains("flare_graph_launches_total{kind=\"diffusion_encode\"} 0\n"));
         assert!(text.contains("flare_graph_launches_total{kind=\"diffusion_denoise\"} 0\n"));
         assert!(text.contains("flare_graph_launches_total{kind=\"diffusion_decode\"} 0\n"));

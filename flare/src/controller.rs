@@ -2942,6 +2942,7 @@ impl Worker {
         };
         loaded.server_config_mut().bind = self.settings.runtime.bind()?;
         loaded.server_config_mut().api_key = self.settings.api_key.clone();
+        loaded.server_config_mut().video_dir = Some(self.settings.video_directory.clone());
         phase.finish("Tokenizer loaded");
         loaded
             .server_config_mut()

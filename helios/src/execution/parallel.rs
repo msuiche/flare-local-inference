@@ -972,6 +972,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                         let completion = FrameCompletion {
                             logprobs: None, prompt_logprobs: None, proposal_confidence, speculative_survival,
                             outputs: Vec::new(),
+                            video_outputs: Vec::new(),
                             fence, graph_index: graph, timing,
                             records,
                         };
@@ -1036,7 +1037,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         };
         let mut root = frame.completions[0].take().unwrap();
         let descriptor = &self.local.manifest().graphs[root.graph_index];
-        let root_digests = protocol::root_output_digests(&root, descriptor)?;
+        let root_digests = protocol::root_output_digests(&root, self.local.manifest())?;
         let peer_digests = frame.peer_output_digests;
         for (index, completion) in frame.completions.into_iter().skip(1).enumerate() {
             let completion = completion.unwrap();

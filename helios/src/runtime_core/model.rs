@@ -1530,7 +1530,7 @@ impl NativeModel {
                     .map(|rank| rank.memory_snapshot())
                     .collect::<Result<Vec<_>>>()?,
             };
-            model.check_memory_limit(cores, options, &initial, embedding_host_bytes)?;
+            model.check_memory_limit(cores, &prepared, options, &initial, embedding_host_bytes)?;
             model.parallel(cores, files, |rank, core, path| {
                 rank.preflight_green_partition(path, core, reserve_codec_partition)
             })?;
@@ -2738,11 +2738,22 @@ impl NativeModel {
     }
 
     pub fn manifests(&self) -> Result<Vec<ExecutionManifest>> {
+        let contract: Option<crate::model::PreparedContract> = self
+            .server_config
+            .get("model_contract")
+            .map(|value| {
+                serde_json::from_value(value.clone())
+                    .map_err(|error| invalid(format!("invalid prepared storage contract: {error}")))
+            })
+            .transpose()?;
         self.ranks
             .iter()
             .enumerate()
             .map(|(index, rank)| {
                 let mut manifest = rank.execution_manifest()?;
+                if let Some(contract) = &contract {
+                    manifest.bind_video_outputs(contract)?;
+                }
                 manifest.offload = self.offload.binding(index).map(|b| {
                     crate::offload::Binding::new(
                         b,

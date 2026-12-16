@@ -400,6 +400,8 @@ enum ValueSource {
   IMAGE_WIDTH = 46;
   // Target output image height in pixels.
   IMAGE_HEIGHT = 47;
+  // Target output video frame count.
+  VIDEO_FRAMES = 48;
 }
 enum InputIndexing {
   INDEXING_UNSPECIFIED = 0;
@@ -468,6 +470,7 @@ enum OutputKind {
   TEXT_TOKENS = 6;           // canonical Buffer.shape: [2, slots, 16 + T], dtype int64 (completion_records)
   LOGPROBS = 7;              // canonical Buffer.shape: [2, slots, T, fields], dtype int32 (completion_logprobs)
   PROMPT_LOGPROBS = 8;       // canonical Buffer.shape: [2, capacity, 43], dtype int32 (prompt_logprobs)
+  VIDEO_NV12_U8 = 9;         // canonical Buffer.shape: [B, T, H * 3 / 2, W], dtype uint8 (BT.709 limited NV12)
 }
 message OutputBinding {
   string buffer = 1;

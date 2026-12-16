@@ -42,6 +42,7 @@ zstd = { version = "0.13", optional = true }
 brotli = { version = "8", optional = true }
 ring = { version = "0.17.14", optional = true }
 thiserror = "2.0"
+tinymp4 = { git = "https://github.com/lukealonso/tinymp4", rev = "216edeaed38ee8c8bf9ac291fc5c529779eb1acf" }
 flare-selene = { path = "../selene" }
 serde = { version = "1.0", features = ["derive"], optional = true }
 prost = { version = "0.14", optional = true }

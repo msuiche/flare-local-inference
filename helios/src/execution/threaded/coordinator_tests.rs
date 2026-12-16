@@ -118,7 +118,7 @@ fn make_completion(
         prompt_logprobs: None,
         proposal_confidence: None,
         speculative_survival: None,
-        outputs: Vec::new(),
+        outputs: Vec::new(), video_outputs: Vec::new(),
     }
 }
 

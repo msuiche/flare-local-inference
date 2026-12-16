@@ -2813,10 +2813,14 @@ mod payload_tests {
         assert_eq!(wire::ValueSource::DiffusionStepCount as i32, 45);
         assert_eq!(wire::ValueSource::ImageWidth as i32, 46);
         assert_eq!(wire::ValueSource::ImageHeight as i32, 47);
+        assert_eq!(wire::ValueSource::VideoFrames as i32, 48);
         assert_eq!(crate::model::contract::ValueSource::DiffusionStepIndex as i32, 44);
         assert_eq!(crate::model::contract::ValueSource::DiffusionStepCount as i32, 45);
         assert_eq!(crate::model::contract::ValueSource::ImageWidth as i32, 46);
         assert_eq!(crate::model::contract::ValueSource::ImageHeight as i32, 47);
+        assert_eq!(crate::model::contract::ValueSource::VideoFrames as i32, 48);
+        assert_eq!(wire::OutputKind::VideoNv12U8 as i32, 9);
+        assert_eq!(crate::model::contract::OutputKind::VideoNv12U8 as i32, 9);
         let contract: crate::model::contract::GraphContract =
             serde_json::from_value(serde_json::to_value(restored).unwrap()).unwrap();
         assert_eq!(

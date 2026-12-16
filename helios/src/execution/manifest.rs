@@ -196,6 +196,18 @@ pub struct OutputReadback {
     pub rank_zero_only: bool,
 }
 
+/// Device-resident NV12 video output encoded directly on rank 0 via NVENC instead of
+/// copying uncompressed frames through pinned host `output_readback` storage.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VideoOutputBinding {
+    pub graph_index: usize,
+    pub buffer_name: String,
+    pub width: u32,
+    pub height: u32,
+    pub frames: u32,
+    pub fps: u32,
+}
+
 /// Compute checked byte extent for an output buffer covering `batch_capacity` items.
 pub(crate) fn checked_output_readback_bytes(
     per_item_bytes: usize,
@@ -600,6 +612,8 @@ pub struct ExecutionManifest {
     pub tuning_graphs: Vec<TuningGraphDescriptor>,
     /// Optional dedicated persistent worker graphs launched once after startup tuning.
     pub persistent_workers: Vec<PersistentWorkerDescriptor>,
+    /// Device-resident `VIDEO_NV12_U8` outputs encoded directly on rank 0 via NVENC.
+    pub video_outputs: Vec<VideoOutputBinding>,
 }
 
 /// Shared geometry check for Contract 3 packed multi-request prefill (`Prefill` / `TerminalPrefill`,
@@ -624,6 +638,87 @@ pub(crate) fn valid_packed_prefill_geometry(
 }
 
 impl ExecutionManifest {
+    /// Whether `(graph_index, buffer_name)` is a device-resident NVENC video output
+    /// that bypasses pinned-host `output_readback` staging.
+    pub fn is_video_output(&self, graph_index: usize, buffer_name: &str) -> bool {
+        self.video_outputs
+            .iter()
+            .any(|v| v.graph_index == graph_index && v.buffer_name == buffer_name)
+    }
+
+    /// Populate `video_outputs` from `VIDEO_NV12_U8` output ports declared in `contract`.
+    pub fn bind_video_outputs(&mut self, contract: &crate::model::PreparedContract) -> Result<()> {
+        let mut video_outputs = Vec::new();
+        for (graph_index, descriptor) in self.graphs.iter().enumerate() {
+            let Ok(semantics) = contract.graph(&descriptor.name) else {
+                continue;
+            };
+            for output in &semantics.outputs {
+                if output.kind != crate::model::contract::OutputKind::VideoNv12U8 {
+                    continue;
+                }
+                let readback = descriptor
+                    .output_bindings
+                    .iter()
+                    .find(|binding| binding.buffer_name == output.buffer)
+                    .ok_or_else(|| {
+                        Error::execution(
+                            ExecutionError::Manifest,
+                            format!(
+                                "VIDEO_NV12_U8 output {:?} in graph {} is missing from execution output_bindings",
+                                output.buffer, descriptor.name
+                            ),
+                        )
+                    })?;
+                if !readback.rank_zero_only {
+                    return Err(Error::execution(
+                        ExecutionError::Manifest,
+                        format!(
+                            "VIDEO_NV12_U8 output {:?} in graph {} must declare rank_zero_only = true",
+                            output.buffer, descriptor.name
+                        ),
+                    ));
+                }
+                if descriptor.batch_capacity != 1 {
+                    return Err(Error::execution(
+                        ExecutionError::Manifest,
+                        format!(
+                            "VIDEO_NV12_U8 output {:?} in graph {} requires batch_capacity == 1, got {}",
+                            output.buffer, descriptor.name, descriptor.batch_capacity
+                        ),
+                    ));
+                }
+                let buffer = self.buffer(&output.buffer)?;
+                output.kind.validate_buffer_layout(
+                    descriptor.batch_capacity,
+                    buffer.dtype,
+                    &buffer.shape,
+                    buffer.nbytes,
+                    output.rate_hz,
+                )?;
+                let (width, height, frames) = output
+                    .kind
+                    .video_nv12_dimensions(&buffer.shape)
+                    .ok_or_else(|| {
+                        Error::execution(
+                            ExecutionError::Manifest,
+                            "VIDEO_NV12_U8 output buffer has invalid NV12 geometry",
+                        )
+                    })?;
+                video_outputs.push(VideoOutputBinding {
+                    graph_index,
+                    buffer_name: output.buffer.clone(),
+                    width,
+                    height,
+                    frames,
+                    fps: output.rate_hz,
+                });
+            }
+        }
+        self.video_outputs = video_outputs;
+        Ok(())
+    }
+
     /// Verify that every `AsyncTransfer` channel owned by this rank remains healthy and running.
     pub fn check_async_transfers(&self) -> Result<()> {
         if let Some(health) = &self.async_transfers {
@@ -998,10 +1093,11 @@ impl ExecutionManifest {
             })
     }
 
-    /// Maximum total readback bytes across any graph for outputs this rank participates in.
+    /// Maximum total pinned-host readback bytes across any graph for outputs this rank
+    /// copies to host memory. Device-resident NVENC `video_outputs` bypass host readback.
     pub fn max_output_readback_bytes(&self, rank_zero: bool) -> Result<usize> {
         let mut max_bytes = 0usize;
-        for graph in &self.graphs {
+        for (graph_index, graph) in self.graphs.iter().enumerate() {
             let mut graph_bytes = 0usize;
             for binding in &graph.output_bindings {
                 if !rank_zero && binding.rank_zero_only {
@@ -1020,6 +1116,9 @@ impl ExecutionManifest {
                         ),
                     ));
                 }
+                if self.is_video_output(graph_index, &binding.buffer_name) {
+                    continue;
+                }
                 graph_bytes = graph_bytes.checked_add(buffer.nbytes).ok_or_else(|| {
                     Error::execution(
                         ExecutionError::Manifest,
@@ -1030,6 +1129,78 @@ impl ExecutionManifest {
             max_bytes = max_bytes.max(graph_bytes);
         }
         Ok(max_bytes)
+    }
+
+    fn validate_video_outputs(&self) -> Result<()> {
+        let mut seen = HashSet::new();
+        for video in &self.video_outputs {
+            let graph = self.graphs.get(video.graph_index).ok_or_else(|| {
+                Error::execution(
+                    ExecutionError::Manifest,
+                    format!("video output references unknown graph index {}", video.graph_index),
+                )
+            })?;
+            if !seen.insert((video.graph_index, video.buffer_name.as_str())) {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    format!(
+                        "duplicate video output {:?} on graph {}",
+                        video.buffer_name, graph.name
+                    ),
+                ));
+            }
+            let readback = graph
+                .output_bindings
+                .iter()
+                .find(|binding| binding.buffer_name == video.buffer_name)
+                .ok_or_else(|| {
+                    Error::execution(
+                        ExecutionError::Manifest,
+                        format!(
+                            "video output {:?} in graph {} is missing from output_bindings",
+                            video.buffer_name, graph.name
+                        ),
+                    )
+                })?;
+            if !readback.rank_zero_only {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    format!(
+                        "video output {:?} in graph {} must declare rank_zero_only = true",
+                        video.buffer_name, graph.name
+                    ),
+                ));
+            }
+            if graph.batch_capacity != 1 {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    format!(
+                        "video output {:?} in graph {} requires batch_capacity == 1, got {}",
+                        video.buffer_name, graph.name, graph.batch_capacity
+                    ),
+                ));
+            }
+            let buffer = self.buffer(&video.buffer_name)?;
+            crate::model::contract::OutputKind::VideoNv12U8.validate_buffer_layout(
+                graph.batch_capacity,
+                buffer.dtype,
+                &buffer.shape,
+                buffer.nbytes,
+                video.fps,
+            )?;
+            let expected = crate::model::contract::OutputKind::VideoNv12U8
+                .video_nv12_dimensions(&buffer.shape);
+            if expected != Some((video.width, video.height, video.frames)) {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    format!(
+                        "video output {:?} dimensions do not match buffer shape {:?}",
+                        video.buffer_name, buffer.shape
+                    ),
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -1422,6 +1593,7 @@ impl ExecutionManifest {
                 "different input buffers overlap in host frame",
             ));
         }
+        self.validate_video_outputs()?;
         if self.max_output_readback_bytes(true)? > isize::MAX as usize {
             return Err(Error::execution(
                 ExecutionError::Manifest,

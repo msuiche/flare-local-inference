@@ -633,7 +633,22 @@ impl NativeResources {
     }
 }
 
-fn headroom(config: &serde_json::Value) -> Result<u64> {
+/// Transient VRAM headroom reserved on video-capable cores for per-clip NVENC sessions.
+const NVENC_TRANSIENT_HEADROOM_BYTES: u64 = 256 << 20;
+
+fn contract_declares_nvenc_video(contract: &crate::model::PreparedContract) -> bool {
+    contract.graphs.iter().any(|graph| {
+        graph
+            .outputs
+            .iter()
+            .any(|output| output.kind == crate::model::contract::OutputKind::VideoNv12U8)
+    })
+}
+
+fn headroom(
+    config: &serde_json::Value,
+    contract: Option<&crate::model::PreparedContract>,
+) -> Result<u64> {
     let reserve = config
         .get("reserve_bytes")
         .map(|value| {
@@ -643,8 +658,14 @@ fn headroom(config: &serde_json::Value) -> Result<u64> {
         })
         .transpose()?
         .unwrap_or(0);
+    let nvenc_reserve = if contract.is_some_and(contract_declares_nvenc_video) {
+        NVENC_TRANSIENT_HEADROOM_BYTES
+    } else {
+        0
+    };
     reserve
         .checked_add(HEADROOM_BYTES)
+        .and_then(|bytes| bytes.checked_add(nvenc_reserve))
         .ok_or_else(|| invalid("memory reserve overflows the device budget"))
 }
 
@@ -2675,10 +2696,10 @@ pub(super) fn cache_sizing(
     options: &LoadOptions,
     active: usize,
 ) -> Result<CacheSizingSummary> {
-    let reserve = headroom(server_config)?;
     let mut contract: crate::model::PreparedContract =
         serde_json::from_value(server_config["model_contract"].clone())
             .map_err(|error| invalid(format!("invalid prepared storage contract: {error}")))?;
+    let reserve = headroom(server_config, Some(&contract))?;
     let has_kv_planes = cores.iter().any(|core| {
         core.allocations
             .iter()
@@ -2841,6 +2862,7 @@ impl NativeModel {
     pub(super) unsafe fn check_memory_limit(
         &self,
         cores: &[Core],
+        prepared: &crate::model::PreparedContract,
         options: &LoadOptions,
         initial: &[MemorySnapshot],
         embedding_host_bytes: u64,
@@ -2887,7 +2909,7 @@ impl NativeModel {
                 current,
                 loaded,
                 options.memory_limit,
-                headroom(&self.server_config)?,
+                headroom(&self.server_config, Some(prepared))?,
                 rank.integrated,
                 0,
             )?;
@@ -2912,7 +2934,7 @@ impl NativeModel {
         // Peers check local minima before any host enters a collective that maps resources.
         let can_decline_locally = probe || (automatic && self.cluster().is_none());
         // Local host tiers register after cache backing; pool regions register before sizing.
-        let reserve = headroom(&self.server_config)?;
+        let reserve = headroom(&self.server_config, Some(prepared))?;
         let mut contract = prepared.clone();
         // The core also declares graphs excluded by runtime reductions. Their storage
         // requirements must not enlarge the selected cache budget.
@@ -4505,9 +4527,9 @@ mod tests {
 
     #[test]
     fn serving_headroom_preserves_the_user_reserve() {
-        assert_eq!(headroom(&serde_json::json!({})).unwrap(), 64 << 20);
+        assert_eq!(headroom(&serde_json::json!({}), None).unwrap(), 64 << 20);
         assert_eq!(
-            headroom(&serde_json::json!({"reserve_bytes": 2u64 << 30})).unwrap(),
+            headroom(&serde_json::json!({"reserve_bytes": 2u64 << 30}), None).unwrap(),
             (2 << 30) + (64 << 20)
         );
         for reserve in [
@@ -4517,7 +4539,7 @@ mod tests {
             serde_json::json!(null),
             serde_json::json!(u64::MAX),
         ] {
-            assert!(headroom(&serde_json::json!({"reserve_bytes": reserve})).is_err());
+            assert!(headroom(&serde_json::json!({"reserve_bytes": reserve}), None).is_err());
         }
     }
 
@@ -7903,6 +7925,41 @@ Threads:\t48
         assert!(
             !err.contains("17592186044416 MiB"),
             "unexpected u64::MAX subtraction artifact in error: {err}"
+        );
+    }
+
+    #[test]
+    fn nvenc_video_contract_reserves_transient_vram_headroom() {
+        let base_contract = crate::model::testing::metadata();
+        let config = serde_json::json!({
+            "reserve_bytes": 64u64 << 20,
+        });
+        assert_eq!(
+            headroom(&config, Some(&base_contract)).unwrap(),
+            (64 << 20) + HEADROOM_BYTES
+        );
+
+        let mut video_contract = base_contract;
+        video_contract.graphs.push(crate::model::contract::GraphContract {
+            graph: "decode_video".into(),
+            kind: crate::model::contract::GraphOperation::DiffusionDecode,
+            inputs: vec![],
+            state: vec![],
+            state_rows_per_request: 1,
+            draft_cursor: None,
+            embedding_tables: vec![],
+            pending_token: None,
+            tuned_bindings: vec![],
+            outputs: vec![crate::model::contract::OutputBinding {
+                buffer: "video_nv12".into(),
+                kind: crate::model::contract::OutputKind::VideoNv12U8,
+                rate_hz: 24,
+                default_variant: true,
+            }],
+        });
+        assert_eq!(
+            headroom(&config, Some(&video_contract)).unwrap(),
+            (64 << 20) + HEADROOM_BYTES + NVENC_TRANSIENT_HEADROOM_BYTES
         );
     }
 }

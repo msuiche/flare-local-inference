@@ -877,3 +877,65 @@ def test_zero_kv_reproduction_args_omit_prefill_chunk_and_round_trip():
     assert parsed.model == "test-diff"
 
 
+def test_video_nv12_and_video_frames_contract_round_trip():
+    fe = c.frontend(
+        tools=None,
+        assistant_marker="",
+        message_end_markers=[],
+        prefix_boundary=None,
+    )
+    denoise_map = c.diffusion_inputs("diffusion_denoise")
+    assert denoise_map["video_frames"]["source"] == pb.VIDEO_FRAMES
+    denoise_inputs = [
+        denoise_map[name]
+        for name in (
+            "request_state_rows",
+            "row_slot_ids",
+            "row_generations",
+            "live_rows",
+            "diffusion_step_index",
+            "diffusion_step_count",
+            "image_width",
+            "image_height",
+            "video_frames",
+        )
+    ]
+
+    video_out = c.output_binding("video_nv12", pb.VIDEO_NV12_U8, rate_hz=24, default_variant=True)
+    audio_out = c.output_binding("audio_pcm", pb.AUDIO_PCM_F32, rate_hz=24000, default_variant=False)
+    with pytest.raises(ValueError, match="positive rate_hz"):
+        c.output_binding("video_nv12", pb.VIDEO_NV12_U8, rate_hz=0)
+
+    contract = c.model_contract(
+        vocabulary=0,
+        input_vocabulary=32000,
+        page_tokens=0,
+        graphs=[
+            {
+                "graph": "denoise_b1",
+                "kind": pb.DIFFUSION_DENOISE,
+                "inputs": denoise_inputs,
+                "outputs": [],
+                "state": [],
+                "tuned_bindings": [],
+                "state_rows_per_request": 1,
+            },
+            {
+                "graph": "decode_720p",
+                "kind": pb.DIFFUSION_DECODE,
+                "inputs": [],
+                "outputs": [video_out, audio_out],
+                "state": [],
+                "tuned_bindings": [],
+                "state_rows_per_request": 1,
+            },
+        ],
+        frontend=fe,
+        iteration_bounds=c.iteration_bounds(min_steps=4, max_steps=50, default_steps=20),
+    )
+    msg = json_format.ParseDict(contract, pb.ModelContract())
+    assert msg.graphs[0].inputs[-1].source == pb.VIDEO_FRAMES
+    assert msg.graphs[1].outputs[0].kind == pb.VIDEO_NV12_U8
+    assert msg.graphs[1].outputs[0].rate_hz == 24
+    assert msg.graphs[1].outputs[1].kind == pb.AUDIO_PCM_F32
+    assert msg.graphs[1].outputs[1].rate_hz == 24000

@@ -35,8 +35,8 @@ mod worker;
 pub use parallel::{TensorParallelExecutor, serve_rank, serve_rank_with_sleep};
 pub(crate) use ranks::RankExecutor;
 pub use transport::{
-    BufferReadback, CompletionRecord, ExecutionTiming, FrameCompletion, GraphExecutor,
-    PromptLogprobs, TokenLogprobs, TokenVector, Upload,
+    BufferReadback, CompletionRecord, EncodedVideoOutput, ExecutionTiming, FrameCompletion,
+    GraphExecutor, PromptLogprobs, TokenLogprobs, TokenVector, Upload,
 };
 pub use worker::{ExecutionWorker, OwnedUpload};
 
@@ -50,5 +50,5 @@ pub use manifest::{
     PersistentWorkerSnapshot, PrefixAllocation, InputBinding, LOGPROB_FIELDS, LOGPROB_PAIR_FIELDS,
     DEFAULT_COMPLETION_TOKEN_CAPACITY, COMPLETION_METADATA_FIELDS,
     resolve_completion_token_capacity, MAX_TOP_LOGPROBS, MAX_LOGPROB_TOKEN_IDS, PROMPT_FIELDS,
-    REQUEST_LANES, SamplingMode, WorkerState,
+    REQUEST_LANES, SamplingMode, VideoOutputBinding, WorkerState,
 };

@@ -18,6 +18,10 @@ Clients execute tools and return results in subsequent turns.
 | `POST /v1/systemone` / `POST /v1/decisions` | Structured classification questions | Exact-ID logprob probabilities and scores |
 | `POST /v1/images/generations` | Text prompt, `size` (`WxH` snapped to nearest prepared resolution or `auto`), steps, seed, format | Base64 PNG/JPEG/WebP JSON or progress/completion SSE |
 | `POST /v1/images/edits` | Multipart (`image`/`image[]`) or JSON (`image`/`images`) input images plus text prompt, `size` (defaults to nearest prepared resolution to the first input image), steps, seed, format; rejects `mask` | Base64 PNG/JPEG/WebP JSON or progress/completion SSE |
+| `POST /v1/videos` | JSON or multipart text prompt, optional `input_reference` image (I2V), `size` (`WxH` or `auto`), `seconds`, steps, seed, `core_parameters` | Asynchronous `video` job object (`queued`) |
+| `GET /v1/videos` / `GET /v1/videos/{id}` | Video job list or single job ID lookup | List of `video` job records or single job status/progress |
+| `GET /v1/videos/{id}/content` | Completed video ID and optional HTTP `Range` header | Streamed fast-start `video/mp4` (`200` / `206` / `416`) |
+| `DELETE /v1/videos/{id}` | Active or completed video ID | Cancels in-flight job and removes stored record/MP4 (`video.deleted`) |
 
 ## Tokenization
 
@@ -78,7 +82,7 @@ admission rules, counts every request that reaches it toward
   (auth errors use OpenAI JSON; discovery errors use `{"error": "message"}`).
   `/api/show` accepts uncompressed JSON `{"model": "NAME", "verbose": bool?}`
   (400 malformed, 404 unknown), reporting contract-derived capabilities
-  (`completion`, `vision`, `tools`, `thinking`, `image_generation`),
+  (`completion`, `vision`, `tools`, `thinking`, `image_generation`, `video_generation`),
   `model_info` (`general.name`, `flare.context_length`, `flare.vocab_size`),
   `details.format: "flare"`, and a SHA-256 discovery cache key as `digest`.
   `/api/chat` and `/api/generate` are unsupported.
@@ -397,7 +401,7 @@ changes (`--no-advertise` or `[server] advertise = false` disables on
 | --- | --- |
 | `txtvers` / `path` / `tls` | `1` / `/` / `0` (plain HTTP) |
 | `auth` | `1` when API key is configured, else `0` |
-| `protocols` | Capability-derived route tokens: `chat-completions,responses,messages,completions,count-tokens` for text-output cores, `images-generations` for image-output cores, or both for multimodal output cores |
+| `protocols` | Capability-derived route tokens: `chat-completions,responses,messages,completions,count-tokens` for text-output cores, `images-generations` for image-output cores, `videos` for video-output cores, or combinations for multimodal output cores |
 | `product` / `id` | `flare` / 16 lowercase hex digits (random 64-bit server-start ID, shared with request IDs like `chatcmpl-<id>-<n>`) |
 
 Per-protocol DNS-SD subtypes (`_responses._sub._ai-gateway._tcp`) are not
@@ -824,6 +828,52 @@ tokenizes/echoes without GPU submission unless prompt scoring is requested.
 - **Scheduler policy.** Configuring `--scheduler-policy throughput` selects
   both `PolicyConfig::throughput()` for autoregressive text and
   `DiffusionPolicyConfig::throughput()` for iterative diffusion.
+
+## Video generation
+
+Enabled on cores whose `CoreCapabilities` declare `video` output
+(`VIDEO_NV12_U8`, optionally co-emitting `AUDIO_PCM_F32` on the same
+`DIFFUSION_DECODE` graph). Video-capable cores advertise `"/v1/videos"` in
+`model_info.supported_endpoints`, `"video_generation"` in Ollama
+`capabilities`, and `flare.video_variants` (`size`, `width`, `height`,
+`frames`, `fps`, `seconds`, `has_audio`, `default`), `flare.default_video_size`,
+`flare.default_video_seconds`, and `flare.video_i2v` on `/v1/models`.
+
+- **`POST /v1/videos`.** Creates an asynchronous video generation job and
+  returns the initial `video` job object (`id`, `object: "video"`, `model`,
+  `status: "queued"`, `progress: 0`, realized `size`, realized `seconds`,
+  `created_at`). Accepts `application/json` or `multipart/form-data` with a
+  nonempty `prompt`, optional `model`, `size` (`WxH` or `"auto"`), `seconds`
+  (positive number or numeric string), `seed`, `num_inference_steps`,
+  core-declared `core_parameters` (plus top-level numeric aliases), and
+  optional `input_reference` for image-to-video conditioning (file upload in
+  multipart, or base64 / data URI / `{"image_url": "..."}` in JSON; requires
+  `flare.video_i2v == true`, otherwise returns HTTP 400 `unsupported_feature`).
+  Requested `(size, seconds)` snap to the nearest prepared `(W, H, T, fps)`
+  variant; for image-to-video requests with omitted or `"auto"` `size`,
+  dimensions snap to the reference image's dimensions. Nonempty
+  `negative_prompt` returns HTTP 400 `unsupported_feature`.
+- **`GET /v1/videos` and `GET /v1/videos/{id}`.** Lists all retained jobs
+  (newest first) or returns a single job's status (`queued`, `in_progress`,
+  `completed`, `failed`), percentage `progress`, `completed_at`, and `error`.
+- **`GET /v1/videos/{id}/content`.** Streams the completed fast-start MP4
+  (`video/mp4`, H.264 High 4:2:0 BT.709 limited-range via hardware NVENC plus
+  verbatim 16-bit FLAC when the core co-emits `AUDIO_PCM_F32`), supporting
+  single HTTP byte-range requests (`Accept-Ranges: bytes`, `206 Partial
+  Content`, and `416 Range Not Satisfiable`). Returns `409 Conflict` while the
+  job is still queued or running.
+- **`DELETE /v1/videos/{id}`.** Cancels an active job if still running and
+  deletes its on-disk metadata and MP4 file, returning
+  `{"id": "...", "object": "video.deleted", "deleted": true}`.
+- **Filesystem index and retention.** Jobs and completed MP4 files are indexed
+  on disk under `--video-dir` (`[paths].video_dir`, default
+  `~/.cache/flare/videos`) as `<id>.json` and `<id>.mp4`. Direct Rust embedders
+  calling `Server::start` with `ServerConfig.video_dir == None` receive a
+  per-process temporary directory (`std::env::temp_dir()/flare-videos-<pid>-<run>`)
+  instead of `~/.cache/flare/videos`. On startup, any
+  persisted `queued` or `in_progress` job from a prior process is marked
+  `failed` (`server_restarted`). Completed clips are bounded by a 4 GiB total
+  size cap and a 24-hour TTL via LRU sweep.
 
 ## Clients and tests
 

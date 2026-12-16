@@ -45,6 +45,31 @@ pub struct ImageOutputVariant {
     pub default_variant: bool,
 }
 
+/// Co-emitted planar PCM audio specification paired with a video decode graph.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioOutputSpec {
+    pub buffer: String,
+    pub channels: u8,
+    pub samples_per_channel: usize,
+    pub sample_rate: u32,
+}
+
+/// Prepared video output variant derived from a graph's `VIDEO_NV12_U8` output and buffer shape.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VideoOutputVariant {
+    pub graph_name: String,
+    pub graph_index: usize,
+    pub buffer: String,
+    pub kind: OutputKind,
+    pub width: u32,
+    pub height: u32,
+    pub frames: u32,
+    pub fps: u32,
+    pub patch_tokens: u64,
+    pub default_variant: bool,
+    pub audio: Option<AudioOutputSpec>,
+}
+
 /// Structural input/output modalities and variant geometry derived from a loaded core.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CoreCapabilities {
@@ -55,6 +80,7 @@ pub struct CoreCapabilities {
     pub image_editing: bool,
     pub preview_images: bool,
     pub image_outputs: Vec<ImageOutputVariant>,
+    pub video_outputs: Vec<VideoOutputVariant>,
     pub iteration_bounds: Option<IterationBounds>,
 }
 
@@ -76,6 +102,7 @@ impl CoreCapabilities {
         let mut diffusion_encode_binds_image = false;
         let mut preview_images = false;
         let mut image_outputs = Vec::new();
+        let mut video_outputs = Vec::new();
 
         for (graph_index, descriptor) in manifest.graphs.iter().enumerate() {
             let semantics = contract.graph(&descriptor.name)?;
@@ -101,6 +128,8 @@ impl CoreCapabilities {
             {
                 has_text_output = true;
             }
+            let mut graph_video_idx: Option<usize> = None;
+            let mut graph_audio: Option<AudioOutputSpec> = None;
             for output in &semantics.outputs {
                 match output.kind {
                     OutputKind::TextTokens => {
@@ -159,6 +188,38 @@ impl CoreCapabilities {
                         )?;
                         has_video_output = true;
                     }
+                    OutputKind::VideoNv12U8 => {
+                        let buffer = manifest.buffer(&output.buffer)?;
+                        output.kind.validate_buffer_layout(
+                            descriptor.batch_capacity,
+                            buffer.dtype,
+                            &buffer.shape,
+                            buffer.nbytes,
+                            output.rate_hz,
+                        )?;
+                        if graph_video_idx.is_some() {
+                            return Err("a graph may declare at most one VIDEO_NV12_U8 output".into());
+                        }
+                        let (width, height, frames) = output
+                            .kind
+                            .video_nv12_dimensions(&buffer.shape)
+                            .ok_or("invalid VIDEO_NV12_U8 output buffer shape")?;
+                        has_video_output = true;
+                        graph_video_idx = Some(video_outputs.len());
+                        video_outputs.push(VideoOutputVariant {
+                            graph_name: descriptor.name.clone(),
+                            graph_index,
+                            buffer: output.buffer.clone(),
+                            kind: output.kind,
+                            width,
+                            height,
+                            frames,
+                            fps: output.rate_hz,
+                            patch_tokens: descriptor.token_capacity as u64,
+                            default_variant: output.default_variant,
+                            audio: None,
+                        });
+                    }
                     OutputKind::AudioPcmF32 => {
                         let buffer = manifest.buffer(&output.buffer)?;
                         output.kind.validate_buffer_layout(
@@ -169,8 +230,48 @@ impl CoreCapabilities {
                             output.rate_hz,
                         )?;
                         has_audio_output = true;
+                        if graph_audio.is_some() {
+                            return Err("a graph may declare at most one AUDIO_PCM_F32 output".into());
+                        }
+                        let (channels, samples_per_channel) = output
+                            .kind
+                            .audio_geometry(&buffer.shape)
+                            .ok_or("invalid AUDIO_PCM_F32 output buffer shape")?;
+                        graph_audio = Some(AudioOutputSpec {
+                            buffer: output.buffer.clone(),
+                            channels,
+                            samples_per_channel,
+                            sample_rate: output.rate_hz,
+                        });
                     }
                 }
+            }
+            if let (Some(v_idx), Some(audio)) = (graph_video_idx, graph_audio) {
+                if audio.channels == 0 || audio.channels > 8 || audio.samples_per_channel < 16 {
+                    return Err(
+                        "co-emitted AUDIO_PCM_F32 requires 1..=8 channels and at least 16 samples"
+                            .into(),
+                    );
+                }
+                let video = &video_outputs[v_idx];
+                // Loose duration bound (0.25x video duration minimum, 4x plus 0.5 s upper slack
+                // for latent-hop padding) catches mismatched sample rates or frame counts early
+                // at load time.
+                let video_samples_num = u128::from(video.frames) * u128::from(audio.sample_rate);
+                let audio_samples_scaled =
+                    (audio.samples_per_channel as u128) * u128::from(video.fps);
+                let half_sec_scaled = u128::from(audio.sample_rate) * u128::from(video.fps) / 2;
+                let min_scaled = (video_samples_num / 4).max(1);
+                let max_scaled = video_samples_num
+                    .saturating_mul(4)
+                    .saturating_add(half_sec_scaled);
+                if audio_samples_scaled < min_scaled || audio_samples_scaled > max_scaled {
+                    return Err(
+                        "co-emitted AUDIO_PCM_F32 duration is incompatible with VIDEO_NV12_U8 clip duration"
+                            .into(),
+                    );
+                }
+                video_outputs[v_idx].audio = Some(audio);
             }
         }
         if legacy_implicit_outputs {
@@ -210,6 +311,7 @@ impl CoreCapabilities {
             image_editing,
             preview_images,
             image_outputs,
+            video_outputs,
             iteration_bounds: contract.iteration_bounds,
         })
     }
@@ -220,6 +322,41 @@ impl CoreCapabilities {
 
     pub fn produces(&self, modality: Modality) -> bool {
         self.output_modalities.contains(&modality)
+    }
+
+    /// Whether this core exposes at least one servable NV12 video output variant (`/v1/videos`).
+    pub fn serves_video(&self) -> bool {
+        self.produces(Modality::Video) && !self.video_outputs.is_empty()
+    }
+
+    /// Verify every `VIDEO_NV12_U8` variant has a unique
+    /// `(batch_capacity, width, height, frames, fps)` identity in `manifest`.
+    pub fn validate_unique_video_variants(&self, manifest: &ExecutionManifest) -> Result<()> {
+        let mut seen = std::collections::HashSet::with_capacity(self.video_outputs.len());
+        for variant in &self.video_outputs {
+            let descriptor = manifest
+                .graphs
+                .get(variant.graph_index)
+                .ok_or("video output variant references an unknown graph index")?;
+            if !seen.insert((
+                descriptor.batch_capacity,
+                variant.width,
+                variant.height,
+                variant.frames,
+                variant.fps,
+            )) {
+                return Err(format!(
+                    "duplicate diffusion_decode video variant {}x{}x{}@{} at batch_capacity {}",
+                    variant.width,
+                    variant.height,
+                    variant.frames,
+                    variant.fps,
+                    descriptor.batch_capacity
+                )
+                .into());
+            }
+        }
+        Ok(())
     }
 
     pub fn default_image_output_index(&self) -> Option<usize> {
@@ -235,6 +372,21 @@ impl CoreCapabilities {
     pub fn default_image_output(&self) -> Option<&ImageOutputVariant> {
         self.default_image_output_index()
             .and_then(|index| self.image_outputs.get(index))
+    }
+
+    pub fn default_video_output_index(&self) -> Option<usize> {
+        if self.video_outputs.is_empty() {
+            return None;
+        }
+        self.video_outputs
+            .iter()
+            .position(|variant| variant.default_variant)
+            .or(Some(0))
+    }
+
+    pub fn default_video_output(&self) -> Option<&VideoOutputVariant> {
+        self.default_video_output_index()
+            .and_then(|index| self.video_outputs.get(index))
     }
 }
 
@@ -326,7 +478,7 @@ mod tests {
                     tuned_bindings: vec![],
                 },
             ],
-            peer_copy_graphs: vec![],
+            peer_copy_graphs: vec![], video_outputs: Vec::new(),
             tuning_graphs: vec![],
             persistent_workers: vec![],
             cache: None,
@@ -446,5 +598,112 @@ mod tests {
                 .unwrap()
                 .image_editing
         );
+    }
+
+    #[test]
+    fn video_nv12_and_coemitted_audio_derive_video_capabilities() {
+        let (mut contract, mut manifest) =
+            make_contract_and_manifest(true, Some(ValueSource::ImageFeatureSlot));
+        let width = 320usize;
+        let height = 180usize;
+        let frames = 24usize;
+        let nv12_h = height * 3 / 2;
+        let nv12_bytes = frames * nv12_h * width;
+        let audio_samples = 24_000usize;
+        let audio_bytes = 2 * audio_samples * 4;
+
+        manifest.buffers = vec![
+            BufferDescriptor {
+                name: "video_out".into(),
+                address: 0x10_0000,
+                nbytes: nv12_bytes,
+                dtype: Dtype::Uint8,
+                shape: vec![1, frames, nv12_h, width],
+                strides: vec![nv12_bytes, nv12_h * width, width, 1],
+            },
+            BufferDescriptor {
+                name: "audio_out".into(),
+                address: 0x40_0000,
+                nbytes: audio_bytes,
+                dtype: Dtype::Float32,
+                shape: vec![1, 2, audio_samples],
+                strides: vec![2 * audio_samples, audio_samples, 1],
+            },
+        ];
+        manifest.graphs[1].output_bindings = vec![
+            OutputReadback {
+                buffer_name: "video_out".into(),
+                rank_zero_only: true,
+            },
+            OutputReadback {
+                buffer_name: "audio_out".into(),
+                rank_zero_only: true,
+            },
+        ];
+        contract.graphs[1].outputs = vec![
+            OutputBinding {
+                buffer: "video_out".into(),
+                kind: OutputKind::VideoNv12U8,
+                rate_hz: 24,
+                default_variant: true,
+            },
+            OutputBinding {
+                buffer: "audio_out".into(),
+                kind: OutputKind::AudioPcmF32,
+                rate_hz: 24_000,
+                default_variant: false,
+            },
+        ];
+
+        let caps = CoreCapabilities::from_contract(&contract, &manifest).unwrap();
+        assert_eq!(caps.output_modalities, vec![Modality::Video, Modality::Audio]);
+        assert!(caps.image_editing);
+        assert_eq!(caps.video_outputs.len(), 1);
+        let variant = caps.default_video_output().unwrap();
+        assert_eq!((variant.width, variant.height, variant.frames, variant.fps), (320, 180, 24, 24));
+        let audio = variant.audio.as_ref().unwrap();
+        assert_eq!(audio.buffer, "audio_out");
+        assert_eq!(audio.sample_rate, 24_000);
+        assert_eq!(audio.channels, 2);
+        assert_eq!(audio.samples_per_channel, 24_000);
+
+        // Zero FPS on VIDEO_NV12_U8 must fail capability derivation.
+        let mut bad_fps = contract.clone();
+        bad_fps.graphs[1].outputs[0].rate_hz = 0;
+        assert!(CoreCapabilities::from_contract(&bad_fps, &manifest).is_err());
+
+        // Odd NV12 width must fail capability derivation.
+        let mut bad_width_manifest = manifest.clone();
+        bad_width_manifest.buffers[0].shape = vec![1, frames, nv12_h, 319];
+        bad_width_manifest.buffers[0].nbytes = frames * nv12_h * 319;
+        assert!(CoreCapabilities::from_contract(&contract, &bad_width_manifest).is_err());
+
+        // Grossly mismatched co-emitted audio duration (both too long and too short on <= 2 s clips)
+        // must fail capability derivation.
+        let mut bad_audio_manifest = manifest.clone();
+        let bad_samples = 240_000usize; // 10 s of 24 kHz audio paired with 1 s of video.
+        bad_audio_manifest.buffers[1].shape = vec![1, 2, bad_samples];
+        bad_audio_manifest.buffers[1].strides = vec![2 * bad_samples, bad_samples, 1];
+        bad_audio_manifest.buffers[1].nbytes = 2 * bad_samples * 4;
+        assert!(CoreCapabilities::from_contract(&contract, &bad_audio_manifest).is_err());
+
+        let mut short_audio_manifest = manifest.clone();
+        let short_samples = 16usize; // 0.67 ms of 24 kHz audio paired with 1 s of video.
+        short_audio_manifest.buffers[1].shape = vec![1, 2, short_samples];
+        short_audio_manifest.buffers[1].strides = vec![2 * short_samples, short_samples, 1];
+        short_audio_manifest.buffers[1].nbytes = 2 * short_samples * 4;
+        assert!(CoreCapabilities::from_contract(&contract, &short_audio_manifest).is_err());
+
+        // serves_video() is true for VIDEO_NV12_U8 and false for unimplemented VIDEO_RGB_U8.
+        assert!(caps.serves_video());
+        caps.validate_unique_video_variants(&manifest).unwrap();
+        let mut duplicate_video = caps.clone();
+        duplicate_video.video_outputs.push(variant.clone());
+        assert!(duplicate_video.validate_unique_video_variants(&manifest).is_err());
+
+        let mut rgb_only = caps.clone();
+        rgb_only.video_outputs.clear();
+        assert!(rgb_only.produces(Modality::Video));
+        assert!(!rgb_only.serves_video());
     }
 }

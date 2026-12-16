@@ -1491,12 +1491,8 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
             };
             agreement(&root, &completion)
                 .map_err(|error| invalid(format!("rank {}: {error}", index + 1)))?;
-            protocol::agree_outputs(
-                &root,
-                &completion,
-                &self.local.manifest().graphs[root.graph_index],
-            )
-            .map_err(|error| invalid(format!("rank {}: {error}", index + 1)))?;
+            protocol::agree_outputs(&root, &completion, self.local.manifest())
+                .map_err(|error| invalid(format!("rank {}: {error}", index + 1)))?;
             root.timing.merge_rank(index + 1, completion.timing)?;
         }
         root.timing.queued = frame.queued;

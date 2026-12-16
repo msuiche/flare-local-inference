@@ -240,6 +240,7 @@ impl NativeResources {
                 .find(|(name, _)| name == crate::queued_copy::MODULE_NAME)
                 .map(|(_, handle)| *handle as usize),
             peer_copy_graphs,
+            video_outputs: Vec::new(),
         };
         manifest.validate()?;
         Ok(manifest)

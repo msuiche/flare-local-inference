@@ -436,7 +436,7 @@ pub fn manifest(config: &ModelConfig) -> ExecutionManifest {
         graphs,
         async_transfer_channels: 0,
         queued_upload_module: None,
-        peer_copy_graphs: vec![],
+        peer_copy_graphs: vec![], video_outputs: Vec::new(),
         cache: None,
         collectives: None,
         async_transfers: None,

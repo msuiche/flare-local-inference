@@ -121,7 +121,8 @@ impl DiffusionInputs {
                             | DiffusionStepIndex
                             | DiffusionStepCount
                             | ImageWidth
-                            | ImageHeight => row_or_single_scalar,
+                            | ImageHeight
+                            | VideoFrames => row_or_single_scalar,
                             CoreParameter => matches!(
                                 binding.indexing,
                                 SubmissionRow | RequestRow | ActiveRow
@@ -348,6 +349,7 @@ impl DiffusionInputs {
                             ValueSource::DiffusionStepCount => lane.total_steps as i64,
                             ValueSource::ImageWidth => res.width as i64,
                             ValueSource::ImageHeight => res.height as i64,
+                            ValueSource::VideoFrames => res.frames() as i64,
                             ValueSource::ImageFeatureSlot => {
                                 Self::resolve_image_slot(self.feature_slots, image_slot)?
                             }
@@ -553,6 +555,7 @@ impl DiffusionInputs {
                     ValueSource::DiffusionStepCount => values.push(lane.total_steps as i64),
                     ValueSource::ImageWidth => values.push(res.width as i64),
                     ValueSource::ImageHeight => values.push(res.height as i64),
+                    ValueSource::VideoFrames => values.push(res.frames() as i64),
                     _ => return Err("unsupported diffusion value source".into()),
                 }
 
@@ -735,11 +738,27 @@ pub struct DecodedImage {
     pub bytes: Vec<u8>,
 }
 
-/// Progress and completion events delivered for one image generation item.
+/// Decoded planar `float32[C, S]` audio read back alongside a video decode output.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DecodedAudio {
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub planar: Vec<f32>,
+}
+
+/// Rank-0 NVENC-encoded H.264 clip plus optional co-emitted planar audio produced by `DiffusionDecode`.
+#[derive(Clone, Debug)]
+pub struct DecodedVideo {
+    pub clip: tinymp4::EncodedH264Clip,
+    pub audio: Option<DecodedAudio>,
+}
+
+/// Progress and completion events delivered for one image or video generation item.
 #[derive(Debug)]
 pub enum DiffusionEvent {
     Progress { step: u32, total_steps: u32 },
     Completed(DecodedImage),
+    CompletedVideo(DecodedVideo),
     Error(Error),
 }
 
@@ -1147,7 +1166,101 @@ pub(super) fn apply_diffusion_completion(
                     .output_buffer(res_idx)
                     .ok_or("completed diffusion lane lacks a bound output buffer")?
                     .to_owned();
-                let expected_channels = expected_res.channels as usize;
+                if expected_res.is_video() {
+                    let encoded = completion
+                        .video_outputs
+                        .iter()
+                        .position(|out| out.buffer_name == expected_buffer)
+                        .map(|idx| completion.video_outputs.swap_remove(idx));
+                    let Some(encoded) = encoded else {
+                        entry.incoming.fail(Error::execution(
+                            ExecutionError::Completion,
+                            "diffusion_decode completed without bound video output",
+                        ));
+                        metrics.failed.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    };
+                    let clip = match encoded.result {
+                        Ok(clip) => clip,
+                        Err(message) => {
+                            entry.incoming.fail(Error::execution(
+                                ExecutionError::Completion,
+                                format!("video NVENC encoding failed: {message}"),
+                            ));
+                            metrics.failed.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                    };
+                    if clip.width != expected_res.width
+                        || clip.height != expected_res.height
+                        || clip.fps != expected_res.fps()
+                        || clip.frames.len() != expected_res.frames() as usize
+                    {
+                        entry.incoming.fail(Error::execution(
+                            ExecutionError::Completion,
+                            "diffusion_decode video output geometry does not match requested variant",
+                        ));
+                        metrics.failed.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    let audio = if let Some(audio_spec) = catalog.audio_output(res_idx).cloned() {
+                        let audio_rb = completion
+                            .outputs
+                            .iter()
+                            .position(|out| out.buffer_name == audio_spec.buffer)
+                            .map(|idx| completion.outputs.swap_remove(idx));
+                        let Some(audio_rb) = audio_rb else {
+                            entry.incoming.fail(Error::execution(
+                                ExecutionError::Completion,
+                                "diffusion_decode completed without bound audio output readback",
+                            ));
+                            metrics.failed.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        };
+                        let expected_audio_shape = [
+                            1,
+                            usize::from(audio_spec.channels),
+                            audio_spec.samples_per_channel,
+                        ];
+                        let expected_audio_bytes = usize::from(audio_spec.channels)
+                            .checked_mul(audio_spec.samples_per_channel)
+                            .and_then(|n| n.checked_mul(4))
+                            .ok_or("diffusion audio output byte length overflow")?;
+                        if audio_rb.dtype != Dtype::Float32
+                            || audio_rb.shape != expected_audio_shape
+                            || audio_rb.bytes.len() != expected_audio_bytes
+                        {
+                            entry.incoming.fail(Error::execution(
+                                ExecutionError::Completion,
+                                "diffusion_decode audio layout does not match declared contract",
+                            ));
+                            metrics.failed.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        let planar: Vec<f32> = audio_rb
+                            .bytes
+                            .chunks_exact(4)
+                            .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
+                            .collect();
+                        Some(DecodedAudio {
+                            sample_rate: audio_spec.sample_rate,
+                            channels: audio_spec.channels,
+                            planar,
+                        })
+                    } else {
+                        None
+                    };
+                    if entry.incoming.is_cancelled() {
+                        metrics.cancelled.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        entry
+                            .incoming
+                            .emit(DiffusionEvent::CompletedVideo(DecodedVideo { clip, audio }));
+                        metrics.completed.fetch_add(1, Ordering::Relaxed);
+                    }
+                    continue;
+                }
+                let expected_channels = expected_res.channels() as usize;
                 let expected_bytes = (expected_res.width as usize)
                     .checked_mul(expected_res.height as usize)
                     .and_then(|px| px.checked_mul(expected_channels))
@@ -1188,7 +1301,7 @@ pub(super) fn apply_diffusion_completion(
                     entry.incoming.emit(DiffusionEvent::Completed(DecodedImage {
                         width: expected_res.width,
                         height: expected_res.height,
-                        channels: expected_res.channels,
+                        channels: expected_res.channels(),
                         bytes: readback.bytes,
                     }));
                     metrics.completed.fetch_add(1, Ordering::Relaxed);
@@ -3015,28 +3128,75 @@ pub(crate) mod tests {
                     ..Default::default()
                 };
             }
-            let outputs = if !graph.output_bindings.is_empty() && !failed {
+            let mut outputs = Vec::new();
+            let mut video_outputs = Vec::new();
+            if !graph.output_bindings.is_empty() && !failed {
                 let slot = lanes[0].0;
                 let seed = self.slot_seeds.get(&slot).copied().unwrap_or(0);
-                graph
-                    .output_bindings
-                    .iter()
-                    .map(|binding| {
+                for binding in &graph.output_bindings {
+                    if let Some(video) = self
+                        .manifest
+                        .video_outputs
+                        .iter()
+                        .find(|v| v.graph_index == graph_index && v.buffer_name == binding.buffer_name)
+                    {
+                        let sps = vec![0x67, 0x64, 0x00, 0x28, 0xAC, 0xD9, 0x40];
+                        let pps = vec![0x68, 0xEE, 0x3C, 0x80];
+                        let frames = (0..video.frames)
+                            .map(|idx| {
+                                let keyframe = idx == 0;
+                                let nal_hdr = if keyframe { 0x65u8 } else { 0x41u8 };
+                                let payload = vec![
+                                    0,
+                                    0,
+                                    0,
+                                    4,
+                                    nal_hdr,
+                                    (seed & 0xff) as u8,
+                                    (idx & 0xff) as u8,
+                                    0x80,
+                                ];
+                                tinymp4::EncodedVideoFrame {
+                                    data: payload,
+                                    keyframe,
+                                }
+                            })
+                            .collect();
+                        video_outputs.push(crate::execution::EncodedVideoOutput {
+                            buffer_name: binding.buffer_name.clone(),
+                            result: Ok(tinymp4::EncodedH264Clip {
+                                width: video.width,
+                                height: video.height,
+                                fps: video.fps,
+                                sps,
+                                pps,
+                                frames,
+                            }),
+                        });
+                    } else {
                         let buf = self.manifest.buffer(&binding.buffer_name).unwrap();
-                        let height = buf.shape[1] as u32;
-                        let width = buf.shape[2] as u32;
-                        let bytes = (self.rgb_generator)(width, height, seed);
-                        BufferReadback {
+                        let bytes = if buf.dtype == Dtype::Float32 {
+                            let samples = buf.nbytes / 4;
+                            let mut out = Vec::with_capacity(buf.nbytes);
+                            for i in 0..samples {
+                                let s = ((i as f32 * 0.05).sin() * 0.25) as f32;
+                                out.extend_from_slice(&s.to_le_bytes());
+                            }
+                            out
+                        } else {
+                            let height = buf.shape[1] as u32;
+                            let width = buf.shape[2] as u32;
+                            (self.rgb_generator)(width, height, seed)
+                        };
+                        outputs.push(BufferReadback {
                             buffer_name: binding.buffer_name.clone(),
                             dtype: buf.dtype,
                             shape: buf.shape.clone(),
                             bytes,
-                        }
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
+                        });
+                    }
+                }
+            }
             let mut gpu_ns = [None; 16];
             gpu_ns[0] = Some(1_000_000);
             Ok(Some(FrameCompletion {
@@ -3055,6 +3215,7 @@ pub(crate) mod tests {
                 proposal_confidence: None,
                 speculative_survival: None,
                 outputs,
+                video_outputs,
             }))
         }
 
@@ -3417,7 +3578,7 @@ pub(crate) mod tests {
             offload: None,
             collectives: None,
             async_transfers: None,
-            peer_copy_graphs: Vec::new(),
+            peer_copy_graphs: Vec::new(), video_outputs: Vec::new(),
         };
 
         let iteration_bounds = IterationBounds {
@@ -4278,6 +4439,7 @@ pub(crate) mod tests {
                     decoded = Some(img);
                     break;
                 }
+                DiffusionEvent::CompletedVideo(_) => panic!("unexpected video completion"),
                 DiffusionEvent::Error(err) => panic!("unexpected diffusion error: {err}"),
             }
         }
@@ -4525,6 +4687,7 @@ pub(crate) mod tests {
                     }
                     DiffusionEvent::Progress { .. } => {}
                     DiffusionEvent::Error(err) => panic!("unexpected error on req {idx}: {err}"),
+                    DiffusionEvent::CompletedVideo(_) => panic!("unexpected video completion"),
                 }
             }
             let img = done.expect("expected decoded image");
@@ -4649,6 +4812,7 @@ pub(crate) mod tests {
                 }
                 DiffusionEvent::Progress { .. } => {}
                 DiffusionEvent::Error(err) => panic!("survivor failed: {err}"),
+                DiffusionEvent::CompletedVideo(_) => panic!("unexpected video completion"),
             }
         }
         let img = completed.expect("survivor edit must complete after cancellation");
@@ -4694,8 +4858,8 @@ pub(crate) mod tests {
         decode_16.outputs[0].kind = OutputKind::ImageRgbaU8;
 
         let catalog = DiffusionCatalog::from_contract(&manifest, &config.contract).unwrap();
-        assert_eq!(catalog.resolutions[0].channels, 4);
-        assert_eq!(catalog.resolutions[1].channels, 3);
+        assert_eq!(catalog.resolutions[0].channels(), 4);
+        assert_eq!(catalog.resolutions[1].channels(), 3);
 
         // Non-image output kind on a DiffusionDecode graph must be rejected by DiffusionCatalog.
         let mut bad_config = config.clone();
@@ -4761,6 +4925,7 @@ pub(crate) mod tests {
                 }
                 DiffusionEvent::Progress { .. } => {}
                 DiffusionEvent::Error(err) => panic!("unexpected RGBA8 diffusion error: {err}"),
+                DiffusionEvent::CompletedVideo(_) => panic!("unexpected video completion"),
             }
         }
         let img = completed.expect("expected RGBA8 decoded image");

@@ -39,6 +39,8 @@ const TEXT_PROTOCOLS: [&str; 5] = [
 ];
 /// The profile's token for the image-generation route under `/v1`.
 const IMAGE_PROTOCOL: &str = "images-generations";
+/// The profile's token for the video-generation route under `/v1`.
+const VIDEO_PROTOCOL: &str = "videos";
 /// Longest wait for the mDNS thread to report its interfaces while registering.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 /// Longest time withdrawing an advertisement and stopping the mDNS thread takes in total, so an
@@ -71,6 +73,9 @@ pub fn protocols_for_capabilities(capabilities: &CoreCapabilities) -> Option<Str
     }
     if capabilities.produces(Modality::Image) {
         tokens.push(IMAGE_PROTOCOL);
+    }
+    if capabilities.serves_video() {
+        tokens.push(VIDEO_PROTOCOL);
     }
     (!tokens.is_empty()).then(|| tokens.join(","))
 }
@@ -762,6 +767,7 @@ mod tests {
             image_editing: false,
             preview_images: false,
             image_outputs: vec![],
+            video_outputs: vec![],
             iteration_bounds: None,
         };
         assert_eq!(
@@ -776,7 +782,31 @@ mod tests {
             protocols_for_capabilities(&caps(vec![Modality::Text, Modality::Image])).as_deref(),
             Some("chat-completions,responses,messages,completions,count-tokens,images-generations")
         );
-        assert_eq!(protocols_for_capabilities(&caps(vec![Modality::Video])), None);
+        assert_eq!(
+            protocols_for_capabilities(&caps(vec![Modality::Video])),
+            None
+        );
+        let mut nv12_video = caps(vec![Modality::Video]);
+        nv12_video
+            .video_outputs
+            .push(flare_helios::model::VideoOutputVariant {
+                graph_name: "decode_video".into(),
+                graph_index: 0,
+                buffer: "video_out".into(),
+                kind: flare_helios::model::contract::OutputKind::VideoNv12U8,
+                width: 640,
+                height: 360,
+                frames: 24,
+                fps: 24,
+                patch_tokens: 1024,
+                default_variant: true,
+                audio: None,
+            });
+        assert_eq!(
+            protocols_for_capabilities(&nv12_video).as_deref(),
+            Some("videos")
+        );
+        assert_eq!(protocols_for_capabilities(&caps(vec![Modality::Audio])), None);
     }
 
     #[test]
@@ -1047,5 +1077,37 @@ mod tests {
                 "unexpected paired=true for {raw:?}"
             );
         }
+    }
+
+    #[test]
+    fn protocols_for_capabilities_advertises_videos_only_when_nv12_variants_exist() {
+        let rgb_only = CoreCapabilities {
+            input_modalities: vec![Modality::Text],
+            output_modalities: vec![Modality::Video],
+            logprobs: false,
+            prompt_logprobs: false,
+            image_editing: false,
+            preview_images: false,
+            image_outputs: Vec::new(),
+            video_outputs: Vec::new(),
+            iteration_bounds: None,
+        };
+        assert_eq!(protocols_for_capabilities(&rgb_only), None);
+
+        let mut nv12 = rgb_only;
+        nv12.video_outputs.push(flare_helios::model::VideoOutputVariant {
+            graph_name: "decode_video".into(),
+            graph_index: 0,
+            buffer: "video_out".into(),
+            kind: flare_helios::model::contract::OutputKind::VideoNv12U8,
+            width: 640,
+            height: 360,
+            frames: 24,
+            fps: 24,
+            patch_tokens: 1024,
+            default_variant: true,
+            audio: None,
+        });
+        assert_eq!(protocols_for_capabilities(&nv12).as_deref(), Some("videos"));
     }
 }

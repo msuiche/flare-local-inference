@@ -842,8 +842,17 @@ def main():
                  "    if peer.outputs.len() != all_rank_copies().count() {", "    if false {",
                  "peer output readback count differs from the graph bindings"),
                 ("mismatched rank-zero outputs agree",
-                 "    if root.outputs.len() != descriptor.output_bindings.len()\n", "    if false\n",
+                 "    if root.outputs.len() != host_count\n", "    if false\n",
                  "rank-zero output readbacks differ from the graph bindings"),
+            ])
+            check_mutations(cargo, ROOT / "helios/src/execution/threaded/protocol.rs",
+                "execution::threaded::protocol_tests::rank_outputs_agree_for_nvenc_video_only_video_audio_and_video_before_all_rank", [
+                ("mismatched rank-zero video outputs agree",
+                 "    if root.video_outputs.len() != video_bindings().count()\n", "    if false\n",
+                 "rank-zero video outputs differ from the graph bindings"),
+                ("peer video outputs agree",
+                 "    if !peer.video_outputs.is_empty() {", "    if false {",
+                 "peer reported video outputs for a rank-zero-only binding"),
             ])
             check_mutations(cargo, ROOT / "helios/src/execution/threaded/protocol.rs",
                 "execution::threaded::protocol_tests::rank_output_digests_agree_only_when_length_and_blake2b_match", [
