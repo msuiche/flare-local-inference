@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 # Adapted from local-inference-lab/flashinfer commit 52fc207a4342840f2422349f9f7cbba14054195e
-# with local ABI 15 64-bit sequence extensions (paired with local-inference-lab/flashinfer#349;
+# with local ABI 15 64-bit sequence and closed-ring addend/2D-gather extensions
+# (paired with local-inference-lab/flashinfer#349 and #354;
 # flashinfer/experimental/b12x/comm/roce; see NOTICE and helios/licenses/FlashInfer.txt).
 
 """RoCEnante: RoCE all-reduce and all-gather runtime for multi-node tensor parallelism.
@@ -77,7 +78,7 @@ DEFAULT_BLOCKS = 8
 # - KIND_RING_RS (3 GPU reduction hops) crosses over between 2 MiB and 4 MiB (+16%..+32% at >= 4 MiB).
 DEFAULT_RING_RS_MIN_BYTES = 4 * 1024 * 1024
 DEFAULT_RING_AG_MIN_BYTES = 256 * 1024
-DEFAULT_RING_CHUNK_BYTES = 256 * 1024
+DEFAULT_RING_CHUNK_BYTES = 128 * 1024
 # Two-shot (pipelined reduce-scatter + all-gather) defaults, measured on DGX
 # Sparks behind one 200 GbE switch: 4 blocks and 128 KiB shard chunks reach
 # about 96% of the wire from 16 MiB up at 2, 3 and 4 ranks (more blocks or
@@ -90,11 +91,25 @@ DEFAULT_VARLEN_BLOCKS = 4
 DEFAULT_VARLEN_CHUNK_BYTES = 256 * 1024
 
 
-def default_pipe_threshold(world_size: int) -> int:
-    """Smallest all-reduce that takes the two-shot path by default."""
+def default_pipe_threshold(
+    world_size: int, *, ring: bool = False, ring_open: bool = False
+) -> int:
+    """Smallest all-reduce that takes the two-shot path by default.
+
+    Returns ``2 MiB`` for 2 ranks, ``256 KiB`` for non-ring or open-chain 4-rank
+    topologies, ``768 KiB`` for 4-rank closed rings, and ``1 MiB`` otherwise.
+    On a 4-rank closed ring (``ring=True, ring_open=False``), 1-hop ``ring2``
+    beats two-shot through ``640 KiB`` and crosses over near ``~700 KiB``, so
+    this returns ``768 KiB`` for ``ring2``-eligible ``bfloat16`` all-reduces;
+    non-``ring2`` all-reduces (``float16``, ``float32``, odd-pack ``bfloat16``,
+    or plans without a ``ring2`` launcher) still switch to two-shot at
+    ``256 KiB`` unless ``pipe_threshold`` was passed explicitly.
+    """
     if world_size == 2:
         return 2 << 20
     if world_size == 4:
+        if ring and not ring_open:
+            return 768 << 10
         return 256 << 10
     return 1 << 20
 
@@ -486,6 +501,17 @@ def _exchange(local: object, group: ProcessGroup) -> list[object]:
     return gathered
 
 
+def _diff_setup_configs(
+    reference: dict[str, Any], peer: dict[str, Any]
+) -> dict[str, tuple[Any, Any]]:
+    """Return protocol-config keys that differ or are missing on either side."""
+    return {
+        k: (reference.get(k), peer.get(k))
+        for k in sorted(set(reference) | set(peer))
+        if k not in reference or k not in peer or peer[k] != reference[k]
+    }
+
+
 class RoceOneshotAllReduce:
     """One-shot RDMA all-reduce over the DGX Spark 200 GbE fabric."""
 
@@ -546,9 +572,11 @@ class RoceOneshotAllReduce:
 
         ``pipe_bytes`` (default 0: none) sizes the pipelined two-shot path, which
         serves all-reduces of at least ``pipe_threshold`` bytes (default
-        ``default_pipe_threshold(world)``) up to ``pipe_bytes``, and any message
-        above ``max_size``; smaller messages keep the one-shot path, whose
-        latency is lower.
+        ``default_pipe_threshold(world, ring=ring, ring_open=ring_open)``, with
+        non-``ring2`` dtypes/shapes on 4-rank closed rings switching at
+        ``256 KiB`` unless ``pipe_threshold`` is passed explicitly) up to
+        ``pipe_bytes``, and any message above ``max_size``; smaller messages
+        keep the one-shot (or ``ring2``) path, whose latency is lower.
 
         ``max_varlen_bytes`` (default 0: none) is the largest contribution of one
         rank to ``all_gather_varlen``; the region then holds two receive rows of
@@ -615,8 +643,11 @@ class RoceOneshotAllReduce:
         self.max_size = int(max_size)
         self.max_gather_bytes = int(max_gather_bytes)
         self.pipe_bytes = int(pipe_bytes)
+        self._pipe_threshold_explicit = pipe_threshold is not None
         self.pipe_threshold = (
-            default_pipe_threshold(self.world_size)
+            default_pipe_threshold(
+                self.world_size, ring=self.ring, ring_open=self.ring_open
+            )
             if pipe_threshold is None
             else int(pipe_threshold)
         )
@@ -801,8 +832,10 @@ class RoceOneshotAllReduce:
             "blocks": self._blocks,
             "pipe_bytes": self.pipe_bytes,
             "pipe_threshold": self.pipe_threshold,
+            "pipe_threshold_non_ring2": self._pipe_threshold_for(ring2_eligible=False),
             "pipe_blocks": self._pipe_blocks,
             "pipe_chunk_packs": self._pipe_chunk_packs,
+            "ring_chunk_packs": self._ring_chunk_packs,
             "max_chunks": self._layout.max_chunks,
             "varlen_bytes": self._layout.varlen_bytes,
             "varlen_blocks": self._varlen_blocks,
@@ -815,11 +848,7 @@ class RoceOneshotAllReduce:
         if not failures:
             reference = statuses[0][2]
             for i, s in enumerate(statuses):
-                differing = {
-                    k: (reference[k], s[2].get(k))
-                    for k in reference
-                    if s[2].get(k) != reference[k]
-                }
+                differing = _diff_setup_configs(reference, s[2])
                 if differing:
                     failures.append(
                         f"rank {i} configuration differs from rank 0: {differing}"
@@ -946,6 +975,16 @@ class RoceOneshotAllReduce:
         """True: direct all-gather supports device-side barrier-free gating."""
         return True
 
+    @property
+    def supports_ring_rs_addend(self) -> bool:
+        """True when closed-ring 1-hop reduce-scatter fuses ``addend`` in-kernel.
+
+        Probed by downstream Hyperflare/Flare MoE reduce-scatter callers to
+        enable fused ``routed + shared`` closed-ring reduce-scatter instead of
+        materializing an unfused ``inp + addend`` temporary.
+        """
+        return bool(getattr(self, "ring_rs_ag", False))
+
     def should_allreduce(self, inp: torch.Tensor) -> bool:
         """Eligible: contiguous CUDA tensor of a supported dtype, 16-byte total size within ``max_size``.
 
@@ -966,11 +1005,27 @@ class RoceOneshotAllReduce:
             and nbytes % PACK_BYTES == 0
         )
 
-    def _uses_pipe(self, nbytes: int) -> bool:
+    def _pipe_threshold_for(self, *, ring2_eligible: bool = True) -> int:
+        """Effective two-shot byte threshold for an all-reduce call."""
+        threshold = self.pipe_threshold
+        if (
+            not ring2_eligible
+            and self._supports_ring2()
+            and not getattr(self, "_pipe_threshold_explicit", False)
+            and threshold
+            == default_pipe_threshold(
+                self.world_size, ring=self.ring, ring_open=self.ring_open
+            )
+        ):
+            return default_pipe_threshold(self.world_size)
+        return threshold
+
+    def _uses_pipe(self, nbytes: int, *, ring2_eligible: bool = True) -> bool:
         """True when an all-reduce of ``nbytes`` takes the two-shot path (rank-uniform)."""
+        threshold = self._pipe_threshold_for(ring2_eligible=ring2_eligible)
         return (
             0 < self.pipe_bytes
-            and (nbytes > self.max_size or nbytes >= self.pipe_threshold)
+            and (nbytes > self.max_size or nbytes >= threshold)
             and nbytes <= self.pipe_bytes
         )
 
@@ -978,14 +1033,19 @@ class RoceOneshotAllReduce:
         """True when this runtime is a 4-rank closed ring supporting 2-step all-reduce."""
         return self.world_size == 4 and self.ring and not self.ring_open
 
-    def _uses_ring2(self, dtype: torch.dtype, nbytes: int) -> bool:
-        """True when an all-reduce of ``dtype`` and ``nbytes`` takes the 2-step ring path."""
+    def _can_use_ring2(self, dtype: torch.dtype, nbytes: int) -> bool:
+        """True when ``(dtype, nbytes)`` satisfies 2-step ring2 kernel preconditions."""
         return (
             self._supports_ring2()
             and dtype == torch.bfloat16
-            and not self._uses_pipe(nbytes)
             and 0 < nbytes <= self._slot_bytes
             and nbytes % (2 * PACK_BYTES) == 0
+        )
+
+    def _uses_ring2(self, dtype: torch.dtype, nbytes: int) -> bool:
+        """True when an all-reduce of ``dtype`` and ``nbytes`` takes the 2-step ring path."""
+        return self._can_use_ring2(dtype, nbytes) and not self._uses_pipe(
+            nbytes, ring2_eligible=True
         )
 
     def _pipe_geometry(self, nbytes: int) -> tuple[int, int]:
@@ -1227,11 +1287,14 @@ class RoceOneshotAllReduce:
                 if out is None:
                     out = torch.empty_like(inp)
                 ring2_launcher = getattr(prepared, "ring2_launchers", {}).get(inp.dtype)
-                if self._uses_pipe(nbytes):
+                ring2_eligible = ring2_launcher is not None and self._can_use_ring2(
+                    inp.dtype, nbytes
+                )
+                if self._uses_pipe(nbytes, ring2_eligible=ring2_eligible):
                     self._launch_twoshot(
                         inp, out, nbytes, prepared, capturing, addend=addend
                     )
-                elif self._uses_ring2(inp.dtype, nbytes) and ring2_launcher is not None:
+                elif ring2_eligible:
                     self._order_stream(capturing)
                     src = inp
                     if inp.data_ptr() % PACK_BYTES != 0:
@@ -1346,13 +1409,13 @@ class RoceOneshotAllReduce:
             and ("ring_rsag", inp.dtype) in getattr(prepared, "ring_sg_launchers", {})
         ):
             launcher = prepared.ring_sg_launchers[("ring_rsag", inp.dtype)]
-            src = inp if addend is None else inp + addend
             self._launch_pipelined(
                 launcher,
-                src,
+                inp,
                 out,
                 nbytes,
                 capturing,
+                addend=addend,
                 ring_bidir=True,
             )
             return
@@ -1581,18 +1644,21 @@ class RoceOneshotAllReduce:
                 ring_op = "ring_rs" if operation == "reduce_scatter" else "ring_ag"
                 ring_launcher = (
                     getattr(prepared, "ring_sg_launchers", {}).get((ring_op, inp.dtype))
-                    if col_row_packs == 0 and self._uses_ring_rs_ag(nbytes, ring_op)
+                    if self._uses_ring_rs_ag(nbytes, ring_op)
                     else None
                 )
+                launch_kwargs = {"col_row_packs": col_row_packs}
+                if addend is not None:
+                    launch_kwargs["addend"] = addend
                 if ring_launcher is not None:
-                    src = inp if addend is None else inp + addend
                     self._launch_pipelined(
                         ring_launcher,
-                        src,
+                        inp,
                         out,
                         nbytes,
                         capturing,
                         ring_bidir=True,
+                        **launch_kwargs,
                     )
                 else:
                     launcher = getattr(prepared, "scatter_gather_launchers", {}).get(
@@ -1602,9 +1668,6 @@ class RoceOneshotAllReduce:
                         raise ValueError(
                             f"RoCE {operation} of {inp.dtype} was not prepared"
                         )
-                    launch_kwargs = {"col_row_packs": col_row_packs}
-                    if addend is not None:
-                        launch_kwargs["addend"] = addend
                     self._launch_pipelined(
                         launcher,
                         inp,

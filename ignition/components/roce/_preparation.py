@@ -158,6 +158,11 @@ class _PreparedRoce:
         """True: direct all-gather supports device-side barrier-free gating."""
         return True
 
+    @property
+    def supports_ring_rs_addend(self) -> bool:
+        """True when closed-ring 1-hop reduce-scatter fuses ``addend`` in-kernel."""
+        return bool(getattr(self.runtime, "supports_ring_rs_addend", False))
+
     def all_reduce(
         self,
         inp: torch.Tensor,

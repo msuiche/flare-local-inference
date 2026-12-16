@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 # Adapted from local-inference-lab/flashinfer commit 52fc207a4342840f2422349f9f7cbba14054195e
-# with local ABI 15 64-bit sequence extensions (paired with local-inference-lab/flashinfer#349;
+# with local ABI 15 64-bit sequence and closed-ring addend/2D-gather extensions
+# (paired with local-inference-lab/flashinfer#349 and #354;
 # flashinfer/experimental/b12x/comm/roce; see NOTICE and helios/licenses/FlashInfer.txt).
 
 """CuTe DSL kernels for 1-hop dual-direction RoCE closed-ring collectives.
@@ -139,14 +140,32 @@ class _RoceRingScatterGatherLaunch(_RoceTwoshotLaunch):
                 st_release_gpu_u64(poison_ptr, seq)
 
     @cute.jit
+    def _gather_dst_offset(
+        self,
+        flat_index: Int32,
+        local_index: Int32,
+        shard: Int32,
+        col_row_packs: Int32,
+    ) -> Int64:
+        dst_pack = flat_index
+        if col_row_packs > Int32(0):
+            row = local_index // col_row_packs
+            col = local_index - row * col_row_packs
+            dst_pack = (row * Int32(self._world_size) + shard) * col_row_packs + col
+        return Int64(dst_pack) * Int64(PACK_BYTES)
+
+    @cute.jit
     def _reduce_two_packs(
         self,
-        local_addr: Int64,
+        input_base: Int64,
+        addend_base: Int64,
+        in_offset: Int64,
         remote_addr: Int64,
         dst_addr: Int64,
     ) -> None:
-        """Accumulate local + remote 16-byte packs in FP32 and store to ``dst_addr``."""
-        w_loc = ld_global_v4_u32(local_addr)
+        """Accumulate local (+ optional fused addend) + remote 16-byte packs in FP32 and store."""
+        w_loc = cute.make_rmem_tensor((4,), cutlass.Uint32)
+        self._load_effective_words(input_base, addend_base, in_offset, w_loc)
         w_rem = ld_relaxed_sys_v4_u32(remote_addr)
         acc = cute.make_rmem_tensor((self._pack_elems,), cutlass.Float32)
         self._accumulate_words(acc, w_loc, True)
@@ -156,13 +175,16 @@ class _RoceRingScatterGatherLaunch(_RoceTwoshotLaunch):
     @cute.jit
     def _reduce_two_packs_dual_dst(
         self,
-        local_addr: Int64,
+        input_base: Int64,
+        addend_base: Int64,
+        in_offset: Int64,
         remote_addr: Int64,
         dst_addr_a: Int64,
         dst_addr_b: Int64,
     ) -> None:
-        """Accumulate local + remote 16-byte packs in FP32 and store to both destinations."""
-        w_loc = ld_global_v4_u32(local_addr)
+        """Accumulate local (+ optional fused addend) + remote 16-byte packs in FP32 and store to both."""
+        w_loc = cute.make_rmem_tensor((4,), cutlass.Uint32)
+        self._load_effective_words(input_base, addend_base, in_offset, w_loc)
         w_rem = ld_relaxed_sys_v4_u32(remote_addr)
         acc = cute.make_rmem_tensor((self._pack_elems,), cutlass.Float32)
         self._accumulate_words(acc, w_loc, True)
@@ -188,6 +210,8 @@ class _RoceRingScatterGatherLaunch(_RoceTwoshotLaunch):
         counter_base: Int64,
         poison_ptr: Int64,
         spin_limit: Uint32,
+        col_row_packs: Int32,
+        addend_base: Int64,
         grid_x: Int32,
         stream: cuda.CUstream,
     ) -> None:
@@ -208,6 +232,8 @@ class _RoceRingScatterGatherLaunch(_RoceTwoshotLaunch):
             counter_base,
             poison_ptr,
             spin_limit,
+            col_row_packs,
+            addend_base,
         ).launch(
             grid=(grid_x, 1, 1),
             block=[self._threads, 1, 1],
@@ -233,6 +259,8 @@ class _RoceRingScatterGatherLaunch(_RoceTwoshotLaunch):
         counter_base: Int64,
         poison_ptr: Int64,
         spin_limit: Uint32,
+        col_row_packs: Int32,
+        addend_base: Int64,
     ) -> None:
         """Device kernel for 1-hop dual-direction closed-ring RS, AG, or RS+AG."""
         tidx, _, _ = cute.arch.thread_idx()
@@ -256,6 +284,7 @@ class _RoceRingScatterGatherLaunch(_RoceTwoshotLaunch):
         half_p_bytes = Int64(half_p) * Int64(PACK_BYTES)
         half_shard_bytes = Int64(half_shard) * Int64(PACK_BYTES)
         shard_bytes = Int64(shard_packs) * Int64(PACK_BYTES)
+        own_full_packs = Int32(self._rank) * shard_packs
         own_full_off = Int64(self._rank) * shard_bytes
         own_send_0 = send_base + Int64(self._rank) * half_shard_bytes
         own_send_1 = send_base + half_p_bytes + Int64(self._rank) * half_shard_bytes
@@ -293,25 +322,42 @@ class _RoceRingScatterGatherLaunch(_RoceTwoshotLaunch):
             if cutlass.const_expr(
                 self._operation == "ring_rs" or self._operation == "ring_rsag"
             ):
-                # Step 0: stage initial CW and CCW shards into pipe_send.
+                # Step 0: stage initial CW and CCW shards (+ optional fused addend) into pipe_send.
                 cw_sh0 = (self._rank - 1 + 2 * self._world_size) % self._world_size
                 ccw_sh0 = (self._rank + 1) % self._world_size
-                in0_base = input_base + Int64(cw_sh0) * shard_bytes
-                in1_base = input_base + Int64(ccw_sh0) * shard_bytes + half_shard_bytes
+                in0_off_base = Int64(cw_sh0) * shard_bytes
+                in1_off_base = Int64(ccw_sh0) * shard_bytes + half_shard_bytes
                 send0_base = send_base + Int64(cw_sh0) * half_shard_bytes
                 send1_base = (
                     send_base + half_p_bytes + Int64(ccw_sh0) * half_shard_bytes
                 )
+                eff_words = cute.make_rmem_tensor((4,), cutlass.Uint32)
                 for chunk in cutlass.range(chunks, unroll=1):
                     lo = chunk * chunk_packs
                     hi = cutlass.min(half_shard, lo + chunk_packs)
                     p = lo + index
                     while p < hi:
                         off = Int64(p) * Int64(PACK_BYTES)
-                        w0 = ld_global_v4_u32(in0_base + off)
-                        st_global_v4_u32(send0_base + off, w0[0], w0[1], w0[2], w0[3])
-                        w1 = ld_global_v4_u32(in1_base + off)
-                        st_global_v4_u32(send1_base + off, w1[0], w1[1], w1[2], w1[3])
+                        self._load_effective_words(
+                            input_base, addend_base, in0_off_base + off, eff_words
+                        )
+                        st_global_v4_u32(
+                            send0_base + off,
+                            eff_words[0],
+                            eff_words[1],
+                            eff_words[2],
+                            eff_words[3],
+                        )
+                        self._load_effective_words(
+                            input_base, addend_base, in1_off_base + off, eff_words
+                        )
+                        st_global_v4_u32(
+                            send1_base + off,
+                            eff_words[0],
+                            eff_words[1],
+                            eff_words[2],
+                            eff_words[3],
+                        )
                         p += stride
                     cute.arch.sync_threads()
                     self._arrive(
@@ -328,8 +374,8 @@ class _RoceRingScatterGatherLaunch(_RoceTwoshotLaunch):
                         self._rank - 1 - step + 2 * self._world_size
                     ) % self._world_size
                     ccw_sh = (self._rank + 1 + step) % self._world_size
-                    in0_s = input_base + Int64(cw_sh) * shard_bytes
-                    in1_s = input_base + Int64(ccw_sh) * shard_bytes + half_shard_bytes
+                    in0_off_s = Int64(cw_sh) * shard_bytes
+                    in1_off_s = Int64(ccw_sh) * shard_bytes + half_shard_bytes
                     send0_s = send_base + Int64(cw_sh) * half_shard_bytes
                     send1_s = (
                         send_base + half_p_bytes + Int64(ccw_sh) * half_shard_bytes
@@ -359,10 +405,18 @@ class _RoceRingScatterGatherLaunch(_RoceTwoshotLaunch):
                             while p < hi:
                                 off = Int64(p) * Int64(PACK_BYTES)
                                 self._reduce_two_packs(
-                                    in0_s + off, recv0_s + off, send0_s + off
+                                    input_base,
+                                    addend_base,
+                                    in0_off_s + off,
+                                    recv0_s + off,
+                                    send0_s + off,
                                 )
                                 self._reduce_two_packs(
-                                    in1_s + off, recv1_s + off, send1_s + off
+                                    input_base,
+                                    addend_base,
+                                    in1_off_s + off,
+                                    recv1_s + off,
+                                    send1_s + off,
                                 )
                                 p += stride
                         cute.arch.sync_threads()
@@ -380,8 +434,8 @@ class _RoceRingScatterGatherLaunch(_RoceTwoshotLaunch):
                 # Final RS step (own shard R): wait step W - 2 and store final sum.
                 final_recv0 = recv_base + Int64(self._world_size - 2) * half_cap
                 final_recv1 = recv_base + Int64(2 * self._world_size - 3) * half_cap
-                own_in0 = input_base + own_full_off
-                own_in1 = input_base + own_full_off + half_shard_bytes
+                own_in0_off = own_full_off
+                own_in1_off = own_full_off + half_shard_bytes
                 for chunk in cutlass.range(chunks, unroll=1):
                     last_word = Int32(self._world_size - 2) * chunks + chunk
                     if ld_relaxed_gpu_u64(poison_ptr) == Uint64(0):
@@ -403,22 +457,34 @@ class _RoceRingScatterGatherLaunch(_RoceTwoshotLaunch):
                             off = Int64(p) * Int64(PACK_BYTES)
                             if cutlass.const_expr(self._operation == "ring_rs"):
                                 self._reduce_two_packs(
-                                    own_in0 + off, final_recv0 + off, output_base + off
+                                    input_base,
+                                    addend_base,
+                                    own_in0_off + off,
+                                    final_recv0 + off,
+                                    output_base + off,
                                 )
                                 self._reduce_two_packs(
-                                    own_in1 + off,
+                                    input_base,
+                                    addend_base,
+                                    own_in1_off + off,
                                     final_recv1 + off,
                                     output_base + half_shard_bytes + off,
                                 )
                             else:
+                                # ring_rsag serves flat all-reduce only (host callers reject
+                                # col_row_packs > 0 outside gather_shards).
                                 self._reduce_two_packs_dual_dst(
-                                    own_in0 + off,
+                                    input_base,
+                                    addend_base,
+                                    own_in0_off + off,
                                     final_recv0 + off,
                                     output_base + own_full_off + off,
                                     own_send_0 + off,
                                 )
                                 self._reduce_two_packs_dual_dst(
-                                    own_in1 + off,
+                                    input_base,
+                                    addend_base,
+                                    own_in1_off + off,
                                     final_recv1 + off,
                                     output_base + own_full_off + half_shard_bytes + off,
                                     own_send_1 + off,
@@ -444,8 +510,11 @@ class _RoceRingScatterGatherLaunch(_RoceTwoshotLaunch):
                         off = Int64(p) * Int64(PACK_BYTES)
                         w0 = ld_global_v4_u32(input_base + off)
                         st_global_v4_u32(own_send_0 + off, w0[0], w0[1], w0[2], w0[3])
+                        dst0 = self._gather_dst_offset(
+                            own_full_packs + p, p, Int32(self._rank), col_row_packs
+                        )
                         st_global_v4_u32(
-                            output_base + own_full_off + off,
+                            output_base + dst0,
                             w0[0],
                             w0[1],
                             w0[2],
@@ -453,8 +522,14 @@ class _RoceRingScatterGatherLaunch(_RoceTwoshotLaunch):
                         )
                         w1 = ld_global_v4_u32(input_base + half_shard_bytes + off)
                         st_global_v4_u32(own_send_1 + off, w1[0], w1[1], w1[2], w1[3])
+                        dst1 = self._gather_dst_offset(
+                            own_full_packs + half_shard + p,
+                            half_shard + p,
+                            Int32(self._rank),
+                            col_row_packs,
+                        )
                         st_global_v4_u32(
-                            output_base + own_full_off + half_shard_bytes + off,
+                            output_base + dst1,
                             w1[0],
                             w1[1],
                             w1[2],
@@ -485,8 +560,8 @@ class _RoceRingScatterGatherLaunch(_RoceTwoshotLaunch):
                     ag_recv1 = (
                         recv_base + Int64(3 * (self._world_size - 1) + step) * half_cap
                     )
-                    out0_s = output_base + Int64(sh0) * shard_bytes
-                    out1_s = output_base + Int64(sh1) * shard_bytes + half_shard_bytes
+                    sh0_base_packs = Int32(sh0) * shard_packs
+                    sh1_base_packs = Int32(sh1) * shard_packs
                     for chunk in cutlass.range(chunks, unroll=1):
                         slot_idx = Int32(step) * chunks + chunk
                         if ld_relaxed_gpu_u64(poison_ptr) == Uint64(0):
@@ -507,12 +582,21 @@ class _RoceRingScatterGatherLaunch(_RoceTwoshotLaunch):
                             while p < hi:
                                 off = Int64(p) * Int64(PACK_BYTES)
                                 w0 = ld_relaxed_sys_v4_u32(ag_recv0 + off)
+                                dst0 = self._gather_dst_offset(
+                                    sh0_base_packs + p, p, Int32(sh0), col_row_packs
+                                )
                                 st_global_v4_u32(
-                                    out0_s + off, w0[0], w0[1], w0[2], w0[3]
+                                    output_base + dst0, w0[0], w0[1], w0[2], w0[3]
                                 )
                                 w1 = ld_relaxed_sys_v4_u32(ag_recv1 + off)
+                                dst1 = self._gather_dst_offset(
+                                    sh1_base_packs + half_shard + p,
+                                    half_shard + p,
+                                    Int32(sh1),
+                                    col_row_packs,
+                                )
                                 st_global_v4_u32(
-                                    out1_s + off, w1[0], w1[1], w1[2], w1[3]
+                                    output_base + dst1, w1[0], w1[1], w1[2], w1[3]
                                 )
                                 p += stride
                         cute.arch.sync_threads()
@@ -617,10 +701,12 @@ def get_launcher(
         16,
         16,
         1,
+        0,
+        0,
         4,
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "comm.roce.ring_scatter_gather", 3, cache_key
+            "comm.roce.ring_scatter_gather", 4, cache_key
         ),
     )
 
@@ -641,6 +727,8 @@ def get_launcher(
         poison_address: int,
         spin_limit: int,
         grid_x: int,
+        col_row_packs: int = 0,
+        addend_address: int = 0,
     ) -> None:
         """Launch the compiled 1-hop ring kernel with runtime scalar arguments."""
         launch_stream = current_cuda_stream()
@@ -669,6 +757,8 @@ def get_launcher(
             int(counter_base),
             int(poison_address),
             int(spin_limit),
+            int(col_row_packs),
+            int(addend_address),
             int(grid_x),
             launch_stream,
         )

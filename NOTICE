@@ -17,8 +17,9 @@ ignition/components/roce/ adapts the RoCE GPU doorbell kernels and collective
 preparation modules originally developed in:
 https://github.com/local-inference-lab/flashinfer/tree/52fc207a4342840f2422349f9f7cbba14054195e/flashinfer/experimental/b12x/comm/roce
 Flare extends the adapted kernels and runtime with ABI 15 64-bit sequence
-counters, readiness/credit words, and inline RDMA completion flags (paired with
-local-inference-lab/flashinfer#349).
+counters, readiness/credit words, inline RDMA completion flags, fused closed-ring
+reduce-scatter/all-reduce addend, 2D column-sharded ring all-gather, and closed-ring
+chunk/threshold defaults (paired with local-inference-lab/flashinfer#349 and #354).
 The upstream Apache-2.0 license is reproduced in helios/licenses/FlashInfer.txt
 in the source tree and licenses/FlashInfer.txt in binary distributions.
 
