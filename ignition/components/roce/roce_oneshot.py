@@ -765,6 +765,10 @@ class RoceOneshotAllReduce:
         self._ctrl_u32_np = self._ctrl_u32.numpy()
         self._epoch_address = self._counters.data_ptr()
         self._poison_address = self._epoch_address + 8
+        # Collectives execute one at a time in strict sequence order on this
+        # runtime, so oneshot and ring2 step-1 safely share the monotonic u64
+        # block-wake word at byte 16.
+        self._oneshot_ready_address = self._epoch_address + 16
         self._ring2_step1_ready_address = self._epoch_address + 16
         self._ring2_step2_ready_address = self._epoch_address + 24
         self._pipe_counter_address = (
@@ -1380,6 +1384,7 @@ class RoceOneshotAllReduce:
                         self._epoch_address,
                         stage_counter,
                         tail_counter,
+                        self._oneshot_ready_address,
                         self._poison_address,
                         self.spin_limit,
                         grid_blocks,
@@ -1820,8 +1825,9 @@ class RoceOneshotAllReduce:
         verified; a restoring host must expose the same devices.  The proxy
         ABI pins the region layout and the doorbell protocol.  The kernel's
         64-bit error word is ``ctrl_offset + 8`` in the 8192-byte control page.
-        Device counters begin with four u64 words (epoch, poison, ring step-1
-        ready, ring step-2 ready), followed by u32 arrival counters at byte 32.
+        Device counters begin with four u64 words (epoch, poison, block-wake /
+        ring step-1 ready, ring step-2 ready), followed by u32 arrival counters
+        at byte 32.
 
         ``ring`` and ``ring_open`` record the neighbor transport mode. A
         restoring runtime must call ``roce_enable_ring`` (ring) or

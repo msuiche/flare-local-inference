@@ -823,3 +823,39 @@ def test_closed_ring_ring2_bf16_tolerance_256k_to_640k_cuda(rows, hidden):
     assert cos > 0.99999, f"ring2 cos={cos}"
     assert rel_l2 < 0.003, f"ring2 rel_l2={rel_l2}"
     assert diff.max().item() <= 0.0625, f"ring2 max_abs={diff.max().item()}"
+
+
+def test_roce_oneshot_grid_blocks_threshold():
+    from ignition.components.roce._oneshot_cute import PACK_BYTES
+    from ignition.components.roce.roce_oneshot import DEFAULT_BLOCKS, DEFAULT_THREADS, _grid_blocks
+
+    # Payloads up to 16 KiB (1024 packs = 2 packs/thread at 512 threads) stay on one block.
+    for nbytes in (16, 10 * 1024, 16 * 1024):
+        assert _grid_blocks(nbytes // PACK_BYTES, DEFAULT_THREADS, DEFAULT_BLOCKS) == 1
+
+    # Payloads above 16 KiB scale in powers of two up to max_blocks.
+    assert _grid_blocks((16 * 1024 + 16) // PACK_BYTES, DEFAULT_THREADS, DEFAULT_BLOCKS) == 2
+    assert _grid_blocks((32 * 1024) // PACK_BYTES, DEFAULT_THREADS, DEFAULT_BLOCKS) == 2
+    assert _grid_blocks((40 * 1024) // PACK_BYTES, DEFAULT_THREADS, DEFAULT_BLOCKS) == 4
+    assert _grid_blocks((64 * 1024) // PACK_BYTES, DEFAULT_THREADS, DEFAULT_BLOCKS) == 4
+    assert _grid_blocks((80 * 1024) // PACK_BYTES, DEFAULT_THREADS, DEFAULT_BLOCKS) == 8
+    assert _grid_blocks((200 * 1024) // PACK_BYTES, DEFAULT_THREADS, DEFAULT_BLOCKS) == 8
+
+
+def test_roce_spin_sleep_ns_validation():
+    from ignition.components.roce._cute_intrinsics import (
+        spin_until_eq_acquire_gpu_u64,
+        spin_until_eq_acquire_sys_u64,
+    )
+
+    for bad_type in (True, False, 1.5, "128"):
+        with pytest.raises(TypeError):
+            spin_until_eq_acquire_sys_u64(0, 0, 1, sleep_ns=bad_type)
+        with pytest.raises(TypeError):
+            spin_until_eq_acquire_gpu_u64(0, 0, sleep_ns=bad_type)
+
+    for bad_range in (-1, 1 << 32):
+        with pytest.raises(ValueError, match="sleep_ns"):
+            spin_until_eq_acquire_sys_u64(0, 0, 1, sleep_ns=bad_range)
+        with pytest.raises(ValueError, match="sleep_ns"):
+            spin_until_eq_acquire_gpu_u64(0, 0, sleep_ns=bad_range)

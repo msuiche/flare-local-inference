@@ -15,15 +15,25 @@ One launch performs a complete all-reduce for one message:
    that the RDMA proxy thread polls.  The doorbell is a level, not a queue:
    a proxy that was descheduled across two doorbells finds ``seq`` two ahead
    and posts both slots, which is why the byte count lives per slot;
-3. wait: spin on ``flag[peer][seq & 1][rail] == seq`` for every peer and rail
-   (the peer's proxy writes each flag after that rail's payload stripe on the
-   same reliable QP); a wait that exceeds ``spin_limit`` polls records ``seq``
-   in the control record's error word and the host raises instead of hanging;
-4. reduce: sum the local input and every peer slot in fixed rank order, so all
-   ranks produce bit-identical output, and store the result;
-5. epoch: the last block to finish reduction advances the device-resident
-   epoch, which makes the sequence number a runtime value rather than a launch
-   argument and keeps CUDA-graph replay correct.
+3. wait: block 0 spins on ``flag[peer][seq & 1][rail] == seq`` for every peer
+   and rail with zero-sleep polling (the peer's proxy writes each flag after
+   that rail's payload stripe on the same reliable QP); a wait that exceeds
+   ``spin_limit`` polls records ``seq`` in the control record's error word and
+   GPU-local ``poison_ptr`` so the host raises instead of hanging.  For
+   multi-block launches (``grid_x > 1``), block 0 publishes ``ready_ptr = seq``
+   in GPU L2 after the wait (including on timeout, after publishing
+   ``poison_ptr``) so peer blocks spin in GPU L2 rather than polling host
+   memory and exit cleanly without hanging;
+4. reduce: sum the local ``input`` (plus optional fused ``addend``) from GPU
+   L2 and every peer receive slot in fixed rank order, so all ranks produce
+   bit-identical output without reading back flushed pinned host memory while
+   remaining safe under in-place input/output aliasing (each thread owns
+   disjoint packs and reads before storing);
+5. epoch: the last block to finish reduction checks GPU-local ``poison_ptr``
+   and advances the device-resident epoch, which makes the sequence number a
+   runtime value rather than a launch argument and keeps CUDA-graph replay
+   correct.  Single-block launches skip cross-block arrival counters and GPU
+   fences.
 
 Staging arrivals and tail arrivals use two separate counters.  A block that
 stages nothing can pass the peer wait (peers do not depend on our doorbell)
@@ -32,6 +42,13 @@ would ring the doorbell early and publish stale bytes.
 
 Each power-of-two grid size has separate staging and tail counters, so message
 size and launch grid remain runtime scalars and may vary across graph launches.
+
+Multi-block launches (``grid_x > 1``) assume block 0 and blocks ``1..grid_x-1``
+co-reside on the GPU (enforced against compute SMs by ``require_min_compute_sms``;
+persistent workers run in disjoint Green Contexts) so block 0 can publish
+``ready_ptr``.  On timeout, block 0 records the error and sets ``poison_ptr``
+before still publishing ``ready_ptr`` so waiting blocks exit cleanly without
+hanging.
 """
 
 from __future__ import annotations
@@ -46,8 +63,8 @@ import torch
 
 from b12x._lib.compiler import KernelCompileSpec
 from b12x._lib.compiler import compile as b12x_compile
-from b12x._lib.compile_plan import attach_programs
-from b12x._lib.program_cache import program_cache
+from b12x._lib.compile_plan import attach_programs, planning
+from b12x._lib.program_cache import program_cache, register_program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
 from b12x._lib.utils.pointers import make_ptr
@@ -59,10 +76,10 @@ from ._cute_intrinsics import (
     fence_sc_sys,
     ld_global_v4_u32,
     ld_relaxed_gpu_u64,
-    ld_relaxed_sys_u64,
     ld_relaxed_sys_v4_u32,
     pack_f32x2_to_bf16x2,
     pack_f32x2_to_f16x2,
+    spin_until_eq_acquire_gpu_u64,
     spin_until_eq_acquire_sys_u64,
     st_global_v4_u32,
     st_release_gpu_u64,
@@ -74,13 +91,20 @@ from ._cute_intrinsics import (
 )
 
 PACK_BYTES = 16
+# Recommended PTX nanosleep backoff constants for fused collectives that overlap
+# RDMA wait with concurrent GPU work (via spin_until_eq_acquire_*_u64).  Plain
+# one-shot all-reduce polls with sleep_ns=0 so unoverlapped collectives on
+# unified-memory hosts avoid nanosleep wakeup jitter.
+HOST_POLL_SLEEP_NS = 128
+GPU_WAKE_SLEEP_NS = 64
 _DTYPE_PACK_ELEMS = {"float32": 4, "float16": 8, "bfloat16": 8}
 _DTYPE_NAMES = {
     torch.float16: "float16",
     torch.bfloat16: "bfloat16",
     torch.float32: "float32",
 }
-_PREPARED_LAUNCHERS: set[tuple[object, ...]] = set()
+_PREPARED_LAUNCHERS: dict[tuple[object, ...], object] = {}
+register_program_cache(_PREPARED_LAUNCHERS)
 
 
 class _RoceOneshotLaunch:
@@ -113,6 +137,28 @@ class _RoceOneshotLaunch:
         self._hca_count = int(hca_count)
 
     @cute.jit
+    def _add_packed_words(
+        self,
+        a_words,
+        b_words,
+        out_words: cute.Tensor,
+    ) -> None:
+        """Add two 16-byte packs in FP32 and round back to ``dtype``."""
+        for word in cutlass.range_constexpr(4):
+            if cutlass.const_expr(self._dtype_name == "float32"):
+                out_words[word] = f32_as_u32(
+                    u32_as_f32(a_words[word]) + u32_as_f32(b_words[word])
+                )
+            elif cutlass.const_expr(self._dtype_name == "float16"):
+                a_lo, a_hi = unpack_f16x2(a_words[word])
+                b_lo, b_hi = unpack_f16x2(b_words[word])
+                out_words[word] = pack_f32x2_to_f16x2(a_lo + b_lo, a_hi + b_hi)
+            else:
+                a_lo, a_hi = unpack_bf16x2(a_words[word])
+                b_lo, b_hi = unpack_bf16x2(b_words[word])
+                out_words[word] = pack_f32x2_to_bf16x2(a_lo + b_lo, a_hi + b_hi)
+
+    @cute.jit
     def _load_effective_words(
         self,
         input_base: Int64,
@@ -124,19 +170,7 @@ class _RoceOneshotLaunch:
         words = ld_global_v4_u32(input_base + offset)
         if addend_base != Int64(0):
             add_words = ld_global_v4_u32(addend_base + offset)
-            for word in cutlass.range_constexpr(4):
-                if cutlass.const_expr(self._dtype_name == "float32"):
-                    out_words[word] = f32_as_u32(
-                        u32_as_f32(words[word]) + u32_as_f32(add_words[word])
-                    )
-                elif cutlass.const_expr(self._dtype_name == "float16"):
-                    a_lo, a_hi = unpack_f16x2(words[word])
-                    b_lo, b_hi = unpack_f16x2(add_words[word])
-                    out_words[word] = pack_f32x2_to_f16x2(a_lo + b_lo, a_hi + b_hi)
-                else:
-                    a_lo, a_hi = unpack_bf16x2(words[word])
-                    b_lo, b_hi = unpack_bf16x2(add_words[word])
-                    out_words[word] = pack_f32x2_to_bf16x2(a_lo + b_lo, a_hi + b_hi)
+            self._add_packed_words(words, add_words, out_words)
         else:
             for word in cutlass.range_constexpr(4):
                 out_words[word] = words[word]
@@ -206,6 +240,7 @@ class _RoceOneshotLaunch:
         epoch_ptr: Int64,
         stage_counter_ptr: Int64,
         tail_counter_ptr: Int64,
+        ready_ptr: Int64,
         poison_ptr: Int64,
         spin_limit: Uint32,
         grid_x: Int32,
@@ -226,6 +261,7 @@ class _RoceOneshotLaunch:
             epoch_ptr,
             stage_counter_ptr,
             tail_counter_ptr,
+            ready_ptr,
             poison_ptr,
             spin_limit,
         ).launch(
@@ -251,6 +287,7 @@ class _RoceOneshotLaunch:
         epoch_ptr: Int64,
         stage_counter_ptr: Int64,
         tail_counter_ptr: Int64,
+        ready_ptr: Int64,
         poison_ptr: Int64,
         spin_limit: Uint32,
     ) -> None:
@@ -279,18 +316,33 @@ class _RoceOneshotLaunch:
         if poisoned == Uint64(0):
             # 1. stage the input (plus optional fused addend) into the pinned send slot
             stage_index = index
-            eff_words = cute.make_rmem_tensor((4,), cutlass.Uint32)
-            while stage_index < size_packs:
-                offset = Int64(stage_index) * Int64(PACK_BYTES)
-                self._load_effective_words(input_base, addend_base, offset, eff_words)
-                st_global_v4_u32(
-                    send_slot + offset,
-                    eff_words[0],
-                    eff_words[1],
-                    eff_words[2],
-                    eff_words[3],
-                )
-                stage_index += stride
+            if addend_base != Int64(0):
+                eff_words = cute.make_rmem_tensor((4,), cutlass.Uint32)
+                while stage_index < size_packs:
+                    offset = Int64(stage_index) * Int64(PACK_BYTES)
+                    in_words = ld_global_v4_u32(input_base + offset)
+                    add_words = ld_global_v4_u32(addend_base + offset)
+                    self._add_packed_words(in_words, add_words, eff_words)
+                    st_global_v4_u32(
+                        send_slot + offset,
+                        eff_words[0],
+                        eff_words[1],
+                        eff_words[2],
+                        eff_words[3],
+                    )
+                    stage_index += stride
+            else:
+                while stage_index < size_packs:
+                    offset = Int64(stage_index) * Int64(PACK_BYTES)
+                    words = ld_global_v4_u32(input_base + offset)
+                    st_global_v4_u32(
+                        send_slot + offset,
+                        words[0],
+                        words[1],
+                        words[2],
+                        words[3],
+                    )
+                    stage_index += stride
             cute.arch.sync_threads()
 
             # 2. the last block to finish staging rings the proxy doorbell
@@ -313,32 +365,47 @@ class _RoceOneshotLaunch:
                     fence_sc_sys()
                     st_relaxed_sys_u64(ctrl_base, seq)
 
-            # 3. wait for every peer's payload-stripe flags
-            if Int32(tidx) < Int32(self._world_size * self._hca_count):
-                peer = Int32(tidx) // Int32(self._hca_count)
-                hca = Int32(tidx) - peer * Int32(self._hca_count)
-                if peer != Int32(self._rank):
-                    flag_addr = flag_base + (
-                        (Int64(peer) * Int64(self._slots) + slot)
-                        * Int64(self._hca_count)
-                        + Int64(hca)
-                    ) * Int64(self._flag_stride)
-                    timed_out = spin_until_eq_acquire_sys_u64(
-                        flag_addr, seq, spin_limit
-                    )
-                    if timed_out != Uint32(0):
-                        st_relaxed_sys_u32(ctrl_base + Int64(0x0030), Uint32(peer))
-                        st_relaxed_sys_u32(ctrl_base + Int64(0x0034), Uint32(hca))
-                        st_relaxed_sys_u32(ctrl_base + Int64(0x0038), Uint32(0))
-                        fence_sc_sys()
-                        st_relaxed_sys_u64(ctrl_base + Int64(0x0008), seq)
-                        st_release_gpu_u64(poison_ptr, seq)
-            cute.arch.sync_threads()
-            # A wait that timed out in this block leaves the peer slot unreliable:
-            # skip the data phase so nothing derived from it is stored.
+            # 3. block 0 waits for every peer's payload-stripe flags in host memory,
+            #    then wakes peer blocks through GPU-resident ready_ptr.
+            if Int32(bidx) == Int32(0):
+                if Int32(tidx) < Int32(self._world_size * self._hca_count):
+                    peer = Int32(tidx) // Int32(self._hca_count)
+                    hca = Int32(tidx) - peer * Int32(self._hca_count)
+                    if peer != Int32(self._rank):
+                        flag_addr = flag_base + (
+                            (Int64(peer) * Int64(self._slots) + slot)
+                            * Int64(self._hca_count)
+                            + Int64(hca)
+                        ) * Int64(self._flag_stride)
+                        timed_out = spin_until_eq_acquire_sys_u64(
+                            flag_addr, seq, spin_limit
+                        )
+                        if timed_out != Uint32(0):
+                            st_relaxed_sys_u32(ctrl_base + Int64(0x0030), Uint32(peer))
+                            st_relaxed_sys_u32(ctrl_base + Int64(0x0034), Uint32(hca))
+                            st_relaxed_sys_u32(ctrl_base + Int64(0x0038), Uint32(0))
+                            fence_sc_sys()
+                            st_relaxed_sys_u64(ctrl_base + Int64(0x0008), seq)
+                            st_release_gpu_u64(poison_ptr, seq)
+                cute.arch.sync_threads()
+                if Int32(gdim) != Int32(1):
+                    if Int32(tidx) == Int32(0):
+                        # Unconditionally wake waiting blocks; they check poison_ptr
+                        # immediately after observing ready_ptr == seq.
+                        st_release_gpu_u64(ready_ptr, seq)
+            else:
+                if Int32(tidx) == Int32(0):
+                    spin_until_eq_acquire_gpu_u64(ready_ptr, seq)
+                cute.arch.sync_threads()
+
+            # A wait that timed out in block 0 leaves peer slots unreliable:
+            # skip the data phase so nothing derived from them is stored.
             failed = ld_relaxed_gpu_u64(poison_ptr)
             if failed == Uint64(0):
-                # 4. reduce in fixed rank order so every rank stores identical bits
+                # 4. reduce in fixed rank order so every rank stores identical bits;
+                #    keep local reads on GPU-cached input (+ addend) rather than
+                #    flushed pinned host send_slot. Each thread owns disjoint packs
+                #    and reads before writing output, preserving aliasing safety.
                 reduce_index = index
                 local_words = cute.make_rmem_tensor((4,), cutlass.Uint32)
                 while reduce_index < size_packs:
@@ -366,19 +433,22 @@ class _RoceOneshotLaunch:
                     reduce_index += stride
 
             # 5. the last block to finish reduction publishes the next epoch
-            fence_sc_gpu()
+            if Int32(gdim) != Int32(1):
+                fence_sc_gpu()
             cute.arch.sync_threads()
             if Int32(tidx) == Int32(0):
                 last_finisher = Int32(gdim) == Int32(1)
                 if Int32(gdim) != Int32(1):
                     prior = atomic_add_relaxed_gpu_u32(tail_counter_ptr, Uint32(1))
                     last_finisher = (prior + Uint32(1)) % Uint32(gdim) == Uint32(0)
+                    if last_finisher:
+                        fence_sc_gpu()
                 if last_finisher:
-                    fence_sc_gpu()
-                    # Every block's timeout store precedes its tail arrival, so the
-                    # error word is final here.  A failed sequence keeps the epoch,
-                    # which makes every later launch a no-op until the host raises.
-                    if ld_relaxed_sys_u64(ctrl_base + Int64(0x0008)) == Uint64(0):
+                    # Block 0's timeout poison store precedes both ready_ptr release
+                    # and its tail arrival (and precedes sync_threads when gdim == 1),
+                    # so GPU-local poison_ptr is final here. A failed sequence keeps
+                    # the epoch, making every later launch a no-op until the host raises.
+                    if ld_relaxed_gpu_u64(poison_ptr) == Uint64(0):
                         st_release_gpu_u64(epoch_ptr, seq)
 
 
@@ -388,7 +458,7 @@ def _dummy(dtype, alignment: int):
 
 
 def _process_key(
-    dtype_name: str,
+    dtype_name: str | torch.dtype,
     world_size: int,
     rank: int,
     threads: int,
@@ -398,6 +468,13 @@ def _process_key(
     device_index: int,
 ) -> tuple[object, ...]:
     """Cache key of one compiled launcher specialization."""
+    if isinstance(dtype_name, torch.dtype):
+        try:
+            dtype_name = _DTYPE_NAMES[dtype_name]
+        except KeyError:
+            raise ValueError(
+                f"unsupported RoCE one-shot dtype {dtype_name!r}"
+            ) from None
     return (
         str(dtype_name),
         int(world_size),
@@ -428,13 +505,6 @@ def get_launcher(
     device_index: int,
 ) -> Callable[..., None]:
     """Compile the launcher for ``key`` once and return it."""
-    if isinstance(dtype_name, torch.dtype):
-        try:
-            dtype_name = _DTYPE_NAMES[dtype_name]
-        except KeyError:
-            raise ValueError(
-                f"unsupported RoCE one-shot dtype {dtype_name!r}"
-            ) from None
     process_key = _process_key(
         dtype_name,
         world_size,
@@ -445,19 +515,12 @@ def get_launcher(
         hca_count,
         device_index,
     )
+    dtype_str = str(process_key[0])
     del device_index  # retained in the functools and preparation keys only
     launch = _RoceOneshotLaunch(
-        dtype_name, world_size, rank, threads, slots, flag_stride, hca_count
+        dtype_str, world_size, rank, threads, slots, flag_stride, hca_count
     )
-    cache_key = (
-        str(dtype_name),
-        int(world_size),
-        int(rank),
-        int(threads),
-        int(slots),
-        int(flag_stride),
-        int(hca_count),
-    )
+    cache_key = process_key[:-1]
     raise_if_kernel_resolution_frozen(
         "cute.compile", target=launch, cache_key=cache_key
     )
@@ -477,10 +540,11 @@ def get_launcher(
         16,
         16,
         16,
+        16,
         1,
         1,
         current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key("comm.roce.oneshot", 9, cache_key),
+        compile_spec=KernelCompileSpec.from_key("comm.roce.oneshot", 10, cache_key),
     )
 
     def run(
@@ -496,12 +560,17 @@ def get_launcher(
         epoch_address: int,
         stage_counter_address: int,
         tail_counter_address: int,
+        ready_address: int,
         poison_address: int,
         spin_limit: int,
         grid_x: int,
         addend_address: int = 0,
     ) -> None:
         """Launch the compiled kernel with runtime scalar arguments."""
+        if int(grid_x) > 1 and int(ready_address) == 0:
+            raise ValueError(
+                "RoCE oneshot multi-block launch requires a non-zero ready_address"
+            )
         launch_stream = current_cuda_stream()
         require_min_compute_sms(
             int(grid_x),
@@ -526,14 +595,22 @@ def get_launcher(
             int(epoch_address),
             int(stage_counter_address),
             int(tail_counter_address),
+            int(ready_address),
             int(poison_address),
             int(spin_limit),
             int(grid_x),
             launch_stream,
         )
 
-    _PREPARED_LAUNCHERS.add(process_key)
+    if not planning():
+        _PREPARED_LAUNCHERS[process_key] = raw
     return attach_programs(run, raw)
 
 
-__all__ = ["PACK_BYTES", "get_launcher", "is_launcher_prepared"]
+__all__ = [
+    "GPU_WAKE_SLEEP_NS",
+    "HOST_POLL_SLEEP_NS",
+    "PACK_BYTES",
+    "get_launcher",
+    "is_launcher_prepared",
+]
