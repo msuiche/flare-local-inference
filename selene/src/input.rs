@@ -913,17 +913,17 @@ impl Worker {
         {
             return true;
         }
-        while !self.disk.contains_key(&key) && self.disk.len() >= MAX_DISK_RECORDS {
-            if !self.evict_disk() {
-                return true;
-            }
-        }
         let bytes = HEADER as u64
             + record.metadata.len() as u64
             + record.payload.as_ref().map_or(0, |p| p.len() as u64);
         if bytes > self.budget.limit() {
             self.stats.lock().unwrap().skipped += 1;
             return true;
+        }
+        while !self.disk.contains_key(&key) && self.disk.len() >= MAX_DISK_RECORDS {
+            if !self.evict_disk() {
+                return true;
+            }
         }
         while !self.budget.reserve_input(bytes) {
             if !self.evict_disk() {
@@ -1349,6 +1349,32 @@ mod tests {
     }
 
     #[test]
+    fn oversized_input_preserves_disk_records_even_at_the_index_limit() {
+        let dir = Directory::new();
+        seed_empty_inputs(&dir.0, MAX_DISK_RECORDS - 1);
+        let limit = 1 << 20;
+        let budget = DiskBudget::new(limit, 0);
+        let store = InputStore::start(0, Some(dir.0.clone()), budget.clone()).unwrap();
+        let oversized = Arc::new(PreparedInputRecord {
+            metadata: Arc::from([]),
+            payload: Some(Arc::new(vec![7; limit as usize])),
+        });
+        let check_skip = |count| {
+            let available = budget.checkpoint_limit();
+            store.insert([2; 32], oversized.clone());
+            assert!(store.get_blocking([2; 32], true).is_none());
+            assert_eq!(store.stats().disk_records, count);
+            assert_eq!(budget.checkpoint_limit(), available);
+        };
+        check_skip(MAX_DISK_RECORDS - 1);
+        let sample = record(true);
+        store.insert([1; 32], sample.clone());
+        let saved = store.get_blocking([1; 32], true).unwrap();
+        assert_eq!(saved.payload, sample.payload);
+        check_skip(MAX_DISK_RECORDS);
+    }
+
+    #[test]
     fn disk_read_leases_and_write_queue_share_the_staging_limit() {
         let dir = Directory::new();
         let capacity = record(true).bytes() + HEADER as u64 + record(true).metadata.len() as u64;
@@ -1369,18 +1395,21 @@ mod tests {
         assert_eq!(store.stats().memory_bytes, 0);
     }
 
-    #[test]
-    fn restart_bounds_the_disk_index_and_preserves_unrelated_pending_files() {
-        let dir = Directory::new();
+    fn seed_empty_inputs(dir: &Path, count: usize) {
         let empty = PreparedInputRecord {
             metadata: Arc::from([]),
             payload: None,
         };
-        for index in 0..=MAX_DISK_RECORDS {
-            let mut key = [0; 32];
-            key[..8].copy_from_slice(&(index as u64).to_le_bytes());
-            fs::write(dir.0.join(file_name(&key)), header(key, &empty)).unwrap();
+        for index in 0..count {
+            let key = indexed_key(0, index as u64);
+            fs::write(dir.join(file_name(&key)), header(key, &empty)).unwrap();
         }
+    }
+
+    #[test]
+    fn restart_bounds_the_disk_index_and_preserves_unrelated_pending_files() {
+        let dir = Directory::new();
+        seed_empty_inputs(&dir.0, MAX_DISK_RECORDS + 1);
         let unrelated = dir.0.join("user.pending");
         fs::write(&unrelated, b"preserve").unwrap();
         let temporary = dir.0.join(format!("{}.pending", file_name(&[255; 32])));
