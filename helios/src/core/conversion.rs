@@ -14,10 +14,12 @@
 //! byte-for-byte but are not authenticated here: publisher trust belongs to
 //! `protection::verify`, which callers run before or after conversion.
 
+#[cfg(any(unix, test))]
+use std::fs::File;
 use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -939,6 +941,7 @@ impl Drop for TempFile {
     }
 }
 
+#[cfg(unix)]
 fn sync_parent(path: &Path) -> Result<()> {
     let parent = path
         .parent()

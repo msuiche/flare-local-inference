@@ -3288,6 +3288,10 @@ mod imp {
         pub(crate) fn reallocate_device_buffers(&mut self) -> crate::Result<u64> {
             Ok(0)
         }
+        #[cfg(test)]
+        pub(crate) fn allocated_device_bytes(&self) -> u64 {
+            0
+        }
         pub fn new(
             _: &GpuPlan,
             _: &GpuPlan,
