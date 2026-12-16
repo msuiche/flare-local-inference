@@ -162,21 +162,14 @@ impl Core {
         ];
         let max = limits.max_candidates as usize;
 
-        // Records shorter than one page all live in the root bucket, whatever they are
-        // records of, so for a history that has a block of its own they would fill the
-        // candidate list with records that cannot be told from a match. Such a record
-        // restores no page, so it is not offered then.
-        let short = if boundaries.len() > 1 {
-            geometry.page_tokens
-        } else {
-            0
-        };
-
         // Candidates.
         let mut scanned = 0usize;
         let mut found: Vec<Ranked> = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for boundary in &boundaries {
+            // Unrelated prompts share the root bucket. A page can span several hash
+            // blocks, so later buckets can still supply row-only matches.
+            let skip_short_rows = boundary.consumed_tokens == 0 && boundaries.len() > 1;
             for (source, key, tier) in state.index.in_bucket(&boundary.digest) {
                 if scanned >= SCAN_BUDGET {
                     break;
@@ -190,7 +183,7 @@ impl Core {
                 };
                 if !entry.row
                     || entry.key.consumed_tokens >= request.before_tokens
-                    || entry.key.consumed_tokens < short
+                    || (skip_short_rows && entry.key.consumed_tokens < geometry.page_tokens)
                 {
                     continue;
                 }
@@ -359,8 +352,7 @@ mod tests {
     };
     use tokio::sync::mpsc;
 
-    #[test]
-    fn a_manager_chain_with_disk_pages_is_priced_as_nvme() {
+    fn open_session(page_tokens: u64) -> (Core, u64) {
         let (mut core, _handle, _events) = Core::new(
             PoolConfig::default(),
             v2::SharedMemory::default(),
@@ -385,7 +377,7 @@ mod tests {
                         model_identity: vec![1; 32],
                         layout_fingerprint: vec![2; 16],
                         geometry: Some(v2::Geometry {
-                            page_tokens: 64,
+                            page_tokens,
                             ranks: vec![v2::RankPlanes {
                                 plane_bytes: vec![4096],
                                 row_bytes: 4096,
@@ -399,6 +391,66 @@ mod tests {
                 tx,
             )
             .unwrap();
+        (core, sid)
+    }
+
+    #[test]
+    fn row_only_endpoints_match_non_root_hash_buckets_before_the_first_full_page() {
+        use flare_selene::{History, testing::TestHistory};
+
+        let (mut core, sid) = open_session(128);
+        let mut history = TestHistory::new([1; 32]);
+        history.append(&[7; 112], &[]).unwrap();
+        let key = |tokens| history.key_at(tokens).unwrap();
+        let scope = core.sessions[&sid].scope;
+        let index = &mut core.scopes.get_mut(&scope).unwrap().index;
+        for tokens in [32, 64, 96] {
+            index.upsert(
+                SourceId::Manager,
+                Entry {
+                    key: key(tokens),
+                    parent: None,
+                    bucket: history.bucket_at(tokens).unwrap(),
+                    tail_pages: 0,
+                    row: true,
+                    tier: Tier::Dram,
+                    bytes: 4096,
+                    packed: false,
+                    required_profiles: Vec::new(),
+                },
+            );
+        }
+
+        for (before_tokens, expected) in [(48, &[32][..]), (112, &[96, 64][..])] {
+            let boundaries = std::iter::once(key(0))
+                .chain(history.aligned_boundaries().iter().copied())
+                .take_while(|b| b.consumed_tokens < before_tokens)
+                .map(key_to)
+                .collect();
+            let (status, candidates) = core.answer_lookup(
+                sid,
+                v2::LookupRequest {
+                    boundaries,
+                    before_tokens,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(status, v2::LookupStatus::LookupOk);
+            let tokens: Vec<_> = candidates
+                .iter()
+                .map(|c| c.key.as_ref().unwrap().consumed_tokens)
+                .collect();
+            assert_eq!(tokens, expected);
+            for candidate in candidates {
+                assert!(candidate.row);
+                assert_eq!((candidate.pages, candidate.bytes), (0, 4096));
+            }
+        }
+    }
+
+    #[test]
+    fn a_manager_chain_with_disk_pages_is_priced_as_nvme() {
+        let (mut core, sid) = open_session(64);
         let parent = Key {
             consumed_tokens: 128,
             digest: [3; 16],
