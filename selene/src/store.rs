@@ -220,6 +220,8 @@ pub struct StoreStats {
     pub row_refills: u64,
     /// Completion and capacity-release events, including host pins and shared disk budget.
     pub progress: u64,
+    /// Disk space or quota ran out. Budget and Queue retries wait for the expiry progress edge.
+    pub disk_write_backoff: bool,
     pub store_skipped: u64,
     pub store_failed: u64,
     /// DRAM, NVMe holding events.

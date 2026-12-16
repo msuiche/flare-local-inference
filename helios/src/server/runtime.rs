@@ -5726,7 +5726,13 @@ impl<'a> Worker<'a> {
                 StoreEvent::Deferred { checkpoint, reason } => {
                     self.scheduler.unpin_checkpoint(checkpoint)?;
                     released = true;
-                    if !self.deferred_stores.iter().any(|(id, _)| *id == checkpoint) {
+                    if let Some((_, existing)) = self
+                        .deferred_stores
+                        .iter_mut()
+                        .find(|(id, _)| *id == checkpoint)
+                    {
+                        *existing = reason;
+                    } else {
                         self.deferred_stores.push((checkpoint, reason));
                     }
                 }
@@ -5881,7 +5887,12 @@ impl<'a> Worker<'a> {
                 continue;
             }
             if let Some(publication) = self.scheduler.publication(id) {
-                if retry {
+                // Rolling back a streamed write releases its pin, budget, and queue slot,
+                // not disk space. Hold Budget and Queue retries until backoff expires.
+                if retry
+                    && !(matches!(reason, StoreReason::Budget | StoreReason::Queue)
+                        && store_stats.disk_write_backoff)
+                {
                     pending.claim(publication, Some(reason), false);
                 } else {
                     blocked_ancestors.insert(publication.key, Some(reason));

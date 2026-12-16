@@ -581,6 +581,22 @@ fn run_rank_zero(mode_name: &str, root: &Path) {
     for line in commands {
         let parts: Vec<&str> = line.split_whitespace().collect();
         match parts.as_slice() {
+            ["wait-backoff"] => {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut events = Vec::new();
+                while store.stats().disk_write_backoff {
+                    assert!(
+                        Instant::now() < deadline,
+                        "disk_write_backoff did not clear within 5s"
+                    );
+                    store.poll(&mut events).unwrap();
+                    pending_events.extend(events.drain(..));
+                    if store.stats().disk_write_backoff {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                say("backoff-cleared");
+            }
             ["store", id, seed] => {
                 let id: u64 = id.parse().unwrap();
                 let seed: u32 = seed.parse().unwrap();
@@ -1145,6 +1161,8 @@ fn disk_fault_partial_store_unlinks_other_ranks_files_across_rank_processes() {
     cluster.rank0.send(&format!("lookup {seed1}"));
     cluster.rank0.expect("lookup miss", Duration::from_secs(10));
     fs::remove_file(&enospc_flag).unwrap();
+    cluster.rank0.send("wait-backoff");
+    cluster.rank0.expect("backoff-cleared", Duration::from_secs(10));
 
     // Case 2: peer rank 1 hits a post-rename directory-sync failure reported as a store error
     // while rank 0 and peer rank 2 commit files. Rank 0 must unlink rank 0's and rank 2's files.
@@ -1233,6 +1251,8 @@ fn disk_fault_partial_store_unlinks_other_ranks_files_across_rank_processes() {
     cluster.rank0.send(&format!("lookup {seed3}"));
     cluster.rank0.expect("lookup miss", Duration::from_secs(10));
     fs::remove_file(&rank0_enospc).unwrap();
+    cluster.rank0.send("wait-backoff");
+    cluster.rank0.expect("backoff-cleared", Duration::from_secs(10));
 
     // Case 4: once disk faults are cleared, storing and restoring works cleanly across all ranks.
     assert_healthy_store_and_fetch(&mut cluster, 4, 44);

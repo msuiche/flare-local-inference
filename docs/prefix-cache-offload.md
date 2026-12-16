@@ -231,10 +231,15 @@ complete page chain, tail count, bucket digest, and row slot.
   returns `false` when free and reclaimable clean slots cannot cover the
   checkpoint and no thinning, drain pruning, interior-row compaction, or pool
   retirement can make progress; fresh publications bypass the gate). Identical
-  repeated `Retry` outcomes and `ENOSPC` write failures do not mark worker
-  progress so the worker parks instead of spinning; `CompositeStore` advances
-  progress once when the 50 ms backoff expires or a final disk unpin frees an
-  evictable record, and `MemoryStore` advances progress on slab, unpin (with
+  repeated `Retry` outcomes do not mark worker progress. On `ENOSPC` or quota
+  exhaustion, parked copies stay in DRAM. A capture streamed directly to disk
+  instead rolls back its reservation and releases its GPU pin. During the 50 ms backoff after a space error, `DiskStore` also defers fresh
+  and reoffered streamed disk captures with `Retry(Budget)` (without blocking
+  DRAM-fitting captures in `CompositeStore`), and the worker holds `Budget`
+  and `Queue` deferrals and parked spills until expiry, even if the rollback
+  or unrelated work advances store progress.
+  Polling signals expiry once, including when no transfers remain. A final disk
+  unpin also signals newly evictable space. `MemoryStore` advances progress on slab, unpin (with
   final-unpin tracking on `Core::unpin_epoch`), role-promotion,
   `prefill_saved_ns`, announcement, spill-policy, and drain transitions so
   waiting retries resume.

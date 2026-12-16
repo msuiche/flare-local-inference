@@ -2291,6 +2291,10 @@ pub struct DiskStore {
     finishing: Vec<PrefixKey>,
     largest: u64,
     maintenance_progress: u64,
+    /// Parked spills and streamed captures write to the same filesystem.
+    pub(crate) retry_after: Option<Instant>,
+    #[cfg(test)]
+    pub(crate) test_now: Option<Instant>,
     /// Committed children made these parents eligible for row truncation.
     thinning: HashSet<PrefixKey>,
     /// Pool spill destination level and measured restore rate when attached to a pool.
@@ -2512,6 +2516,9 @@ impl DiskStore {
             finishing: Vec::new(),
             largest: scanned.iter().map(|r| r.bytes).max().unwrap_or(0),
             maintenance_progress: 0,
+            retry_after: None,
+            #[cfg(test)]
+            test_now: None,
             thinning: scanned.iter().filter_map(|r| r.header.parent).collect(),
             pool_spill_policy: None,
             directory_lock,
@@ -2807,6 +2814,28 @@ impl DiskStore {
 
     pub(crate) fn reclaim_epoch(&self) -> u64 {
         self.reclaim_epoch
+    }
+
+    fn retry_now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(now) = self.test_now {
+            return now;
+        }
+        Instant::now()
+    }
+
+    pub(crate) fn back_off_writes(&mut self) {
+        self.retry_after = Some(self.retry_now() + Duration::from_millis(50));
+    }
+
+    /// Wake deferred publications even if no other store work remains in flight.
+    pub(crate) fn poll_write_backoff(&mut self) -> bool {
+        if self.retry_after.is_some_and(|at| self.retry_now() >= at) {
+            self.retry_after = None;
+            self.stats.progress += 1;
+            return true;
+        }
+        false
     }
 
     /// Monotonic progress counter (local + shared budget) without running
@@ -4031,6 +4060,10 @@ impl DiskStore {
             self.stats.store_skipped += 1;
             return Ok(StoreOutcome::Unprofitable);
         }
+        if self.retry_after.is_some() {
+            self.stats.store_skipped += 1;
+            return Ok(StoreOutcome::Retry(StoreReason::Budget));
+        }
         let Some((header, temporary, path)) = self.reserve_capture(
             checkpoint.key,
             parent,
@@ -4394,6 +4427,7 @@ impl DiskStore {
         self.stats.dropped[5] += u64::from(result.is_err() && !pressure);
         self.stats.held[1] += u64::from(pressure);
         events.push(if pressure {
+            self.back_off_writes();
             StoreEvent::Deferred {
                 checkpoint: job.checkpoint,
                 reason: StoreReason::Budget,
@@ -4543,6 +4577,7 @@ impl HostStore for DiskStore {
     }
 
     fn poll(&mut self, events: &mut Vec<StoreEvent>) -> Result<()> {
+        self.poll_write_backoff();
         for key in self.index.expired(|node| !node.pinned()) {
             self.expire(key)?;
         }
@@ -4579,6 +4614,7 @@ impl HostStore for DiskStore {
             disk_reserved_records: self.reserved_records,
             disk_reserved_bytes: self.reserved_bytes,
             progress: self.progress(),
+            disk_write_backoff: self.retry_after.is_some(),
             outbound_rate: self.outbound_rate.get(),
             inbound_rate: self.inbound_rate.get(),
             active_inbound_rate: self.active_inbound_rate.get(),
@@ -5647,6 +5683,8 @@ mod tests {
             StateSlotId(0),
         );
         let (mut store, _) = store_with(Vec::new(), 1 << 30);
+        let t0 = Instant::now();
+        store.test_now = Some(t0);
         assert_eq!(store.store(&record).unwrap(), StoreOutcome::Queued);
         let id = *store.outbound.keys().next().unwrap();
         let mut events = Vec::new();
@@ -5668,6 +5706,89 @@ mod tests {
         assert_eq!(store.stats().dropped, [0; 8]);
         assert_eq!(store.stats().held[1], 1);
         assert!(!store.index.contains(&record.key));
+        assert!(store.stats().disk_write_backoff);
+        let progress_before = store.stats().progress;
+        store.test_now = Some(t0 + Duration::from_millis(49));
+        store.poll(&mut Vec::new()).unwrap();
+        assert!(store.stats().disk_write_backoff);
+        assert_eq!(store.stats().progress, progress_before);
+        store.test_now = Some(t0 + Duration::from_millis(50));
+        store.poll(&mut Vec::new()).unwrap();
+        assert!(!store.stats().disk_write_backoff);
+        assert_eq!(store.stats().progress, progress_before + 1);
+        store.poll(&mut Vec::new()).unwrap();
+        assert_eq!(store.stats().progress, progress_before + 1);
+    }
+
+    #[test]
+    fn backoff_blocks_fresh_and_reoffered_streamed_captures_without_eviction_or_sliding_timer() {
+        let mut ids = Ids::new();
+        let committed_history = history(64);
+        let committed_header = header(&geometry(), &committed_history, 64, None);
+        let committed_bytes = committed_header.length_with_row();
+        // Budget fits two 64-token records (the committed record + one new record) so a third
+        // capture would normally force make_room() eviction of the committed record.
+        let (mut store, _) = store_with(
+            vec![scanned(&directory(), committed_header, 0, true)],
+            committed_bytes * 2,
+        );
+        let t0 = Instant::now();
+        store.test_now = Some(t0);
+
+        let mut h1 = PrefixHistory::new(IDENTITY);
+        h1.append(&(1000..1064).collect::<Vec<_>>(), &[]).unwrap();
+        let failed = checkpoint(&mut ids, &h1, 64, None, vec![PageId(1)], 1, StateSlotId(1));
+        assert_eq!(store.store(&failed).unwrap(), StoreOutcome::Queued);
+        let id = *store.outbound.keys().next().unwrap();
+        let mut events = Vec::new();
+        store.apply(
+            TransportEvent::Stored {
+                header: None,
+                id,
+                result: Err(Error::caused_by(
+                    "disk full",
+                    std::io::Error::from(std::io::ErrorKind::StorageFull),
+                )),
+            },
+            &mut events,
+        );
+        let retry_at = store.retry_after.expect("ENOSPC must arm retry_after");
+        assert_eq!(store.stats().disk_records, 1);
+
+        // Advance partway through the 50 ms backoff: both a fresh streamed capture and a
+        // reoffer of the failed capture must defer immediately with Budget without issuing
+        // disk writes, evicting the committed record, or sliding retry_after forward.
+        store.test_now = Some(t0 + Duration::from_millis(25));
+        let mut h2 = PrefixHistory::new(IDENTITY);
+        h2.append(&(2000..2128).collect::<Vec<_>>(), &[]).unwrap();
+        let fresh_big = checkpoint(
+            &mut ids,
+            &h2,
+            128,
+            None,
+            vec![PageId(2), PageId(3)],
+            2,
+            StateSlotId(2),
+        );
+        let skipped_before = store.stats().store_skipped;
+        assert_eq!(
+            store.store(&fresh_big).unwrap(),
+            StoreOutcome::Retry(StoreReason::Budget)
+        );
+        assert_eq!(
+            store.store(&failed).unwrap(),
+            StoreOutcome::Retry(StoreReason::Budget)
+        );
+        assert!(store.outbound.is_empty());
+        assert_eq!(store.stats().disk_records, 1);
+        assert_eq!(store.retry_after, Some(retry_at));
+        assert_eq!(store.stats().store_skipped, skipped_before + 2);
+
+        // Once backoff expires and poll() clears retry_after, streamed admission resumes.
+        store.test_now = Some(t0 + Duration::from_millis(50));
+        store.poll(&mut Vec::new()).unwrap();
+        assert_eq!(store.retry_after, None);
+        assert_eq!(store.store(&failed).unwrap(), StoreOutcome::Queued);
     }
 
     #[test]
