@@ -354,6 +354,74 @@ fn a_client_lookup_includes_an_endpoint_exactly_at_the_prompt_length() {
 }
 
 #[test]
+fn a_reconnect_to_a_smaller_resync_limit_keeps_closer_tier_chain_roots() {
+    let mut manager = Manager::start();
+    let mut source = instance(&manager, 1);
+    let mut requester = instance(&manager, 2);
+    source.ready();
+    requester.ready();
+
+    let history = history_of(256);
+    let root = history.key_at(4 * PT).unwrap();
+    let child = history.key_at(8 * PT).unwrap();
+    let make_entry = |key: PrefixKey, parent: Option<PrefixKey>, tier: Tier| IndexEntry {
+        key,
+        parent,
+        bucket: history.bucket_at(key.consumed_tokens).unwrap(),
+        tail_pages: 4,
+        row: true,
+        tier,
+        bytes: (4 * PAGE + ROW) as u64,
+        packed: false,
+        required_profiles: Vec::new(),
+    };
+    source.client.saved(make_entry(root, None, Tier::Dram));
+    source
+        .client
+        .saved(make_entry(child, Some(root), Tier::Dram));
+    source.client.saved(make_entry(root, None, Tier::Nvme));
+    wait("the initial Dram chain to be visible", || {
+        let ticket = requester.client.begin_lookup(&history, 0);
+        wait("the lookup reply", || {
+            !matches!(ticket.state(), LookupState::Pending)
+        });
+        matches!(
+            ticket.state(),
+            LookupState::Ready(answer)
+                if answer.candidates.iter().any(|c| c.plan.key == child && c.tier == Tier::Dram)
+        )
+    });
+    assert_eq!(source.client.announcer().len(), 3);
+
+    manager.stop();
+    wait("both clients to disconnect", || {
+        source.client.status() != PoolStatus::Ready
+            && requester.client.status() != PoolStatus::Ready
+    });
+    manager.config.limits.max_resync_entries = 1;
+    manager.run();
+    source.ready();
+    requester.ready();
+    assert_eq!(source.client.announcer().len(), 1);
+
+    wait("the surviving closer-tier root after bounded resync", || {
+        let ticket = requester.client.begin_lookup(&history, 0);
+        wait("the lookup reply", || {
+            !matches!(ticket.state(), LookupState::Pending)
+        });
+        matches!(
+            ticket.state(),
+            LookupState::Ready(answer)
+                if answer.candidates.len() == 1
+                    && answer.candidates[0].plan.key == root
+                    && answer.candidates[0].tier == Tier::Dram
+        )
+    });
+    requester.client.close().unwrap();
+    source.client.close().unwrap();
+}
+
+#[test]
 fn an_instance_restores_a_neighbours_host_record_through_the_real_manager() {
     let manager = Manager::start();
     let mut source = instance(&manager, 1);

@@ -187,8 +187,37 @@ impl Announcer {
     }
 
     /// Entries announced beyond `max` are held back: they are hints only.
+    ///
+    /// When `max` shrinks below the hints already collected, excess hints are
+    /// dropped farthest tier first and deepest prefix first so surviving
+    /// same-tier prefix chains keep their ancestors.
     pub(crate) fn set_max_entries(&self, max: usize) {
-        self.state.lock().unwrap().max_entries = max;
+        let mut state = self.state.lock().unwrap();
+        state.max_entries = max;
+        let excess = state.entries.len().saturating_sub(max);
+        if excess == 0 {
+            return;
+        }
+        if max == 0 {
+            state.entries.clear();
+        } else {
+            let mut slots: Vec<_> = state.entries.keys().copied().collect();
+            let (victims, _, _) = slots.select_nth_unstable_by_key(excess, |&(key, tier)| {
+                (std::cmp::Reverse(tier), std::cmp::Reverse(key))
+            });
+            for slot in victims {
+                state.entries.remove(slot);
+            }
+        }
+        let wake = state.active;
+        if wake {
+            state.queue.clear();
+            state.overflowed = true;
+        }
+        drop(state);
+        if wake {
+            self.wake.notify_one();
+        }
     }
 
     /// A session opened: take its initial holdings.
@@ -360,6 +389,90 @@ mod tests {
         a.saved(entry(3, Tier::Gpu, 1));
         assert_eq!(a.len(), 2);
         assert_eq!(drain(&a).len(), 2);
+    }
+
+    fn chain_entry(n: u64, parent: Option<u64>, tier: Tier) -> IndexEntry {
+        let mut item = entry(n, tier, 1);
+        item.parent = parent.map(key);
+        item
+    }
+
+    fn sorted_slots(snapshot: &Snapshot) -> Vec<(PrefixKey, Tier)> {
+        let mut slots: Vec<_> = snapshot.entries.iter().map(|e| (e.key, e.tier)).collect();
+        slots.sort_by_key(|&(key, tier)| (tier, key));
+        slots
+    }
+
+    #[test]
+    fn a_smaller_session_limit_bounds_existing_holdings_and_resyncs() {
+        let a = announcer();
+        a.saved(chain_entry(1, None, Tier::Gpu));
+        a.saved(chain_entry(1, None, Tier::Dram));
+        a.saved(chain_entry(2, Some(1), Tier::Dram));
+        a.saved(chain_entry(3, Some(2), Tier::Dram));
+        a.saved(chain_entry(1, None, Tier::Nvme));
+        assert_eq!(a.begin_session().entries.len(), 5);
+        a.end_session();
+
+        // Drops farthest tier (Nvme) first, then deepest Dram descendant (key 3).
+        a.set_max_entries(3);
+        let snapshot = a.begin_session();
+        let expected_three = vec![
+            (key(1), Tier::Gpu),
+            (key(1), Tier::Dram),
+            (key(2), Tier::Dram),
+        ];
+        assert_eq!(sorted_slots(&snapshot), expected_three);
+        assert_eq!(sorted_slots(&a.snapshot()), expected_three);
+        a.end_session();
+
+        // Further shrink drops Dram child (key 2) before its ancestor (key 1).
+        a.set_max_entries(2);
+        assert_eq!(
+            sorted_slots(&a.begin_session()),
+            vec![(key(1), Tier::Gpu), (key(1), Tier::Dram)]
+        );
+        a.end_session();
+
+        // Shrinking to 1 retains the closest tier (Gpu) and allows replacement after eviction.
+        a.set_max_entries(1);
+        let snapshot = a.begin_session();
+        assert_eq!(sorted_slots(&snapshot), vec![(key(1), Tier::Gpu)]);
+        assert_eq!(sorted_slots(&a.snapshot()), vec![(key(1), Tier::Gpu)]);
+
+        a.evicted(key(1), Tier::Gpu, None);
+        let replacement = chain_entry(4, None, Tier::Dram);
+        a.saved(replacement.clone());
+        assert_eq!(a.snapshot().entries, [replacement]);
+        a.end_session();
+
+        // Shrinking to 0 clears all hints without panicking and holds back new saves.
+        a.set_max_entries(0);
+        assert!(a.begin_session().entries.is_empty());
+        a.saved(chain_entry(5, None, Tier::Gpu));
+        assert!(a.is_empty());
+    }
+
+    #[test]
+    fn shrinking_max_entries_during_an_active_session_requests_a_snapshot() {
+        let a = announcer();
+        a.begin_session();
+        a.saved(chain_entry(1, None, Tier::Dram));
+        a.saved(chain_entry(2, Some(1), Tier::Dram));
+        a.saved(chain_entry(1, None, Tier::Nvme));
+        assert!(!a.overflowed());
+
+        // Non-shrinking update leaves queued notices untouched.
+        a.set_max_entries(3);
+        assert!(!a.overflowed());
+
+        // Mid-session shrink trims excess entries and signals a snapshot resync.
+        a.set_max_entries(1);
+        assert!(a.overflowed());
+        assert!(a.take_batch(10).is_none());
+        let snapshot = a.snapshot();
+        assert!(!a.overflowed());
+        assert_eq!(sorted_slots(&snapshot), vec![(key(1), Tier::Dram)]);
     }
 
     #[test]
