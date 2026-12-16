@@ -3338,7 +3338,7 @@ impl Core {
             .sum();
         StoreStats {
             retirement_pinned_bytes: slots as u64 * self.pool.page_bytes() as u64,
-            outbound_in_flight: self.outbound.len() + self.deferred.len(),
+            outbound_in_flight: self.outbound.len() + self.deferred.len() + self.compressing.len(),
             inbound_in_flight: self.inbound.len(),
             memory_records: self.index.len(),
             slots_used: self.pool.slot_count() - self.pool.free_slots(),
@@ -7964,6 +7964,41 @@ mod tests {
         let shared_pool = crate::shared::codec::cpu_pool().unwrap();
         assert!(std::ptr::eq(compressor.pool, shared_pool));
         assert!(compressor.pool.current_num_threads() >= 1);
+        store.close().unwrap();
+    }
+
+    #[cfg(feature = "codec")]
+    #[test]
+    fn async_host_codec_counts_outbound_records_until_stored() {
+        use crate::shared::codec::Plan;
+        use crate::testing::{CodecCopier, GpuMemory};
+
+        let layout = Layout::new(&[geometry(PT, &[("kv", PAGE)], PAGE)]).unwrap();
+        let gpu = GpuMemory::default();
+        let plan = Arc::new(Plan::new(PAGE as usize, &[]).unwrap());
+        let copier = CodecCopier::new(layout, [9; 32], plan.clone(), plan, gpu.clone())
+            .with_async_host_codec(true)
+            .shared();
+        let pool = SlabPool::new(PAGE, 4, 0).unwrap();
+        let mut store = MemoryStore::new(IDENTITY, pool, copier).unwrap();
+        for id in 1..=2 {
+            gpu.pages.lock().unwrap().insert(id, vec![1; PAGE as usize]);
+            gpu.rows.lock().unwrap().insert(id, vec![2; PAGE as usize]);
+            let checkpoint = published(&history(PT, id), PT, None, id, id);
+            assert_eq!(store.store(&checkpoint).unwrap(), StoreOutcome::Queued);
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut events = Vec::new();
+        while events.len() < 2 {
+            assert!(Instant::now() < deadline, "{events:?}");
+            store.poll(&mut events).unwrap();
+            assert_eq!(store.stats().outbound_in_flight + events.len(), 2);
+            std::thread::yield_now();
+        }
+        for event in events {
+            assert!(matches!(event, StoreEvent::Stored { result: Ok(_), .. }));
+        }
         store.close().unwrap();
     }
 
