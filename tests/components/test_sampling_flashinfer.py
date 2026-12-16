@@ -106,7 +106,11 @@ def captured(rows, *, vocab_size, compile_forward=False):
 
 
 def snapshot(state):
-    return {name: getattr(state, name).cpu().clone() for name in state.__dataclass_fields__}
+    return {
+        name: value.cpu().clone()
+        for name in state.__dataclass_fields__
+        if isinstance((value := getattr(state, name)), torch.Tensor)
+    }
 
 
 def test_native_sampling_reuses_operands_across_row_capacities():

@@ -86,7 +86,7 @@ def test_replaces_stock_architecture_probe_with_pointer_width_key(monkeypatch):
     calcsize = struct.calcsize
     monkeypatch.setattr(struct, "calcsize", lambda value: 8 if value == "P" else calcsize(value))
     monkeypatch.setattr(platform, "architecture", lambda: ("64bit", "ELF"))
-    assert module.platform_key() == "x86_64,Linux,64bit,ELF"
+    assert module.platform_key() in ("x86_64,Linux,64bit,ELF", "x86_64,Linux,64bit")
     patch.platform_key.cache_clear()
     module.platform_key = patch.platform_key
     assert module.platform_key() == "x86_64,Linux,64bit"

@@ -5050,8 +5050,8 @@ mod tests {
                 eprintln!("weight materialization: bytes={size}, cached={}, copies={}, elapsed={:?}",
                     pass == 1, downloader.copies - copies, started.elapsed());
                 assert_eq!(serde_json::to_value(actual)?, serde_json::to_value(&expected)?);
-                assert_eq!(downloader.downloaded - downloaded, 2 * (size - (hole.1 - hole.0)) as u64);
-                assert!(downloader.copies - copies <= 2 * (size.div_ceil(Downloader::CHUNK) + 4) as u64);
+                assert_eq!(downloader.downloaded - downloaded, (size - (hole.1 - hole.0)) as u64);
+                assert!(downloader.copies - copies <= (size.div_ceil(Downloader::CHUNK) + 4) as u64);
             }
             let mut host = allocation("host", bytes.as_ptr() as u64, size as u64);
             host.memory = "mapped_host".into();
@@ -5260,8 +5260,8 @@ mod tests {
             assert_eq!(serde_json::to_value(&actual)?, serde_json::to_value(&expected)?);
             assert!(actual.initial_state.spans.iter().all(|span| span.allocation != "zero-scratch"));
             assert_eq!(actual.initial_state.nbytes, 64);
-            // Only the snapshot allocation (64B weight + 64B state, scanned + inserted) is read.
-            assert_eq!(downloader.downloaded - downloaded_before, 2 * snapshot_size as u64);
+            // Only the snapshot allocation (64B weight + 64B state) is read once.
+            assert_eq!(downloader.downloaded - downloaded_before, snapshot_size as u64);
             assert!(downloader.copies > copies_before);
             Ok(())
         })();

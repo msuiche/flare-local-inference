@@ -3195,9 +3195,11 @@ extern "C" __global__ void cluster_2cta(int* out) {
                     max_cluster_size: 0,
                 },
             ],
+            // Reserve 512 MiB so CUDA honors the high fixed virtual address outside the small-VMM
+            // slab and va_guard's upper bookend lands outside the 512 MiB CUDA VMM granule.
             reservations: vec![Reservation {
                 address: device_va,
-                nbytes: 64 << 20,
+                nbytes: 512 << 20,
             }],
             execution: Some(wire::Execution {
                 abi_version: 5,
@@ -3636,7 +3638,9 @@ extern "C" __global__ void step_emit_completion(
                 Graph { name: "startup_tune".into(), flags: 0, resource: "g_tune".into(), node_count: 1, edge_count: 0, functions: vec![1], min_compute_sms: 0, max_cluster_size: 0 },
                 Graph { name: "decode_b1".into(), flags: 0, resource: "g_decode".into(), node_count: 1, edge_count: 0, functions: vec![2], min_compute_sms: 0, max_cluster_size: 0 },
             ],
-            reservations: vec![Reservation { address: device_va, nbytes: 64 << 20 }],
+            // Reserve 512 MiB so CUDA honors the high fixed virtual address outside the small-VMM
+            // slab and va_guard's upper bookend lands outside the 512 MiB CUDA VMM granule.
+            reservations: vec![Reservation { address: device_va, nbytes: 512 << 20 }],
             execution: Some(wire::Execution {
                 abi_version: 5,
                 max_active: 1,
@@ -3935,9 +3939,11 @@ extern "C" __global__ void worker_ignore_stop(
                 min_compute_sms: 0,
                 max_cluster_size: 0,
             }],
+            // Reserve 512 MiB so CUDA honors the high fixed virtual address outside the small-VMM
+            // slab and va_guard's upper bookend lands outside the 512 MiB CUDA VMM granule.
             reservations: vec![Reservation {
                 address: device_va,
-                nbytes: 64 << 20,
+                nbytes: 512 << 20,
             }],
             execution: Some(wire::Execution {
                 abi_version: 5,

@@ -1058,12 +1058,40 @@ mod tests {
 
         // While recovered DiskExtents remain live, the namespace directory flock acquired
         // during recovery must already be released so DirectoryLock::acquire and re-recovery
-        // succeed without WouldBlock.
-        let lock = RootLock::acquire(&ns_dir)
-            .expect("namespace directory flock must not leak into recovered DiskExtent");
+        // succeed without WouldBlock. Retry briefly for transient fork/exec O_CLOEXEC overlap
+        // from sibling tests while `extent` remains live throughout.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let lock = loop {
+            match RootLock::acquire(&ns_dir) {
+                Ok(lock) => break lock,
+                Err(err)
+                    if std::error::Error::source(&err)
+                        .and_then(|source| source.downcast_ref::<std::io::Error>())
+                        .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::WouldBlock)
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(err) => {
+                    panic!("namespace directory flock must not leak into recovered DiskExtent: {err:?}");
+                }
+            }
+        };
         drop(lock);
-        let second = recover(&root.0, "alpha")
-            .expect("second recover while first extents are held must succeed");
+        let second = loop {
+            match recover(&root.0, "alpha") {
+                Ok(second) => break second,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(err) => {
+                    panic!("second recover while first extents are held must succeed: {err:?}");
+                }
+            }
+        };
         assert_eq!(second.len(), 1);
         let meta = Header::read_metadata(extent.reader().unwrap()).unwrap();
         assert_eq!(Header::decode(&meta).unwrap(), header);

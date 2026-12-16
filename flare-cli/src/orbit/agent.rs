@@ -9890,7 +9890,18 @@ exit 0
 
     #[test]
     fn sleep_group_rejects_waking_group_and_preserves_inflight_wake_reservation() {
-        let harness = harness(100);
+        // Construct the agent directly without `serve_on`'s 1 s background metrics scraper so
+        // step 2's fail-closed `dead_metrics_port` is only scraped when step 3 invokes `scrape()`.
+        let temp = tempfile::tempdir().unwrap();
+        let agent = Arc::new(
+            Agent::with_fakes(
+                AgentDir::new(temp.path().join("agent")),
+                temp.path().join("cache"),
+                Box::new(|_, _, _, _, _, _| Ok(None)),
+                Box::new(|| Ok(fake_gpus())),
+            )
+            .unwrap(),
+        );
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
 
@@ -10017,13 +10028,13 @@ exit 0
         );
         let peer_standby = make_group("grp-peer-standby", GroupSleepState::Sleeping(2), None, None);
         {
-            let mut groups = harness.agent.groups.lock().unwrap();
+            let mut groups = agent.groups.lock().unwrap();
             groups.push(target.clone());
             groups.push(peer_standby.clone());
         }
 
         // 1. A normal sleep_group on an Awake group posts `/v1/sleep` and records Sleeping(2).
-        let agent_for_initial_sleep = harness.agent.clone();
+        let agent_for_initial_sleep = agent.clone();
         let initial_sleep = thread::spawn(move || {
             sleep_group(
                 &agent_for_initial_sleep,
@@ -10038,13 +10049,13 @@ exit 0
 
         // 2. While wake_group is in flight, a new sleep_group targeting the same group fails fast
         //    without posting `/v1/sleep`, and the Waking GPU reservation remains intact.
-        let agent_for_wake = harness.agent.clone();
+        let agent_for_wake = agent.clone();
         let inflight_wake = thread::spawn(move || {
             wake_group(&agent_for_wake, &json!({"group": "grp-race"}))
         });
         wake_entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
-        let sleep_err = sleep_group(&harness.agent, &json!({"group": "grp-race", "level": 2}))
+        let sleep_err = sleep_group(&agent, &json!({"group": "grp-race", "level": 2}))
             .unwrap_err()
             .to_string();
         assert!(
@@ -10054,7 +10065,7 @@ exit 0
         assert_eq!(sleep_posts.load(Ordering::SeqCst), 1);
         assert!(!target.is_sleeping());
 
-        let overlap_err = wake_group(&harness.agent, &json!({"group": "grp-peer-standby"}))
+        let overlap_err = wake_group(&agent, &json!({"group": "grp-peer-standby"}))
             .unwrap_err()
             .to_string();
         assert!(
@@ -10070,7 +10081,7 @@ exit 0
 
         // 3. An earlier-started sleep_group whose HTTP 200 arrives after a concurrent wake_group
         //    has entered Waking must not overwrite the Waking reservation or clear observed_awake.
-        let agent_for_racing_sleep = harness.agent.clone();
+        let agent_for_racing_sleep = agent.clone();
         let racing_sleep = thread::spawn(move || {
             sleep_group(
                 &agent_for_racing_sleep,
@@ -10079,7 +10090,7 @@ exit 0
         });
         sleep_entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
-        let agent_for_racing_wake = harness.agent.clone();
+        let agent_for_racing_wake = agent.clone();
         let racing_wake = thread::spawn(move || {
             wake_group(&agent_for_racing_wake, &json!({"group": "grp-race"}))
         });
@@ -10098,7 +10109,7 @@ exit 0
         // blocked.
         assert!(!target.is_sleeping());
         assert_eq!(target.sleep_level(), None);
-        let peer_err = wake_group(&harness.agent, &json!({"group": "grp-peer-standby"}))
+        let peer_err = wake_group(&agent, &json!({"group": "grp-peer-standby"}))
             .unwrap_err()
             .to_string();
         assert!(
@@ -10106,14 +10117,14 @@ exit 0
                 && peer_err.contains("grp-race"),
             "{peer_err}"
         );
-        let dup_wake_err = wake_group(&harness.agent, &json!({"group": "grp-race"}))
+        let dup_wake_err = wake_group(&agent, &json!({"group": "grp-race"}))
             .unwrap_err()
             .to_string();
         assert!(
             dup_wake_err.contains("grp-race") && dup_wake_err.contains("already waking"),
             "{dup_wake_err}"
         );
-        let dup_sleep_err = sleep_group(&harness.agent, &json!({"group": "grp-race", "level": 2}))
+        let dup_sleep_err = sleep_group(&agent, &json!({"group": "grp-race", "level": 2}))
             .unwrap_err()
             .to_string();
         assert!(

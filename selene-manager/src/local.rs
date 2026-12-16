@@ -1409,10 +1409,24 @@ mod tests {
         reopen_sized(name, 64 * 1024, 64 * 1024)
     }
 
-    fn reopen_sized(name: &str, arena: usize, staging: usize) -> Local {
+    fn reopen_result(name: &str, arena: usize, staging: usize) -> io::Result<Local> {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             match Local::open(name, arena, staging) {
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn reopen_with_pid_ns(name: &str, arena: usize, staging: usize, pid_ns: PidNamespace) -> Local {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match Local::open_with_pid_ns(name, arena, staging, pid_ns) {
                 Ok(local) => return local,
                 Err(error)
                     if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
@@ -1422,6 +1436,11 @@ mod tests {
                 Err(error) => panic!("reopening instance '{name}' failed: {error}"),
             }
         }
+    }
+
+    fn reopen_sized(name: &str, arena: usize, staging: usize) -> Local {
+        reopen_result(name, arena, staging)
+            .unwrap_or_else(|error| panic!("reopening instance '{name}' failed: {error}"))
     }
 
     struct ChildGuard(Child);
@@ -1734,7 +1753,7 @@ mod tests {
         drop(first);
         fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink(other, &path).unwrap();
-        let error = Local::open(&name, 64 * 1024, 64 * 1024).err().unwrap();
+        let error = reopen_result(&name, 64 * 1024, 64 * 1024).err().unwrap();
         assert!(error.to_string().contains("not a regular file owned"));
         assert!(fs::symlink_metadata(path).unwrap().file_type().is_symlink());
         assert_eq!(inode(other), original);
@@ -1999,7 +2018,7 @@ mod tests {
         drop(first);
 
         fs::set_permissions(&holders_path, fs::Permissions::from_mode(0o000)).unwrap();
-        let res = Local::open(&name, 64 * 1024, 64 * 1024);
+        let res = reopen_result(&name, 64 * 1024, 64 * 1024);
         fs::set_permissions(&holders_path, fs::Permissions::from_mode(0o660)).unwrap();
         assert!(
             res.is_err(),
@@ -2084,7 +2103,7 @@ mod tests {
             ("mixed-valid-and-corrupt", format!("{valid_row}\n0 badnonce\n")),
         ] {
             fs::write(dir.join(HOLDERS_FILE), &content).unwrap();
-            let err = Local::open(&name, 64 << 10, 64 << 10).err().unwrap_or_else(|| {
+            let err = reopen_result(&name, 64 << 10, 64 << 10).err().unwrap_or_else(|| {
                 panic!("case '{label}' must fail closed on malformed holders file")
             });
             assert_eq!(err.kind(), io::ErrorKind::InvalidData, "case '{label}': {err}");
@@ -2121,7 +2140,7 @@ mod tests {
         drop(first);
 
         // Reopening in a DIFFERENT PID namespace must NOT trust local ESRCH for `dead_pid`.
-        let mut cross = Local::open_with_pid_ns(&name, 64 << 10, 64 << 10, other_ns).unwrap();
+        let mut cross = reopen_with_pid_ns(&name, 64 << 10, 64 << 10, other_ns);
         assert!(
             cross.held_for_previous_run(),
             "different PID namespace must hold prior visible row conservatively"
@@ -2151,7 +2170,7 @@ mod tests {
             format!("{dead_pid} {dead_start} pidns={}:{}\n", orig_ns.dev, orig_ns.ino),
         )
         .unwrap();
-        let mut cross2 = Local::open_with_pid_ns(&name, 64 << 10, 64 << 10, other_ns).unwrap();
+        let mut cross2 = reopen_with_pid_ns(&name, 64 << 10, 64 << 10, other_ns);
         assert!(cross2.held_for_previous_run());
         cross2.poll_prior_at(Instant::now() + PID_ZERO_HOLD - Duration::from_secs(1));
         assert!(cross2.held_for_previous_run());

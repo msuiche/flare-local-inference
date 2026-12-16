@@ -134,6 +134,7 @@ def test_cooperative_vision_validation_freezes_and_restores(tmp_path, monkeypatc
                 assert all(peer == results for peer in peers)
             inventories.append(results)
 
+    monkeypatch.setenv('TORCHINDUCTOR_CACHE_DIR', str(tmp_path / 'inductor-local-cache'))
     monkeypatch.setattr(inductor_tuning, 'InductorSelections', Probe)
     cache = ForwardCache(namespace={'model': 'cooperative-vision-validation'}, device=device,
         root=root, compile_workers=1 if coordinator is None else coordinator.local_ranks,
@@ -318,6 +319,7 @@ def test_frozen_restore_ignores_conflicting_enabled_local_cache(tmp_path, monkey
             for identity, _, tuner in self.forwards[id(bound)][2].values():
                 self.candidates[identity] = [_portable(result) for result in tuner.compile_results]
 
+    monkeypatch.setenv('TORCHINDUCTOR_CACHE_DIR', str(tmp_path / 'inductor-local-cache'))
     monkeypatch.setattr(inductor_tuning, 'InductorSelections', Probe)
     cache = ForwardCache(namespace={'model': 'frozen-local-cache-conflict'}, device='cuda:0',
         root=tmp_path, compile_workers=1, options=dict(_OPTIONS, autotune_local_cache=True,
@@ -415,6 +417,7 @@ def test_clock_lock_covers_only_actual_inductor_trials(tmp_path, monkeypatch):
 
     monkeypatch.setattr(clocks, 'locked_gpu_clocks', observed_lock)
     monkeypatch.setattr(CachingAutotuner, 'bench', observed_bench)
+    monkeypatch.setenv('TORCHINDUCTOR_CACHE_DIR', str(tmp_path / 'inductor-local-cache'))
     monkeypatch.setattr(inductor_tuning, 'InductorSelections', Probe)
     cache = ForwardCache(namespace={'model': 'inductor-clock-scope'}, device='cuda:0', root=tmp_path,
         compile_workers=1, lock_gpu_clocks=True, options=dict(_OPTIONS, autotune_local_cache=False,
@@ -614,6 +617,7 @@ def test_distributed_catalog_reconciles_real_conflicting_candidates(
                 assert self.injected == 1, 'fixture requires a real multi-candidate kernel'
             return super()._reconcile_identities(bindings)
 
+    monkeypatch.setenv('TORCHINDUCTOR_CACHE_DIR', str(tmp_path / 'inductor-local-cache'))
     monkeypatch.setattr(inductor_tuning, 'InductorSelections', Probe)
     cache = ForwardCache(namespace={'model': 'shared-owner-tuning'},
         device=torch.device('cuda', torch.cuda.current_device()), root=Path(root[0]),

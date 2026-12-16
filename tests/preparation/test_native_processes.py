@@ -42,11 +42,24 @@ elif mode == 'orphan':
 '''
 
 
-def terminated(pid):
+def process_starttime(pid):
     try:
-        return Path(f"/proc/{pid}/stat").read_text().split(") ", 1)[1].startswith("Z ")
+        fields = Path(f"/proc/{pid}/stat").read_text().split(") ", 1)[1].split()
+        return fields[19]
+    except (FileNotFoundError, ProcessLookupError, IndexError):
+        return None
+
+
+def terminated(pid, starttime=None):
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text().split(") ", 1)[1].split()
     except (FileNotFoundError, ProcessLookupError):
         return True
+    if not fields:
+        return True
+    if starttime is not None and len(fields) > 19 and fields[19] != starttime:
+        return True
+    return fields[0] in ("Z", "X")
 
 
 @pytest.mark.parametrize("mode", ["normal", "crash", "deadline", "orphan"])
@@ -54,8 +67,10 @@ def test_rank_group_shutdown_and_failure_do_not_leave_live_peers(mode):
     driver = subprocess.Popen([sys.executable, "-u", "-c", DRIVER], text=True,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
     peers = []
+    starttimes = {}
     try:
         peers = json.loads(driver.stdout.readline())
+        starttimes = {pid: process_starttime(pid) for pid in peers}
         _, error = driver.communicate(mode + "\n", timeout=10)
         assert driver.returncode == (0 if mode in ("normal", "orphan") else 1), error
         if mode == "crash":
@@ -63,11 +78,11 @@ def test_rank_group_shutdown_and_failure_do_not_leave_live_peers(mode):
         if mode == "deadline":
             assert "shutdown deadline expired" in error
         deadline = time.monotonic() + 3
-        while not all(terminated(pid) for pid in peers) and time.monotonic() < deadline:
+        while not all(terminated(pid, starttimes[pid]) for pid in peers) and time.monotonic() < deadline:
             time.sleep(.01)
-        assert all(terminated(pid) for pid in peers)
+        assert all(terminated(pid, starttimes[pid]) for pid in peers)
     finally:
-        if driver.poll() is None or not all(terminated(pid) for pid in peers):
+        if driver.poll() is None or not all(terminated(pid, starttimes.get(pid)) for pid in peers):
             os.killpg(driver.pid, signal.SIGKILL)
         driver.wait(timeout=5)
 

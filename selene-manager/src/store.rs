@@ -6221,7 +6221,7 @@ mod tests {
         // Opening a store with a root sets up io_uring on this thread just before the regions
         // are checked, which used to interrupt the reservation and recreate them.
         for _ in 0..30 {
-            let again = Store::open(config()).unwrap();
+            let again = reopen_store(config());
             assert_eq!(again.local.regions_generation(), generation);
             drop(again);
         }
@@ -8583,7 +8583,7 @@ mod tests {
         );
         assert!(store.namespaces[&id].tree[&key].location.memory.is_some());
         drop(store);
-        let store = Store::open(config.clone()).unwrap();
+        let store = reopen_store(config.clone());
         assert!(store.namespaces.values().all(|ns| !ns.tree.contains(&key)));
         assert!(
             store
@@ -8591,7 +8591,7 @@ mod tests {
                 .contains("selene_shutdown_unflushed_bytes 16384\n")
         );
         drop(store); // This instance exits without recording a shutdown.
-        let store = Store::open(config).unwrap();
+        let store = reopen_store(config);
         assert!(!store.metrics_text().contains("selene_shutdown_unflushed_"));
         drop(store);
         let _ = fs::remove_dir_all(root);
@@ -10688,6 +10688,21 @@ mod tests {
         shm: PathBuf,
     }
 
+    fn reopen_store(config: Config) -> Store {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match Store::open(config.clone()) {
+                Ok(store) => return store,
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("reopening store failed: {error}"),
+            }
+        }
+    }
+
     impl RootTestStore {
         fn new(label: &str, memory: usize) -> Self {
             let (store, base, shm) = store_with_root(label, memory);
@@ -10708,7 +10723,7 @@ mod tests {
             drop(store);
             configure(&mut config, &base);
             Self {
-                store: Some(Store::open(config).unwrap()),
+                store: Some(reopen_store(config)),
                 base,
                 shm,
             }
@@ -11479,7 +11494,7 @@ mod tests {
         store.store.take();
 
         // Reopening the manager recovers the unaligned v4 record at its exact logical length.
-        let reopened = Store::open(config).unwrap();
+        let reopened = reopen_store(config);
         let recovered_id = reopened.namespace_id().expect("recovered namespace");
         let recovered = &reopened.namespaces[&recovered_id].tree[&key];
         assert!(recovered.row);
