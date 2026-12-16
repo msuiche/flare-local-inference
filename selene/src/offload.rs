@@ -18,6 +18,12 @@ use std::{
 
 /// The host supplies CUDA copy engines after the final cache geometry is known.
 pub trait CopierFactory {
+    /// Profiles the mapped disk copier will accept. Rank zero agrees on recovered files
+    /// before starting its transfers. Override this for copiers with a different read set.
+    fn codec_receive_profiles(&self, geometry: &[CacheGeometry]) -> Vec<[u8; 32]> {
+        crate::codec_copy::receive_profiles(geometry)
+    }
+
     fn mapped(
         &self,
         contexts: &[(usize, i32)],
@@ -392,7 +398,8 @@ pub struct Prepared {
     pub warm_bytes: u64,
     required_intake: usize,
     sized_concurrency: usize,
-    rank_process: bool,
+    shard_rank: Option<usize>,
+    shard_receive_profiles: Option<Vec<[u8; 32]>>,
     pub scanned: Vec<record::Scanned>,
     pub directory_lock: Option<record::DirectoryLock>,
     /// Rank zero's record connection to each peer rank, ranks 1 onward, when the ranks run as
@@ -481,7 +488,7 @@ impl Prepared {
                 details.join(", "),
             ));
         } else {
-            let mode = if self.rank_process {
+            let mode = if self.shard_rank.is_some() {
                 "pool only across rank processes: restores only"
             } else {
                 "no local prefix cache available: restores only"
@@ -870,7 +877,8 @@ pub fn prepare_with_inputs_budget_with_scan_progress(
         warm_bytes: checkpoint_memory,
         required_intake,
         sized_concurrency,
-        rank_process: shard.is_some(),
+        shard_rank: shard.map(|(rank, _)| rank),
+        shard_receive_profiles: None,
         scanned,
         directory_lock,
         shards: Vec::new(),
@@ -913,7 +921,8 @@ pub fn open(prepared: Prepared, factory: &dyn CopierFactory) -> Result<Box<dyn H
         warm_bytes,
         required_intake: _,
         sized_concurrency: _,
-        rank_process: _,
+        shard_rank: _,
+        shard_receive_profiles: _,
         scanned,
         directory_lock,
         shards,
@@ -1135,11 +1144,17 @@ impl Startup {
         mut preparation: Preparation,
         factory: &dyn CopierFactory,
     ) -> Result<String> {
-        if let Preparation::Store(store) = &mut preparation
-            && let Some(mut pool) = self.pool.take()
-        {
-            pool.prepare_peer(store, factory)?;
-            store.pool = Some(pool);
+        if let Preparation::Store(store) = &mut preparation {
+            if let Some(mut pool) = self.pool.take() {
+                pool.prepare_peer(store, factory)?;
+                store.pool = Some(pool);
+            }
+            if store.shard_rank == Some(0)
+                && store.scanned.iter().any(|r| r.header.packed.is_some())
+            {
+                store.shard_receive_profiles =
+                    Some(factory.codec_receive_profiles(&store.geometry));
+            }
         }
         let summary = preparation.summary();
         self.shared = preparation.into_shared();

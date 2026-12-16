@@ -324,14 +324,23 @@ impl Layout {
         };
         self.offer.units.get(self.pages[first]..stop)
     }
-    pub fn required_profiles(&self, row: bool) -> Vec<Vec<u8>> {
-        let mut profiles: Vec<_> = self
-            .units(0, self.page_count(), row)
+
+    fn packet_profiles(&self, row: bool) -> impl Iterator<Item = &Vec<u8>> {
+        self.units(0, self.page_count(), row)
             .unwrap()
             .iter()
             .filter(|u| u.representation == Representation::Packet as i32)
-            .map(|u| u.profile.clone())
-            .collect();
+            .map(|u| &u.profile)
+    }
+
+    /// A truncated file still lists its row in the directory, but only surviving units
+    /// need decoders. Even an all-literal v4 record requires a packed reader.
+    pub(crate) fn permits(&self, caps: &CodecCaps, row: bool) -> bool {
+        permits(Some(caps), self.packet_profiles(row))
+    }
+
+    pub fn required_profiles(&self, row: bool) -> Vec<Vec<u8>> {
+        let mut profiles: Vec<_> = self.packet_profiles(row).cloned().collect();
         profiles.sort_unstable();
         profiles.dedup();
         profiles

@@ -77,9 +77,7 @@ impl Coverage {
                 .ok_or("invalid packed first page")?;
             let layout = crate::shared::packed::Layout::new(offer.clone(), &ranks, first, r.pages)
                 .map_err(|_| "invalid packed selection")?;
-            let authorized = inbound_caps.is_none_or(|caps| {
-                crate::shared::packed::permits(Some(caps), &layout.required_profiles(r.row))
-            });
+            let authorized = inbound_caps.is_none_or(|caps| layout.permits(caps, r.row));
             if !authorized || r.row != (layout.row_bytes() != 0) {
                 return Err("incompatible packed selection");
             }

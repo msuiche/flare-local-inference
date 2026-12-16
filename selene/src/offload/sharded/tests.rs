@@ -313,8 +313,18 @@ fn sharded_compressed_v4_store_fetch_truncate_and_restart_agree() {
     use crate::copier::PageCopier;
 
     #[derive(Default)]
-    struct CodecCopiers(Mutex<std::collections::HashMap<usize, GpuMemory>>);
+    struct CodecCopiers {
+        memories: Mutex<HashMap<usize, GpuMemory>>,
+        profile: Option<[u8; 32]>,
+    }
     impl CopierFactory for CodecCopiers {
+        fn codec_receive_profiles(&self, geometry: &[CacheGeometry]) -> Vec<[u8; 32]> {
+            vec![
+                self.profile
+                    .unwrap_or_else(|| geometry[0].checked_codec_profile().unwrap()),
+            ]
+        }
+
         fn mapped(
             &self,
             contexts: &[(usize, i32)],
@@ -348,10 +358,10 @@ fn sharded_compressed_v4_store_fetch_truncate_and_restart_agree() {
                 (0..3 * 4096usize).map(|i| ((i / 5) % 23) as u8).collect()
             };
             gpu.rows.lock().unwrap().insert(1, row_data);
-            self.0.lock().unwrap().insert(rank, gpu.clone());
+            self.memories.lock().unwrap().insert(rank, gpu.clone());
             Ok(crate::testing::CodecCopier::new(
                 layout,
-                profile,
+                self.profile.unwrap_or(profile),
                 Arc::new(page_plan),
                 Arc::new(row_plan),
                 gpu,
@@ -378,7 +388,7 @@ fn sharded_compressed_v4_store_fetch_truncate_and_restart_agree() {
             encoding: 0,
         });
     }
-    let prepare = |rank: usize| {
+    let prepare = |rank: usize, local: &CacheGeometry, reader: &CodecCopiers| {
         let options = PrefixCacheOffload {
             compression: offload::KvCompression::Cpu,
             memory_bytes: Some(0),
@@ -401,9 +411,11 @@ fn sharded_compressed_v4_store_fetch_truncate_and_restart_agree() {
             &IdentityRegistrar,
         )
         .unwrap();
+        let mut startup = offload::Startup::default();
+        startup.attach(prep, reader).unwrap();
         (
-            prep.into_shared().unwrap(),
-            prepared_directory(&options, rank, &local),
+            startup.shared.unwrap(),
+            prepared_directory(&options, rank, local),
         )
     };
     let join_pair = |zero: &Shared, peer: Arc<Shared>, factory: Arc<CodecCopiers>| {
@@ -431,8 +443,8 @@ fn sharded_compressed_v4_store_fetch_truncate_and_restart_agree() {
     };
 
     let factory = Arc::new(CodecCopiers::default());
-    let (zero, zero_dir) = prepare(0);
-    let (peer, peer_dir) = prepare(1);
+    let (zero, zero_dir) = prepare(0, &local, &factory);
+    let (peer, peer_dir) = prepare(1, &local, &factory);
     let service = join_pair(&zero, peer, factory.clone());
     let mut store = offload::open(zero.take().unwrap(), factory.as_ref()).unwrap();
 
@@ -486,7 +498,7 @@ fn sharded_compressed_v4_store_fetch_truncate_and_restart_agree() {
         StoreEvent::Fetched { result: Ok(_), .. }
     ));
     {
-        let memories = factory.0.lock().unwrap();
+        let memories = factory.memories.lock().unwrap();
         for rank in [0, 1] {
             let mem = &memories[&rank];
             let pages = mem.pages.lock().unwrap();
@@ -502,8 +514,8 @@ fn sharded_compressed_v4_store_fetch_truncate_and_restart_agree() {
 
     // Restart both ranks and verify startup agreement retains the differing-length v4 files.
     let factory2 = Arc::new(CodecCopiers::default());
-    let (zero2, _) = prepare(0);
-    let (peer2, _) = prepare(1);
+    let (zero2, _) = prepare(0, &local, &factory2);
+    let (peer2, _) = prepare(1, &local, &factory2);
     let service2 = join_pair(&zero2, peer2, factory2.clone());
     let mut store2 = offload::open(zero2.take().unwrap(), factory2.as_ref()).unwrap();
     let hit2 = store2
@@ -524,7 +536,7 @@ fn sharded_compressed_v4_store_fetch_truncate_and_restart_agree() {
         StoreEvent::Fetched { result: Ok(_), .. }
     ));
     {
-        let memories = factory2.0.lock().unwrap();
+        let memories = factory2.memories.lock().unwrap();
         for rank in [0, 1] {
             let mem = &memories[&rank];
             let pages = mem.pages.lock().unwrap();
@@ -537,7 +549,178 @@ fn sharded_compressed_v4_store_fetch_truncate_and_restart_agree() {
     store2.close().unwrap();
     drop(store2);
     service2.join().unwrap();
+
+    // Changing the page transform preserves the disk namespace but changes the decoder
+    // profile. First the peer, then rank zero cannot read its own previous capture.
+    let mut shuffled = local.clone();
+    shuffled.codec_fields[0].encoding = 2; // Bfloat16
+    for zero_geometry in [&local, &shuffled] {
+        let (zero, _) = prepare(0, zero_geometry, &factory);
+        let (peer, _) = prepare(1, &shuffled, &factory);
+        let service = join_pair(&zero, peer, factory.clone());
+        let mut store = offload::open(zero.take().unwrap(), factory.as_ref()).unwrap();
+        assert!(store.lookup(&history, 0, u64::MAX).is_none());
+        assert_eq!(store.stats().disk_bytes, 0);
+        assert!(!zero_path.exists());
+        assert!(!peer_path.exists());
+        assert_eq!(store.store(&checkpoint).unwrap(), StoreOutcome::Queued);
+        assert!(matches!(
+            completed(store.as_mut()),
+            StoreEvent::Stored { result: Ok(_), .. }
+        ));
+        store.close().unwrap();
+        drop(store);
+        service.join().unwrap();
+    }
+
+    // Both files contain CPU packets. The geometry also advertises the other revision,
+    // but a copier restricted to that revision cannot restore the CPU packets.
+    let narrow = CodecCopiers {
+        profile: Some(
+            crate::shared::codec_layout::profile(
+                &shuffled,
+                crate::shared::codec_layout::REVISION_GPU,
+            )
+            .unwrap(),
+        ),
+        ..Default::default()
+    };
+    let (zero, _) = prepare(0, &shuffled, &factory);
+    let (peer, _) = prepare(1, &shuffled, &factory);
+    let service = join_pair(&zero, peer, factory.clone());
+    let error = offload::open(zero.take().unwrap(), &narrow)
+        .err()
+        .expect("a different copier at open must not prune an agreed file locally");
+    assert!(error.to_string().contains("cannot read agreed checkpoint"));
+    service.join().unwrap();
+    assert!(zero_path.is_file() && peer_path.is_file());
+
+    let (zero, _) = prepare(0, &shuffled, &narrow);
+    let (peer, _) = prepare(1, &shuffled, &factory);
+    let peer_budget = peer.lock().as_ref().unwrap().disk_budget.clone();
+    let service = join_pair(&zero, peer, factory);
+    let mut store = offload::open(zero.take().unwrap(), &narrow).unwrap();
+    assert!(store.lookup(&history, 0, u64::MAX).is_none());
+    assert_eq!(store.stats().disk_bytes, 0);
+    assert!(!zero_path.exists() && !peer_path.exists());
+    assert!(peer_budget.reserve_checkpoint(peer_budget.checkpoint_limit()));
+    store.close().unwrap();
+    drop(store);
+    service.join().unwrap();
     std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[cfg(feature = "codec")]
+#[test]
+fn sharded_recovery_keeps_truncated_parents_and_prunes_unreadable_branches() {
+    use crate::shared::{
+        codec::Plan,
+        wire::{PackedOffer, PackedUnit, packed_unit::Kind},
+    };
+    use std::io::Write;
+
+    let root = crate::testing::test_directory("sharded", "mixed-branches").unwrap();
+    let local = geometry(64, &[("kv", 4096)], 4096);
+    let options = PrefixCacheOffload {
+        compression: offload::KvCompression::Cpu,
+        disk: Some(root.clone()),
+        disk_limit: Some(1 << 20),
+        ..Default::default()
+    };
+    let dir = prepared_directory(&options, 0, &local);
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = |tokens, branch| PrefixKey {
+        consumed_tokens: tokens,
+        digest: [branch; 16],
+    };
+    let (bad, good) = (key(64, 1), key(64, 2));
+    let (orphan, child) = (key(128, 1), key(128, 2));
+    let plan = Plan::new(4096, &[]).unwrap();
+    let mut packet = vec![0; plan.max_packet()];
+    let (unit, length) = plan
+        .encode_capture(
+            PackedUnit::default(),
+            &[1; 32],
+            &[7; 4096],
+            &mut packet,
+            None,
+        )
+        .unwrap();
+    let path = |key| dir.join(record::file_name(&key));
+    for (key, parent) in [
+        (bad, None),
+        (good, None),
+        (orphan, Some(bad)),
+        (child, Some(good)),
+    ] {
+        let first_page = u64::from(parent.is_some());
+        let mut page = unit.clone();
+        page.logical_index = first_page;
+        let mut row = unit.clone();
+        row.kind = Kind::Row as i32;
+        // The same unsupported row profile matters only for the untruncated parent.
+        if parent.is_none() {
+            row.profile = vec![2; 32];
+        }
+        let header = record::Header::new(
+            std::slice::from_ref(&local),
+            [3; 32],
+            crate::geometry::shard_fingerprint(&local, 0, 2),
+            key,
+            parent,
+            key.digest,
+            1,
+            std::time::SystemTime::UNIX_EPOCH,
+        )
+        .unwrap()
+        .with_packed(PackedOffer {
+            first_page,
+            units: vec![page, row],
+        })
+        .unwrap();
+        let mut file = std::fs::File::create(path(key)).unwrap();
+        file.write_all(&header.packed_metadata().unwrap()).unwrap();
+        file.write_all(&packet[..length]).unwrap();
+        if key != good {
+            file.write_all(&packet[..length]).unwrap();
+        }
+    }
+    let Preparation::Store(mut prepared) = offload::prepare_with_inputs(
+        &options,
+        [3; 32],
+        vec![local],
+        vec![(0, 0)],
+        offload::PrepareInputs {
+            max_active: 1,
+            input_staging: 0,
+            shard: Some((0, 2)),
+            integrated: false,
+            max_sequence_pages: None,
+        },
+        &IdentityRegistrar,
+    )
+    .unwrap() else {
+        panic!("no disk store");
+    };
+    // The peer can read both profiles, including the row this rank has truncated.
+    let mut peer = decode_summary(&summary(&prepared.scanned).unwrap()[5..]).unwrap();
+    peer.get_mut(&good).unwrap().row = true;
+    let readable = readable_records(&mut prepared.scanned, || vec![[1; 32]]);
+    let (agreed, _) = agree_with_packed(readable, &[peer]).unwrap();
+    retain(&mut prepared, &agreed).unwrap();
+    let kept: Vec<_> = prepared
+        .scanned
+        .iter()
+        .map(|r| (r.header.key, r.row))
+        .collect();
+    assert_eq!(kept, [(good, false), (child, true)]);
+    assert!(path(good).is_file() && path(child).is_file());
+    assert!(!path(bad).exists() && !path(orphan).exists());
+    let used = path(good).metadata().unwrap().len() + path(child).metadata().unwrap().len();
+    assert!(prepared.disk_budget.reserve_checkpoint((1 << 20) - used));
+    assert!(!prepared.disk_budget.reserve_checkpoint(1));
+    drop(prepared);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

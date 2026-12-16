@@ -6,8 +6,8 @@
 //! Disk records of a model whose ranks run as separate processes on separate hosts.
 //!
 //! Each host keeps the record files of its own rank in its own record directory. A file holds
-//! one rank's planes and row in the ordinary record format, so every host's files have the same
-//! names and lengths. Rank zero's [`DiskStore`](super::disk_store::DiskStore) indexes, sizes,
+//! one rank's planes and row in the ordinary record format. Filenames match across ranks, but
+//! packed lengths can differ. Rank zero's [`DiskStore`](super::disk_store::DiskStore) indexes, sizes,
 //! evicts, and plans every record; [`Sharded`](crate::shard::Sharded) runs each of its transport jobs on rank zero's own
 //! [`Staged`] transport and on every peer's, through a dedicated connection to each peer, and
 //! reports the job only after every rank finished it. A fetch therefore completes only once every
@@ -15,7 +15,7 @@
 //! ranks that wrote it before the failure is reported, so no host keeps a record the index lacks.
 //!
 //! Before serving, the ranks agree on the records they scanned: rank zero keeps a record only
-//! when every rank holds a file with the same header and keeps its row only when every rank
+//! when every rank can read its copy of the same logical record and keeps its row only when every rank
 //! holds the row. Every rank then deletes or truncates its files to match, so the index rank zero
 //! builds describes every host's directory.
 
@@ -23,7 +23,7 @@ use super::{Prepared, Shared};
 use crate::{
     PrefixKey, Result,
     disk::DiskThread,
-    disk_store::Staged,
+    disk_store::{DiskTransport, Staged, readable_records},
     geometry::invalid,
     record,
     shard::{
@@ -168,6 +168,8 @@ fn mirrored(prepared: &Prepared) -> Result<bool> {
 /// store exists, connect a record connection to each when mirrored on disk, or mark a multi-host
 /// pool-only store joined once every peer agrees there is no disk store. Returns a summary for
 /// the startup report when the ranks share a store.
+/// Rank zero uses the profiles declared at [`super::Startup::attach`]. Direct callers of
+/// [`super::Preparation::into_shared`] use the built-in codec profiles for the geometry.
 pub fn join_rank_zero(
     store: Option<&Shared>,
     addresses: &[(SocketAddr, SocketAddr)],
@@ -277,7 +279,7 @@ pub fn join_rank_zero(
         return Ok(None);
     };
     let Some(listener) = listener else {
-        if prepared.rank_process
+        if prepared.shard_rank.is_some()
             && prepared.memory_pool.is_none()
             && prepared.directory_lock.is_none()
         {
@@ -354,20 +356,13 @@ pub fn join_rank_zero(
         .iter_mut()
         .map(|link| decode_summary(&link.expect(SUMMARY, REPLY_TIMEOUT)?))
         .collect::<Result<Vec<_>>>()?;
-    let compression = prepared
-        .geometry
-        .first()
-        .map(|rank| rank.placement)
-        .unwrap_or_default();
-    let readable: Vec<_> = prepared
-        .scanned
-        .iter()
-        .filter(|record| {
-            record.header.packed.is_none() || compression != super::KvCompression::Off
-        })
-        .cloned()
-        .collect();
-    let (agreed, shard_packed) = agree_with_packed(&readable, &summaries)?;
+    let readable = readable_records(&mut prepared.scanned, || {
+        prepared
+            .shard_receive_profiles
+            .take()
+            .unwrap_or_else(|| crate::codec_copy::receive_profiles(&prepared.geometry))
+    });
+    let (agreed, shard_packed) = agree_with_packed(readable, &summaries)?;
     let frame = encode_agreed(&agreed);
     for link in &mut links {
         link.send(&frame)?;
@@ -506,15 +501,8 @@ pub fn join_peer(
         transfers,
         DiskThread::start("flare-offload-disk")?,
     );
-    let readable: Vec<_> = prepared
-        .scanned
-        .iter()
-        .filter(|record| {
-            record.header.packed.is_none() || compression != super::KvCompression::Off
-        })
-        .cloned()
-        .collect();
-    link.send(&summary(&readable)?)?;
+    let readable = readable_records(&mut prepared.scanned, || staged.codec_receive_profiles());
+    link.send(&summary(readable)?)?;
     let agreed = decode_agreed(&link.expect(AGREED, REPLY_TIMEOUT)?)?;
     retain(&mut prepared, &agreed)?;
     let summary = format!(

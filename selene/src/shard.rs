@@ -1087,6 +1087,10 @@ impl DiskTransport for Sharded {
         self.local.codec_receive_profiles()
     }
 
+    fn peer_count(&self) -> usize {
+        self.peers.len()
+    }
+
     fn decode_counters(&self) -> Option<crate::codec_copy::DecodeCounters> {
         self.local.decode_counters()
     }

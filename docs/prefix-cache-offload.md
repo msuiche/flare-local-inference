@@ -101,9 +101,11 @@ packed pool runs and physical multi-host GPU serving (live CUDA `GKV1`
 encode/decode across distinct hosts) require separate qualification. Running
 with `off` incurs zero codec overhead, misses packed pool records, and **prunes
 v4 `.ckpt` files** during startup scan of an exclusive local
-`--prefix-cache-disk` directory. Any `selene-manager` sharing a root with codec
-writers must support v4 envelopes; a non-v4 manager deletes unrecognized v4
-files during recovery.
+`--prefix-cache-disk` directory. With compression enabled, each rank excludes
+v4 files that require a decoder outside its receive profiles. A truncated row
+requires no decoder. Any `selene-manager` sharing a root with codec writers must
+support v4 envelopes; a non-v4 manager deletes unrecognized v4 files during
+recovery.
 
 ## 1. Scope and configurations
 
@@ -704,9 +706,9 @@ skip tensor preparation and vision replay after semantic identification.
 
 For multi-host cores running one process per rank, each host stores its own
 rank's planes and row in its local record directory using the ordinary format
-(identical filenames and lengths across hosts; layout fingerprint includes rank
-and world size). Warm memory retention is refused (`--prefix-cache-memory` must
-be `0`).
+(identical filenames across hosts; packed lengths can differ). The layout
+fingerprint includes rank and world size. Warm memory retention is refused
+(`--prefix-cache-memory` must be `0`).
 
 Rank 0's `DiskStore` owns indexing, sizing (bounded by the minimum disk limit
 across ranks), eviction, and planning via `shard::Sharded`, mirroring every
@@ -728,10 +730,13 @@ peers open their own `Staged` transport before reporting scans; all ranks must
 enable or disable disk uniformly. Rank 0 listens on a wildcard address, gives
 each peer its rendezvous local address and nonce, verifies peer
 address/nonce/rank/geometry fingerprint (failing mismatched per-rank
-geometries), intersects record headers (ignoring fingerprint and row checksum),
-keeps rows only when every rank holds them, drops orphaned descendants, and
-instructs every rank to delete or truncate to agreement before building its
-index. On shutdown, peers retain transport, threads, and staging together and
+geometries). Each rank offers only locally readable records. Rank 0 intersects
+logical headers (ignoring fingerprint, row checksum, and physical packing),
+keeps rows only when every rank holds them, and drops orphaned descendants.
+Before indexing, every rank removes excluded files, truncates rows to match the
+agreement, and charges its disk budget for the surviving bytes. If rank 0's
+copier cannot read an agreed file, startup fails without deleting that file.
+On shutdown, peers retain transport, threads, and staging together and
 exit with error if drain cannot be confirmed. Event framing preserves `ENOSPC`
 deferral and prioritizes `record_read` errors across ranks; result codes and
 trailing `excluded_wait` nanoseconds require identical builds across ranks.
