@@ -40,6 +40,7 @@ fn ready(geometry: Geometry, prompt: usize, budget: u32) -> (RequestScheduler, V
             vision: crate::model::VisionCapabilities::disabled(),
             draft_pages_per_request: 2,
             completion_inputs: vec![],
+            async_grammar_graphs: vec![],
             speculative_allocations: vec![(
                 geometry.batch,
                 geometry.drafts,
@@ -63,7 +64,7 @@ fn ready(geometry: Geometry, prompt: usize, budget: u32) -> (RequestScheduler, V
     for graph in &mut graphs {
         graph.estimated_duration_ns = 1_000_000;
     }
-    graphs.push(GraphDescriptor { output_bindings: vec![],
+    graphs.push(GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
         name: "bounded-speculative-accounting".into(),
         kind: GraphKind::Speculative,
         sampling_mode: SamplingMode::General,

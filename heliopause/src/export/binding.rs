@@ -786,6 +786,143 @@ pub(crate) fn execution(
             );
         }
     }
+    if object
+        .get("grammar_delivery")
+        .is_some_and(serde_json::Value::is_null)
+    {
+        object.remove("grammar_delivery");
+    }
+    if let Some(gd_val) = object.get("grammar_delivery").cloned() {
+        let gd = gd_val
+            .as_object()
+            .ok_or_else(|| super::invalid("grammar_delivery must be an object"))?;
+        let buffers = object
+            .get("buffers")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| super::invalid("execution buffers must be an array"))?;
+        let req_cap = object
+            .get("max_active")
+            .and_then(|v| v.as_u64())
+            .and_then(|n| usize::try_from(n).ok())
+            .and_then(|n| n.checked_next_power_of_two())
+            .ok_or_else(|| super::invalid("invalid max_active for grammar_delivery"))?;
+        let completion_cap = helios_core::execution::resolve_completion_token_capacity(
+            object
+                .get("completion_token_capacity")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u32,
+        );
+        let get_str = |key: &str| -> super::Result<&str> {
+            gd.get(key)
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| super::invalid(format!("grammar_delivery.{key} must be nonempty")))
+        };
+        let mailbox_name = get_str("mailbox_buffer")?;
+        let rmi_name = get_str("row_mask_index_buffer")?;
+        let masks_name = get_str("masks_buffer")?;
+        let ready_event = get_str("ready_event")?;
+        let max_packed_rows = gd
+            .get("max_packed_rows")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| super::invalid("grammar_delivery.max_packed_rows is required"))?
+            as usize;
+        let mask_words = gd
+            .get("mask_words")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| super::invalid("grammar_delivery.mask_words is required"))?
+            as usize;
+        let commit_cap = gd
+            .get("commit_token_capacity")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| {
+                super::invalid("grammar_delivery.commit_token_capacity is required")
+            })? as usize;
+        let readiness_interval = gd
+            .get("readiness_interval")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize);
+        let desc = helios_core::grammar_delivery::Descriptor {
+            mailbox_buffer: mailbox_name.into(),
+            row_mask_index_buffer: rmi_name.into(),
+            masks_buffer: masks_name.into(),
+            ready_event: ready_event.into(),
+            max_packed_rows,
+            mask_words,
+            commit_token_capacity: commit_cap,
+            readiness_interval,
+        };
+        desc.validate(req_cap, completion_cap)
+            .map_err(|e| super::invalid(e.to_string()))?;
+        let mailbox_buf = buffers
+            .iter()
+            .find(|b| b.get("name").and_then(|n| n.as_str()) == Some(mailbox_name))
+            .ok_or_else(|| super::invalid("grammar_delivery.mailbox_buffer is not registered"))?;
+        let mb_alloc_name = mailbox_buf
+            .get("reference")
+            .and_then(|r| r.get("allocation"))
+            .and_then(|a| a.as_str())
+            .ok_or_else(|| {
+                super::invalid("grammar_delivery.mailbox_buffer lacks allocation reference")
+            })?;
+        let mb_alloc = allocations
+            .iter()
+            .find(|a| a.name == mb_alloc_name)
+            .ok_or_else(|| {
+                super::invalid("grammar_delivery.mailbox_buffer references unknown allocation")
+            })?;
+        if mb_alloc.memory != "mapped_host" {
+            return Err(super::invalid(
+                "grammar_delivery.mailbox_buffer must reside in mapped_host memory",
+            ));
+        }
+        let mb_required =
+            helios_core::grammar_delivery::mailbox_bytes(req_cap, commit_cap).unwrap() as u64;
+        let mb_nbytes = mailbox_buf.get("nbytes").and_then(|v| v.as_u64()).unwrap_or(0);
+        if mailbox_buf.get("dtype").and_then(|v| v.as_str()) != Some("int64")
+            || mb_nbytes < mb_required
+        {
+            return Err(super::invalid(
+                "grammar_delivery.mailbox_buffer must be int64 covering request capacity",
+            ));
+        }
+        for (name, expected_shape) in [
+            (rmi_name, vec![max_packed_rows as u64]),
+            (masks_name, vec![max_packed_rows as u64, mask_words as u64]),
+        ] {
+            let buf = buffers
+                .iter()
+                .find(|b| b.get("name").and_then(|n| n.as_str()) == Some(name))
+                .ok_or_else(|| {
+                    super::invalid(format!("grammar_delivery buffer {name:?} is not registered"))
+                })?;
+            let shape: Vec<u64> = buf
+                .get("shape")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_u64()).collect())
+                .unwrap_or_default();
+            if buf.get("dtype").and_then(|v| v.as_str()) != Some("int32") || shape != expected_shape
+            {
+                return Err(super::invalid(format!(
+                    "grammar_delivery buffer {name:?} must be int32{expected_shape:?}"
+                )));
+            }
+        }
+    } else if object
+        .get("graphs")
+        .and_then(|v| v.as_array())
+        .is_some_and(|graphs| {
+            graphs.iter().any(|g| {
+                g.get("grammar_delivery")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+            })
+        })
+    {
+        return Err(super::invalid(
+            "graph declares grammar_delivery without Execution.grammar_delivery",
+        ));
+    }
     message("Execution", &value)
 }
 
@@ -1836,6 +1973,43 @@ mod tests {
         let mut bad_comp_align = valid.clone();
         bad_comp_align["async_transfers"][0]["device_completions"]["offset"] = serde_json::json!(4);
         assert!(execution(&bad_comp_align, &allocs).is_err());
+    }
+
+    #[test]
+    fn grammar_delivery_null_rejects_graph_declaring_grammar_delivery() {
+        let with_null = serde_json::json!({
+            "abi_version": 6,
+            "max_active": 1,
+            "input_frame_bytes": 16,
+            "buffers": [],
+            "graphs": [{
+                "name": "decode",
+                "kind": "decode",
+                "batch_capacity": 1,
+                "token_capacity": 1,
+                "grammar_delivery": true,
+                "input_bindings": []
+            }],
+            "grammar_delivery": null
+        });
+        let err = execution(&with_null, &[]).unwrap_err().to_string();
+        assert!(err.contains("grammar_delivery"), "{err}");
+
+        let without_field = serde_json::json!({
+            "abi_version": 6,
+            "max_active": 1,
+            "input_frame_bytes": 16,
+            "buffers": [],
+            "graphs": [{
+                "name": "decode",
+                "kind": "decode",
+                "batch_capacity": 1,
+                "token_capacity": 1,
+                "grammar_delivery": true,
+                "input_bindings": []
+            }]
+        });
+        assert!(execution(&without_field, &[]).is_err());
     }
 
     fn rebuild_catalog() -> (super::super::wire::RebuildWeights, Vec<super::super::wire::Allocation>) {

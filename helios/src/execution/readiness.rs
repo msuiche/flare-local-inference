@@ -15,7 +15,10 @@ pub struct ReadinessIntervals {
 
 impl Default for ReadinessIntervals {
     fn default() -> Self {
-        Self { intervals: [[0; 2]; MAX_READINESS_INTERVALS], len: 0 }
+        Self {
+            intervals: [[0; 2]; MAX_READINESS_INTERVALS],
+            len: 0,
+        }
     }
 }
 
@@ -24,10 +27,19 @@ impl ReadinessIntervals {
         if bytes.is_empty() || bytes.len() % 24 != 0 || bytes.len() / 24 > MAX_READINESS_INTERVALS {
             return Err(invalid("invalid readiness timestamp extent"));
         }
-        let mut result = Self { len: bytes.len() / 24, ..Self::default() };
+        let mut result = Self {
+            len: bytes.len() / 24,
+            ..Self::default()
+        };
         for (output, sample) in result.intervals.iter_mut().zip(bytes.chunks_exact(24)) {
-            let mut values = sample.chunks_exact(8).map(|value| u64::from_ne_bytes(value.try_into().unwrap()));
-            let (before, ready, finished) = (values.next().unwrap(), values.next().unwrap(), values.next().unwrap());
+            let mut values = sample
+                .chunks_exact(8)
+                .map(|value| u64::from_ne_bytes(value.try_into().unwrap()));
+            let (before, ready, finished) = (
+                values.next().unwrap(),
+                values.next().unwrap(),
+                values.next().unwrap(),
+            );
             if before == 0 || before > ready || ready > finished {
                 return Err(invalid("readiness timestamps must be positive and ordered"));
             }
@@ -36,11 +48,22 @@ impl ReadinessIntervals {
         Ok(result)
     }
 
+    pub(crate) fn decode_single_wait_ns(bytes: &[u8]) -> Result<u64> {
+        let single = Self::decode(bytes)?;
+        if single.len != 1 {
+            return Err(invalid("grammar readiness expects a single interval"));
+        }
+        Ok(single.wait_ns())
+    }
+
     pub(crate) fn merge(&mut self, peer: Self) -> Result<()> {
-        if self.len != peer.len || self.len == 0 {
+        if self.len == 0 || self.len != peer.len {
             return Err(invalid("rank readiness interval counts differ"));
         }
-        for (local, remote) in self.intervals[..self.len].iter_mut().zip(&peer.intervals[..peer.len]) {
+        for (local, remote) in self.intervals[..self.len]
+            .iter_mut()
+            .zip(&peer.intervals[..peer.len])
+        {
             local[0] = local[0].min(remote[0]);
             local[1] = local[1].min(remote[1]);
         }
@@ -50,8 +73,11 @@ impl ReadinessIntervals {
     pub fn wait_ns(&self) -> u64 {
         // With a shared barrier endpoint E, min(E - arrival) - min(E - ready)
         // is max(ready) - max(arrival). Rank-local clocks cancel in each span.
-        self.intervals[..self.len].iter()
-            .fold(0u64, |total, pair| total.saturating_add(pair[0].saturating_sub(pair[1])))
+        self.intervals[..self.len]
+            .iter()
+            .fold(0u64, |total, pair| {
+                total.saturating_add(pair[0].saturating_sub(pair[1]))
+            })
     }
 }
 
@@ -99,5 +125,21 @@ mod tests {
         assert!(ReadinessIntervals::decode(&[0; 24]).is_err());
         let mut first = sample(&[[100, 101, 102]]);
         assert!(first.merge(sample(&[[100, 101, 102], [200, 201, 202]])).is_err());
+    }
+
+    #[test]
+    fn grammar_readiness_wait_decodes_single_interval() {
+        let grammar_bytes: Vec<u8> = [500u64, 535, 540]
+            .into_iter()
+            .flat_map(u64::to_ne_bytes)
+            .collect();
+        assert_eq!(ReadinessIntervals::decode_single_wait_ns(&grammar_bytes).unwrap(), 35);
+
+        // Two intervals passed to decode_single_wait_ns must be rejected.
+        let two_bytes: Vec<u8> = [10u64, 11, 12, 20, 21, 22]
+            .into_iter()
+            .flat_map(u64::to_ne_bytes)
+            .collect();
+        assert!(ReadinessIntervals::decode_single_wait_ns(&two_bytes).is_err());
     }
 }

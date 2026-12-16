@@ -106,6 +106,11 @@ class PreparedModel(PreparedExecution):
 
         storage = active_core_storage()
         self._close_resources = tuple(close_resources)
+        if (
+            self._grammar_delivery_state is not None
+            and all(resource is not self._grammar_delivery_state for resource in self._close_resources)
+        ):
+            self._close_resources = (*self._close_resources, self._grammar_delivery_state)
         self._graph_resources = tuple(graph_resources)
         if storage is not None:
             if all(resource is not storage for resource in self._close_resources):

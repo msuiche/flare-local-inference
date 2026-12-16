@@ -4072,6 +4072,9 @@ pub(crate) fn capture_rank(
             &cooperative_policies,
         )?;
         reach.graph(&graph.name, &nodes, &kernels)?;
+        if let Some(execution) = output.index.ranks[0].execution.as_ref() {
+            validate_graph_grammar_event_wait(&graph.name, &nodes, execution)?;
+        }
         let file = format!("graph-{index}.bin");
         let path = stage.path.join(&file);
         let mut writer = BufWriter::new(File::create(&path)?);
@@ -4481,6 +4484,34 @@ pub(crate) fn drain_context(context: usize) -> ExportResult<()> {
     let cuda = Cuda::new()?;
     let _context = ContextGuard::enter(&cuda, context)?;
     cuda.synchronize()
+}
+
+fn validate_graph_grammar_event_wait(
+    graph_name: &str,
+    nodes: &[wire::Node],
+    execution: &wire::Execution,
+) -> ExportResult<()> {
+    let Some(gd) = execution.grammar_delivery.as_ref() else {
+        return Ok(());
+    };
+    let has_grammar_wait = nodes.iter().any(|n| {
+        matches!(
+            &n.operation,
+            Some(wire::node::Operation::EventWait(ew)) if ew.event == gd.ready_event
+        )
+    });
+    let expected = execution
+        .graphs
+        .iter()
+        .find(|g| g.name == graph_name)
+        .is_some_and(|g| g.grammar_delivery);
+    if has_grammar_wait != expected {
+        return Err(invalid(format!(
+            "graph {graph_name:?} declares grammar_delivery={expected}, but captured EventWait({:?}) is {has_grammar_wait}",
+            gd.ready_event
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -7535,5 +7566,46 @@ mod tests {
             assert_eq!(batch.ops[6].flags, 0);
         }
         Ok(())
+    }
+
+    #[test]
+    fn validate_graph_grammar_event_wait_enforces_exact_parity() {
+        let mut execution = wire::Execution::default();
+        execution.grammar_delivery = Some(wire::GrammarDelivery {
+            mailbox_buffer: "grammar_proposal_mailbox".into(),
+            row_mask_index_buffer: "grammar_row_mask_index".into(),
+            masks_buffer: "grammar_masks".into(),
+            ready_event: "grammar_ready".into(),
+            max_packed_rows: 16,
+            mask_words: 8,
+            commit_token_capacity: 8,
+            readiness_interval: None,
+        });
+        execution.graphs.push(wire::ExecutionGraph {
+            name: "speculative1x8".into(),
+            grammar_delivery: true,
+            ..Default::default()
+        });
+        execution.graphs.push(wire::ExecutionGraph {
+            name: "mixed1x1p64".into(),
+            grammar_delivery: false,
+            ..Default::default()
+        });
+        let wait_nodes = vec![wire::Node {
+            operation: Some(wire::node::Operation::EventWait(wire::EventWait {
+                event: "grammar_ready".into(),
+            })),
+        }];
+        let other_wait = vec![wire::Node {
+            operation: Some(wire::node::Operation::EventWait(wire::EventWait {
+                event: "vision_ready".into(),
+            })),
+        }];
+
+        assert!(validate_graph_grammar_event_wait("speculative1x8", &wait_nodes, &execution).is_ok());
+        assert!(validate_graph_grammar_event_wait("mixed1x1p64", &other_wait, &execution).is_ok());
+        assert!(validate_graph_grammar_event_wait("speculative1x8", &other_wait, &execution).is_err());
+        assert!(validate_graph_grammar_event_wait("mixed1x1p64", &wait_nodes, &execution).is_err());
+        assert!(validate_graph_grammar_event_wait("init4", &wait_nodes, &execution).is_err());
     }
 }

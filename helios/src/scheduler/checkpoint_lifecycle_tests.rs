@@ -597,7 +597,7 @@ fn budgeted_anchor_interior_drift_and_mixed_shift_match_lifecycle_model() {
             _ => 10_000,
         };
     }
-    mixed_graphs.push(crate::execution::GraphDescriptor { output_bindings: vec![],
+    mixed_graphs.push(crate::execution::GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
         tuned_bindings: vec![],
         confidence_width: 0,
         draft_tokens: 0,
@@ -958,7 +958,7 @@ fn deferred_prefill_reservations_match_lifecycle_model() {
     let mut graphs = tests::duration_graphs(2);
     graphs.retain(|g| g.kind != GraphKind::Prefill);
     for &capacity in &[64usize, 128, 256, 512] {
-        graphs.push(GraphDescriptor { output_bindings: vec![],
+        graphs.push(GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             tuned_bindings: vec![],
             confidence_width: 0,
             name: format!("prefill-{capacity}"),
@@ -974,7 +974,7 @@ fn deferred_prefill_reservations_match_lifecycle_model() {
             input_bindings: vec![],
         });
     }
-    graphs.push(GraphDescriptor { output_bindings: vec![],
+    graphs.push(GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
         tuned_bindings: vec![],
         confidence_width: 0,
         name: "terminal-prefill-512".into(),
@@ -1113,7 +1113,7 @@ fn chained_deferred_prefill_tail_reservations_match_lifecycle_model() {
     s.terminal_prefill_graphs(&[512]).unwrap();
     let mut graphs = tests::duration_graphs(2);
     graphs.retain(|g| g.kind != GraphKind::Prefill);
-    graphs.push(GraphDescriptor { output_bindings: vec![],
+    graphs.push(GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
         tuned_bindings: vec![],
         confidence_width: 0,
         name: "prefill-512".into(),
@@ -1128,7 +1128,7 @@ fn chained_deferred_prefill_tail_reservations_match_lifecycle_model() {
         estimated_duration_ns: 9_000_000,
         input_bindings: vec![],
     });
-    graphs.push(GraphDescriptor { output_bindings: vec![],
+    graphs.push(GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
         tuned_bindings: vec![],
         confidence_width: 0,
         name: "terminal-prefill-512".into(),

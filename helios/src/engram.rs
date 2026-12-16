@@ -2736,7 +2736,15 @@ impl Transfers {
             .iter()
             .find(|buffer| buffer.name == "readiness_timestamps")
         {
-            if buffer.shape[1] / 3 != binding.shared.index.tables.len() {
+            let grammar_interval = manifest
+                .grammar_delivery
+                .as_ref()
+                .and_then(|binding| binding.controller.descriptor().readiness_interval);
+            let expected_intervals = binding.shared.index.tables.len()
+                + usize::from(grammar_interval.is_some());
+            if buffer.shape[1] / 3 != expected_intervals
+                || grammar_interval.is_some_and(|idx| idx != binding.shared.index.tables.len())
+            {
                 return Err(
                     "readiness interval count differs from the embedding table catalog".into(),
                 );

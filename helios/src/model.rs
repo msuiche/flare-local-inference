@@ -348,6 +348,7 @@ pub fn scheduler_capabilities(config: &ModelConfig) -> SchedulerCapabilities {
             .max()
             .unwrap_or(0),
         completion_inputs: vec![],
+        async_grammar_graphs: vec![],
         speculative_allocations: vec![],
         state_rows_per_request: Some(
             config
@@ -382,6 +383,16 @@ pub fn scheduler_capabilities_with_manifest(
             capabilities.completion_inputs.push(((graph.kind, graph.batch_capacity,
                 graph.draft_tokens, graph.token_capacity, graph.packed_token_capacity,
                 graph.prefill_capacity), inputs));
+        }
+        if graph.grammar_delivery {
+            capabilities.async_grammar_graphs.push((
+                graph.kind,
+                graph.batch_capacity,
+                graph.draft_tokens,
+                graph.token_capacity,
+                graph.packed_token_capacity,
+                graph.prefill_capacity,
+            ));
         }
         if graph.kind == GraphKind::Speculative {
             let allocation = if semantics.inputs.iter().any(|binding|

@@ -935,6 +935,28 @@ message Execution {
   // Optional stateless host-driven byte-copy channels between authenticated external
   // extents, a runtime-sized host pool, and a device pool allocation.
   repeated AsyncTransfer async_transfers = 9;
+  // Optional asynchronous in-graph grammar mask delivery channel.
+  // Absent on cores using synchronous host-uploaded grammar masks.
+  GrammarDelivery grammar_delivery = 10;
+}
+message GrammarDelivery {
+  // Mapped-host proposal mailbox buffer written by captured graphs before target layers.
+  string mailbox_buffer = 1;
+  // Device buffer holding per-packed-row compact mask indices (`int32 [max_packed_rows]`,
+  // `-1` for unconstrained rows, `0..max_packed_rows-1` indexing `masks_buffer`).
+  string row_mask_index_buffer = 2;
+  // Device buffer holding compact vocabulary bitmasks (`int32 [max_packed_rows, mask_words]`).
+  string masks_buffer = 3;
+  // Named external CUDA event awaited inside captured graphs before logit masking.
+  string ready_event = 4;
+  // Maximum packed target rows serviced by one graph launch (`P_max >= 1`).
+  uint32 max_packed_rows = 5;
+  // Number of 32-bit bitmask words per vocabulary row (full vocabulary or rank shard).
+  uint32 mask_words = 6;
+  // Maximum tokens carried per slot in one commit carryover record (`>= 1`).
+  uint32 commit_token_capacity = 7;
+  // Zero-based interval index inside `readiness_timestamps`, when recorded for grammar delivery.
+  optional uint32 readiness_interval = 8;
 }
 message AsyncTransfer {
   // Channel name, nonempty and unique within the rank.
@@ -1002,6 +1024,8 @@ message ExecutionGraph {
   repeated TunedBinding tuned_bindings = 15;
   // Registered device buffers copied back to the host after this graph completes.
   repeated OutputReadback output_bindings = 16;
+  // True when this graph publishes grammar proposals and awaits `Execution.grammar_delivery.ready_event`.
+  bool grammar_delivery = 17;
 }
 message OutputReadback {
   string buffer_name = 1;

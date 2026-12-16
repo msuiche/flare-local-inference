@@ -84,7 +84,7 @@ impl Fixture {
                         && g.token_capacity == cap
                         && g.packed_token_capacity == 0
                 }) {
-                    graphs.push(GraphDescriptor { output_bindings: vec![],
+                    graphs.push(GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
                         name: format!("{kind:?}-1-{cap}"),
                         kind,
                         sampling_mode: SamplingMode::General,
@@ -101,7 +101,7 @@ impl Fixture {
                     });
                 }
             }
-            graphs.push(GraphDescriptor { output_bindings: vec![],
+            graphs.push(GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
                 name: format!("{kind:?}-2-256-512"),
                 kind,
                 sampling_mode: SamplingMode::General,
@@ -232,12 +232,8 @@ impl Fixture {
         result[0] = self.logical_fence(s.submitted);
         result[1] = self.logical_fence(s.completed);
         for (index, slot) in s.slots.iter().enumerate() {
-            result[2 + index] = if let Some(request) = &slot.request {
-                if request.paused_for_park {
-                    3
-                } else {
-                    1
-                }
+            result[2 + index] = if slot.request.is_some() {
+                1
             } else if slot.retiring {
                 2
             } else {
@@ -293,7 +289,6 @@ impl Fixture {
                         request.generated_tokens,
                         request.scheduled_consumed,
                         request.pending,
-                        request.paused_for_park,
                         request.grammar_constrained,
                         (
                             request.private_pages.clone(),
@@ -458,17 +453,13 @@ impl Fixture {
             if let Some(request) = &slot.request {
                 actions.push([4, index as u64, 0]);
                 if index == 0 {
-                    if !request.paused_for_park
-                        && request.pending > 0
-                        && !matches!(request.phase, RequestPhase::Inbound | RequestPhase::Finishing)
+                    if request.pending == 0
+                        && request.phase == RequestPhase::Decode
+                        && request.terminal_snapshot.is_none()
                     {
-                        actions.push([7, 0, 0]);
-                    }
-                    if request.paused_for_park && request.pending == 0 {
                         actions.push([8, 0, 0]);
                     }
-                    if !request.paused_for_park
-                        && request.pending == 0
+                    if request.pending == 0
                         && request.phase == RequestPhase::Decode
                         && (!request.grammar_constrained || s.completed.0 > self.fence_origin)
                     {
@@ -665,24 +656,10 @@ impl Fixture {
                     "confirmed drain lost private snapshots"
                 );
             }
-            7 => {
-                let slot = action[1] as usize;
-                let handle = s.slots[slot].request.as_ref().unwrap().handle;
-                s.pause_for_park(handle).unwrap();
-                assert!(s.request(handle).unwrap().paused_for_park);
-                // A paused request must never be scheduled into another frame.
-                if let Some(plan) = s.plan() {
-                    assert!(
-                        plan.lanes.iter().all(|lane| lane.request != handle),
-                        "paused_for_park request was scheduled into a new plan"
-                    );
-                }
-            }
             8 => {
                 let slot = action[1] as usize;
                 let handle = s.slots[slot].request.as_ref().unwrap().handle;
                 s.finish_for_park(handle).unwrap();
-                assert!(!s.request(handle).unwrap().paused_for_park);
                 assert!(matches!(
                     s.request(handle).unwrap().phase,
                     RequestPhase::Snapshot | RequestPhase::Finishing
@@ -717,13 +694,10 @@ struct Coverage {
     feedback_barrier: bool,
     full_window_rejection: bool,
     feedback_rejection: bool,
-    paused_for_park: bool,
     finished_for_park: bool,
-    cancelled_while_paused: bool,
     toggled_grammar: bool,
     toggled_grammar_off: bool,
     grammar_feedback_barrier: bool,
-    rejected_pause_idle: bool,
     rejected_toggle_pending: bool,
     rejected_finish_pending: bool,
 }
@@ -815,21 +789,14 @@ fn check_rejections(fixture: &mut Fixture, coverage: &mut Coverage) {
                 (
                     request.handle,
                     request.pending,
-                    request.paused_for_park,
                     request.grammar_constrained,
                     request.phase,
                 )
             })
         })
         .collect::<Vec<_>>();
-    for (handle, pending, paused, grammar_constrained, phase) in live_slots {
-        if pending == 0 {
-            assert!(
-                s.pause_for_park(handle).is_err(),
-                "pause_for_park accepted a request with no pending work"
-            );
-            coverage.rejected_pause_idle = true;
-        } else {
+    for (handle, pending, grammar_constrained, phase) in live_slots {
+        if pending > 0 {
             assert!(
                 s.set_grammar_constrained(handle, !grammar_constrained)
                     .is_err(),
@@ -841,14 +808,6 @@ fn check_rejections(fixture: &mut Fixture, coverage: &mut Coverage) {
             );
             coverage.rejected_toggle_pending = true;
             coverage.rejected_finish_pending = true;
-        }
-        if paused
-            && let Some(plan) = s.plan()
-        {
-            assert!(
-                plan.lanes.iter().all(|lane| lane.request != handle),
-                "paused_for_park request was offered by plan()"
-            );
         }
         if phase == RequestPhase::Finishing {
             assert!(
@@ -943,9 +902,7 @@ fn scheduler_matches_lifecycle_model() {
             }
             coverage.uncertain_drain |= action[0] == 5 && before[8] != 0;
             coverage.feedback_barrier |= action[0] == 2 && (action[2] & 1) == 1;
-            coverage.paused_for_park |= action[0] == 7;
             coverage.finished_for_park |= action[0] == 8;
-            coverage.cancelled_while_paused |= action[0] == 4 && before[2 + action[1] as usize] == 3;
             coverage.toggled_grammar |= action[0] == 9 && before[14 + action[1] as usize] == 0 && after[14 + action[1] as usize] == 1;
             coverage.toggled_grammar_off |= action[0] == 9 && before[14 + action[1] as usize] == 1 && after[14 + action[1] as usize] == 0;
             coverage.grammar_feedback_barrier |= action[0] == 2
@@ -982,13 +939,10 @@ fn scheduler_matches_lifecycle_model() {
         "missing drain or barrier coverage: {coverage:?}"
     );
     assert!(
-        coverage.paused_for_park
-            && coverage.finished_for_park
-            && coverage.cancelled_while_paused
+        coverage.finished_for_park
             && coverage.toggled_grammar
             && coverage.toggled_grammar_off
             && coverage.grammar_feedback_barrier
-            && coverage.rejected_pause_idle
             && coverage.rejected_toggle_pending
             && coverage.rejected_finish_pending,
         "missing grammar-toggle or park lifecycle coverage: {coverage:?}"
@@ -1122,7 +1076,7 @@ fn prefill_tail_chaining_requires_prefill_predecessor() {
     scheduler.terminal_prefill_graphs(&[64, 512]).unwrap();
     let mut graphs = tests::duration_graphs(2);
     for cap in [64usize, 512] {
-        graphs.push(GraphDescriptor { output_bindings: vec![],
+        graphs.push(GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             name: format!("terminal-prefill-1-{cap}"),
             kind: GraphKind::TerminalPrefill,
             sampling_mode: SamplingMode::General,
@@ -1171,12 +1125,12 @@ fn prefill_tail_chaining_requires_prefill_predecessor() {
     assert_eq!(tail_plan.kind, GraphKind::TerminalPrefill);
     assert!(scheduler.plan_requires_feedback(&tail_plan));
 
-    // Park slot 0 temporarily so slot 1 can warm up into Decode without altering slot 0's epoch.
+    // Hold slot 0 temporarily so slot 1 can warm up into Decode without altering slot 0's epoch.
     scheduler.slots[prefill_handle.slot as usize]
         .request
         .as_mut()
         .unwrap()
-        .paused_for_park = true;
+        .window_snapshot_ready = true;
     let decode_handle = scheduler.admit(tests::spec(16, 32)).unwrap();
     for _ in 0..8 {
         if scheduler.request(decode_handle).unwrap().phase == RequestPhase::Decode {
@@ -1201,7 +1155,7 @@ fn prefill_tail_chaining_requires_prefill_predecessor() {
         .request
         .as_mut()
         .unwrap()
-        .paused_for_park = false;
+        .window_snapshot_ready = false;
 
     let decode_fence = Fence(scheduler.submitted.0 + 1);
     scheduler.commit(&decode_plan, decode_fence).unwrap();

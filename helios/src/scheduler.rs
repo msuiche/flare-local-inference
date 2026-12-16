@@ -149,6 +149,9 @@ pub struct SchedulerCapabilities {
     /// Host completion inputs keyed by kind, batch, draft depth, width, packed rows and prefill rows.
     /// Graphs requiring these values drain before another generation round.
     pub completion_inputs: Vec<((GraphKind, usize, usize, usize, usize, usize), Vec<String>)>,
+    /// Graph geometries `(kind, batch, drafts, width, packed, prefill)` delivering
+    /// conditional grammar bitmasks asynchronously mid-graph.
+    pub async_grammar_graphs: Vec<(GraphKind, usize, usize, usize, usize, usize)>,
     pub speculative_allocations: Vec<(usize, usize, usize, usize, crate::execution::PrefixAllocation)>,
     /// Execution state rows each active request holds; None, the widest speculative graph's width.
     pub state_rows_per_request: Option<usize>,
@@ -302,6 +305,9 @@ pub struct LiveRequest {
     pub generated_tokens: u32,
     pub prompt_tokens: usize,
     pub grammar_constrained: bool,
+    /// True when this constrained request uses asynchronous mid-graph grammar delivery
+    /// rather than synchronous host-uploaded masks.
+    pub async_grammar: bool,
     pub preserve_message_anchor: bool,
     pub capture_prompt_endpoint: bool,
     pub error_code: Option<i64>,
@@ -338,8 +344,6 @@ pub struct LiveRequest {
     growable_output: bool,
     /// Finishing to free its pages; the runtime readmits its history instead of completing it.
     preempted: bool,
-    /// Waiting for an in-flight frame to drain before transitioning to a checkpoint-preserving park.
-    paused_for_park: bool,
     admission_order: u64,
     core_parameters: crate::model::CoreParameters,
 }
@@ -355,10 +359,6 @@ impl LiveRequest {
 
     pub fn deferred_prefill(&self) -> bool {
         self.deferred_prefill
-    }
-
-    pub fn paused_for_park(&self) -> bool {
-        self.paused_for_park
     }
 
     pub fn checkpoint_accounting(&self) -> CheckpointAccounting {
@@ -1595,9 +1595,63 @@ impl RequestScheduler {
             || kind_requires_feedback
             || self.capabilities.completion_inputs.iter().any(|(key, inputs)| *key == geometry && !inputs.is_empty())
             || plan.lanes.iter().any(|lane| self.request(lane.request).is_ok_and(|request|
-                request.grammar_constrained))
+                self.requires_sync_grammar(request, geometry)))
             || cost_requires_feedback
             || probe_requires_feedback
+    }
+
+    pub(super) fn requires_sync_grammar(
+        &self,
+        request: &LiveRequest,
+        geometry: (GraphKind, usize, usize, usize, usize, usize),
+    ) -> bool {
+        request.grammar_constrained
+            && !(request.async_grammar
+                && self.capabilities.async_grammar_graphs.contains(&geometry))
+    }
+
+    pub(super) fn has_async_grammar_graph(
+        &self,
+        request: &LiveRequest,
+        kind: GraphKind,
+        min_width: usize,
+    ) -> bool {
+        request.grammar_constrained
+            && request.async_grammar
+            && self
+                .capabilities
+                .async_grammar_graphs
+                .iter()
+                .any(|&(gkind, _, _, w, ..)| {
+                    w >= min_width
+                        && match kind {
+                            GraphKind::Speculative => {
+                                matches!(gkind, GraphKind::Speculative | GraphKind::Mixed)
+                            }
+                            GraphKind::Prefill => {
+                                matches!(gkind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+                            }
+                            other => gkind == other,
+                        }
+                })
+    }
+
+    pub(super) fn mixed_allows_request(
+        &self,
+        request: &LiveRequest,
+        batch: usize,
+        width: usize,
+        prefill: usize,
+    ) -> bool {
+        !request.async_grammar
+            || (request.grammar_constrained
+                && self
+                    .capabilities
+                    .async_grammar_graphs
+                    .iter()
+                    .any(|&(kind, b, _, w, _, p)| {
+                        kind == GraphKind::Mixed && b == batch && w == width && p == prefill
+                    }))
     }
 
     /// Whether `plan` must wait for the in-flight execution queue to drain empty before
@@ -1634,7 +1688,7 @@ impl RequestScheduler {
                         .any(|(key, inputs)| *key == geometry && !inputs.is_empty())
                     || plan.lanes.iter().any(|lane| {
                         self.request(lane.request).map_or(true, |request| {
-                            request.grammar_constrained
+                            self.requires_sync_grammar(request, geometry)
                                 || request.prompt_logprobs
                                 || request.checkpoint_capture.is_some()
                         })
@@ -2475,7 +2529,6 @@ impl RequestScheduler {
             .any(|request| {
                 request.phase == RequestPhase::Decode
                     && !request.preempted
-                    && !request.paused_for_park
                     && !self.fits_next_rounds(request)
             })
     }
@@ -2491,7 +2544,6 @@ impl RequestScheduler {
                 Some(request)
                     if request.growable_output
                         && !request.preempted
-                        && !request.paused_for_park
                         && request.phase == RequestPhase::Decode =>
                 {
                     self.pages_through(request, request.scheduled_consumed + ahead)
@@ -2576,7 +2628,6 @@ impl RequestScheduler {
             .filter(|request| {
                 request.growable_output
                     && !request.preempted
-                    && !request.paused_for_park
                     && request.phase == RequestPhase::Decode
                     && request.pending == 0
             })
@@ -2967,6 +3018,7 @@ impl RequestScheduler {
             generated_tokens: 0,
             prompt_tokens: spec.prompt.len(),
             grammar_constrained: spec.grammar_constrained,
+            async_grammar: false,
             preserve_message_anchor: spec.preserve_message_anchor,
             capture_prompt_endpoint: false,
             prompt_logprobs: spec.prompt_logprobs,
@@ -3000,7 +3052,6 @@ impl RequestScheduler {
             prefill_spans: Vec::new(),
             growable_output: spec.growable_output,
             preempted: false,
-            paused_for_park: false,
             admission_order: self.admissions,
             core_parameters,
         });
@@ -3956,7 +4007,13 @@ impl RequestScheduler {
         let context = self.limits.max_sequence_tokens - request.scheduled_consumed as usize;
         let output = (request.max_new_tokens - request.generated_tokens) as usize;
         let output = output.saturating_sub(self.pending_ceiling(request));
-        let proposal = if request.grammar_constrained { 1 } else { width };
+        let proposal = if request.grammar_constrained
+            && !self.has_async_grammar_graph(request, GraphKind::Speculative, width)
+        {
+            1
+        } else {
+            width
+        };
         width.min(context).min(output).min(proposal)
     }
 
@@ -4818,36 +4875,67 @@ impl RequestScheduler {
         }
     }
 
+    fn ensure_grammar_mode_mutable(
+        &self,
+        handle: RequestHandle,
+        allow_inbound: bool,
+        message: &'static str,
+    ) -> Result<()> {
+        let request = self.request(handle)?;
+        let phase_blocked = request.phase == RequestPhase::Finishing
+            || (!allow_inbound && request.phase == RequestPhase::Inbound)
+            || (request.phase == RequestPhase::Snapshot && request.boundary_capture.is_none());
+        if request.pending != 0 || phase_blocked {
+            return Err(message.into());
+        }
+        Ok(())
+    }
+
     /// Toggles device-side grammar enforcement for an active request with no pending GPU work.
     pub fn set_grammar_constrained(
         &mut self,
         handle: RequestHandle,
         constrained: bool,
     ) -> Result<()> {
-        let request = self.request(handle)?;
-        if request.pending != 0
-            || matches!(request.phase, RequestPhase::Inbound | RequestPhase::Finishing)
-            || (request.phase == RequestPhase::Snapshot && request.boundary_capture.is_none())
-        {
-            return Err(
-                "grammar constraint mode requires a live request with no pending GPU work".into(),
-            );
-        }
+        self.ensure_grammar_mode_mutable(
+            handle,
+            false,
+            "grammar constraint mode requires a live request with no pending GPU work",
+        )?;
         self.request_mut(handle)?.grammar_constrained = constrained;
         Ok(())
     }
 
-    /// Pauses a request with pending GPU work from receiving additional steps while its
-    /// in-flight frame drains for a checkpoint-preserving park.
-    pub fn pause_for_park(&mut self, handle: RequestHandle) -> Result<()> {
-        let request = self.request(handle)?;
-        if request.pending == 0
-            || matches!(request.phase, RequestPhase::Inbound | RequestPhase::Finishing)
-        {
-            return Err("pausing for park requires an active request with pending GPU work".into());
-        }
-        self.request_mut(handle)?.paused_for_park = true;
+    /// Selects whether a grammar-constrained request uses asynchronous mid-graph delivery.
+    pub fn set_grammar_async(
+        &mut self,
+        handle: RequestHandle,
+        async_enabled: bool,
+    ) -> Result<()> {
+        self.ensure_grammar_mode_mutable(
+            handle,
+            true,
+            "grammar delivery mode requires a live request with no pending GPU work",
+        )?;
+        self.request_mut(handle)?.async_grammar = async_enabled;
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_async_grammar_graphs_for_test(
+        &mut self,
+        graphs: Vec<(GraphKind, usize, usize, usize, usize, usize)>,
+    ) {
+        self.capabilities.async_grammar_graphs = graphs;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn requires_sync_grammar_for_test(
+        &self,
+        handle: RequestHandle,
+        geometry: (GraphKind, usize, usize, usize, usize, usize),
+    ) -> Result<bool> {
+        Ok(self.requires_sync_grammar(self.request(handle)?, geometry))
     }
 
     /// Transitions a live request with no pending GPU work to terminal checkpoint publication
@@ -4868,7 +4956,6 @@ impl RequestScheduler {
         let phase = request.phase;
         let has_boundary = request.boundary_capture.is_some();
         let has_terminal = request.terminal_snapshot.is_some();
-        self.request_mut(handle)?.paused_for_park = false;
         match phase {
             RequestPhase::Finishing => Ok(()),
             RequestPhase::Snapshot if has_boundary => {
@@ -5112,6 +5199,7 @@ mod tail_balance_tests {
             vision: VisionCapabilities::disabled(),
             draft_pages_per_request: 0,
             completion_inputs: Vec::new(),
+            async_grammar_graphs: Vec::new(),
             speculative_allocations: Vec::new(),
             state_rows_per_request: None,
             core_parameters: Vec::new(),
@@ -5136,6 +5224,7 @@ mod tail_balance_tests {
             input_bindings: Vec::new(),
             tuned_bindings: Vec::new(),
             output_bindings: Vec::new(),
+            grammar_delivery: false,
         };
         let mut graphs = vec![
             mk_graph("init_b1".into(), GraphKind::Init, 1, 100_000),
@@ -5650,6 +5739,7 @@ mod tail_balance_tests {
                     input_bindings: vec![],
                     tuned_bindings: vec![],
                     output_bindings: Vec::new(),
+                    grammar_delivery: false,
                 })
                 .chain([
                     GraphDescriptor {
@@ -5667,6 +5757,7 @@ mod tail_balance_tests {
                         input_bindings: vec![],
                         tuned_bindings: vec![],
                         output_bindings: Vec::new(),
+                        grammar_delivery: false,
                     },
                     GraphDescriptor {
                         name: "decode".into(),
@@ -5683,6 +5774,7 @@ mod tail_balance_tests {
                         input_bindings: vec![],
                         tuned_bindings: vec![],
                         output_bindings: Vec::new(),
+                        grammar_delivery: false,
                     },
                 ])
                 .collect::<Vec<_>>(),

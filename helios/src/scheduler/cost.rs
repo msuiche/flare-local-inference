@@ -35,7 +35,7 @@ pub(super) fn gpu_sample_ns(timing: ExecutionTiming) -> Option<u64> {
         .flatten()
         .max()
         .filter(|n| *n > 0)
-        .map(|raw| raw.saturating_sub(timing.readiness.map_or(0, |intervals| intervals.wait_ns())))
+        .map(|raw| raw.saturating_sub(timing.readiness_wait_ns()))
         .filter(|&s| s > 0)
 }
 
@@ -2552,6 +2552,7 @@ mod tests {
             input_bindings: vec![],
             tuned_bindings: vec![],
             output_bindings: Vec::new(),
+            grammar_delivery: false,
         };
         let prefill_graph = |name: &str, tokens| GraphDescriptor {
             name: name.into(),
@@ -2568,6 +2569,7 @@ mod tests {
             input_bindings: vec![],
             tuned_bindings: vec![],
             output_bindings: Vec::new(),
+            grammar_delivery: false,
         };
         let graphs = vec![
             spec_graph("s_w2", 1, 2),
@@ -2670,6 +2672,7 @@ mod tests {
             input_bindings: vec![],
             tuned_bindings: vec![],
             output_bindings: Vec::new(),
+            grammar_delivery: false,
         };
         let graphs = vec![make("w2", 1, 2), make("w4", 3, 4)];
         let step = |drafts, width, pos| ScheduledStep {
@@ -2744,6 +2747,7 @@ mod tests {
             input_bindings: vec![],
             tuned_bindings: vec![],
             output_bindings: Vec::new(),
+            grammar_delivery: false,
         };
         let graphs = vec![make("w2", 1, 2), make("w6", 5, 6)];
         let mut costs = ActionCosts::prepared(&graphs, 8).unwrap();
@@ -2816,7 +2820,7 @@ mod tests {
 
     #[test]
     fn unmeasured_packed_sibling_does_not_zero_measured_round_duration() {
-        let make = |name: &str, drafts, width, packed| GraphDescriptor { output_bindings: vec![],
+        let make = |name: &str, drafts, width, packed| GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             name: name.into(),
             kind: GraphKind::Speculative,
             sampling_mode: SamplingMode::General,
@@ -2866,7 +2870,7 @@ mod tests {
     fn snapshot_fixture(batches: &[usize]) -> ActionCosts {
         let graphs: Vec<_> = batches
             .iter()
-            .map(|&batch| GraphDescriptor { output_bindings: vec![],
+            .map(|&batch| GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
                 name: format!("snapshot-b{batch}"),
                 kind: GraphKind::Snapshot,
                 sampling_mode: SamplingMode::General,
@@ -2944,7 +2948,7 @@ mod tests {
         gpu_ns[0] = Some(550_000);
         costs.observe(
             &step_b1,
-            ExecutionTiming { gpu_ns, wall_ns: 550_000, queued: false, readiness: None },
+            ExecutionTiming { gpu_ns, wall_ns: 550_000, queued: false, readiness: None, grammar_wait_ns: None },
         );
         assert_eq!(
             costs.measured_duration(GraphKind::Snapshot, 1),
@@ -2957,7 +2961,7 @@ mod tests {
         use crate::execution::ExecutionTiming;
         use crate::scheduler::{RequestHandle, ScheduledLane};
 
-        let make_prefill = |name: &str, cap: usize| GraphDescriptor { output_bindings: vec![],
+        let make_prefill = |name: &str, cap: usize| GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             name: name.into(),
             kind: GraphKind::Prefill,
             sampling_mode: SamplingMode::General,
@@ -2994,6 +2998,7 @@ mod tests {
                 wall_ns: ns,
                 queued: false,
                 readiness: None,
+                grammar_wait_ns: None,
             }
         };
 
@@ -3062,7 +3067,7 @@ mod tests {
         use crate::execution::ExecutionTiming;
         use crate::scheduler::{RequestHandle, ScheduledLane};
 
-        let make_prefill = |name: &str, cap: usize| GraphDescriptor { output_bindings: vec![],
+        let make_prefill = |name: &str, cap: usize| GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             name: name.into(),
             kind: GraphKind::Prefill,
             sampling_mode: SamplingMode::General,
@@ -3099,6 +3104,7 @@ mod tests {
                 wall_ns: ns,
                 queued: false,
                 readiness: None,
+                grammar_wait_ns: None,
             }
         };
 
@@ -3146,6 +3152,7 @@ mod tests {
 
     fn make_test_graph(name: &str, kind: GraphKind, batch: usize, cap: usize) -> GraphDescriptor {
         GraphDescriptor { output_bindings: vec![],
+            grammar_delivery: false,
             name: name.into(),
             kind,
             sampling_mode: SamplingMode::General,
@@ -3184,7 +3191,7 @@ mod tests {
     fn make_test_timing(ns: u64) -> crate::execution::ExecutionTiming {
         let mut gpu_ns = [None; 16];
         gpu_ns[0] = Some(ns);
-        crate::execution::ExecutionTiming { gpu_ns, wall_ns: ns, queued: false, readiness: None }
+        crate::execution::ExecutionTiming { gpu_ns, wall_ns: ns, queued: false, readiness: None, grammar_wait_ns: None }
     }
 
     #[test]
@@ -3412,7 +3419,7 @@ mod tests {
     fn mixed_cost_model_tracks_zero_fill_partial_fill_deep_context_and_peer_slope() {
         use crate::scheduler::{MixedStep, RequestHandle, ScheduledLane};
 
-        let make_mixed = |name: &str, batch: usize, width: usize, prefill: usize| GraphDescriptor { output_bindings: vec![],
+        let make_mixed = |name: &str, batch: usize, width: usize, prefill: usize| GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             name: name.into(),
             kind: GraphKind::Mixed,
             sampling_mode: SamplingMode::General,
@@ -3909,6 +3916,7 @@ mod tests {
                 wall_ns: ns,
                 queued: false,
                 readiness: None,
+                grammar_wait_ns: None,
             }
         };
 
@@ -3954,6 +3962,7 @@ mod tests {
             input_bindings: vec![],
             tuned_bindings: vec![],
             output_bindings: vec![],
+            grammar_delivery: false,
         };
         let graphs = vec![make("w2", 1, 2), make("w4", 3, 4)];
         let step = |drafts, width, pos| ScheduledStep {
@@ -4042,6 +4051,7 @@ mod tests {
             input_bindings: vec![],
             tuned_bindings: vec![],
             output_bindings: vec![],
+            grammar_delivery: false,
         };
         let graphs = vec![make("w2", 1, 2), make("w4", 3, 4)];
         let step = |drafts, width, pos| ScheduledStep {
@@ -4387,6 +4397,7 @@ mod tests {
             input_bindings: vec![],
             tuned_bindings: vec![],
             output_bindings: vec![],
+            grammar_delivery: false,
         };
         let graphs = vec![make("w2", 1, 2), make("w4", 3, 4)];
         let step = |drafts, width, pos| ScheduledStep {
@@ -4513,6 +4524,7 @@ mod tests {
             input_bindings: vec![],
             tuned_bindings: vec![],
             output_bindings: vec![],
+            grammar_delivery: false,
         };
         let graphs = vec![make("w2", 1, 2), make("w4", 3, 4), make("w6", 5, 6)];
         let step = |drafts, width, pos| ScheduledStep {

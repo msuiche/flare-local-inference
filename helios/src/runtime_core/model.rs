@@ -221,6 +221,22 @@ fn validate_persistent_worker_topology(
     Ok(())
 }
 
+fn validate_grammar_delivery_topology(
+    cores: &[Core],
+    cluster: Option<&ClusterRank>,
+) -> Result<()> {
+    let has_grammar_delivery = cores.iter().any(|core| {
+        core.execution
+            .as_ref()
+            .is_some_and(|execution| execution.grammar_delivery.is_some())
+    });
+    if has_grammar_delivery && (cores.len() > 1 || cluster.is_some()) {
+        return Err(invalid(
+            "grammar_delivery is only supported on single-rank cores",
+        ));
+    }
+    Ok(())
+}
 /// Returns true only when every distinct pair of local GPUs has pairwise NVLink P2P access.
 /// Falls back to `false` (treat as PCIe) when fewer than two ranks are local or NVML cannot
 /// confirm NVLink connectivity.
@@ -602,6 +618,7 @@ impl LoadCatalog {
             Files::validate(&files, core)?;
         }
         validate_persistent_worker_topology(&cores, cluster.as_ref())?;
+        validate_grammar_delivery_topology(&cores, cluster.as_ref())?;
         let roce = transports
             .into_iter()
             .zip(&cores)
@@ -3036,17 +3053,19 @@ fn resolve_wake_tuning_graphs(
 }
 
 /// Three-phase cross-rank teardown barrier:
-/// 1. Drain every rank (stop workers/transfers without short-circuiting and synchronize contexts)
-///    before any rank unmaps peer-accessible `Memory::Device` or `Memory::MappedHost` allocations.
-/// 2. Join Engram threads and reset host offload while `MappedHost` mailboxes and CUDA contexts
-///    remain live, then destroy graphs, modules, and allocations across every rank.
+/// 1. Drain every rank (cancel grammar delivery, stop workers/transfers without short-circuiting,
+///    and synchronize contexts) before any rank unmaps peer-accessible `Memory::Device` or
+///    `Memory::MappedHost` allocations.
+/// 2. Join grammar-delivery and Engram threads and reset host offload while `MappedHost` mailboxes
+///    and CUDA contexts remain live, then destroy graphs, modules, and allocations across every
+///    rank.
 /// 3. Release green contexts, shared VA reservations, and CUDA contexts (rank zero last).
 ///
 /// Returns `false` without executing later phases if any rank fails to confirm drain.
 fn teardown_model_ranks<R>(
     ranks: &mut Vec<R>,
     mut drain_rank: impl FnMut(&mut R) -> bool,
-    release_host_subsystems: impl FnOnce(),
+    release_host_subsystems: impl FnOnce(&mut [R]),
     mut destroy_rank: impl FnMut(&mut R) -> bool,
     mut release_rank_context: impl FnMut(R),
 ) -> bool {
@@ -3058,7 +3077,7 @@ fn teardown_model_ranks<R>(
     if !all_drained {
         return false;
     }
-    release_host_subsystems();
+    release_host_subsystems(ranks.as_mut_slice());
     let mut all_destroyed = true;
     for rank in ranks.iter_mut().rev() {
         let destroyed = destroy_rank(rank);
@@ -3080,9 +3099,13 @@ impl Drop for NativeModel {
         let completed = teardown_model_ranks(
             &mut self.ranks,
             NativeResources::drain_execution_context,
-            || {
-                // Join background Engram reader threads and tear down host prefix offload while
-                // `MappedHost` mailboxes and CUDA contexts remain live on every rank.
+            |ranks| {
+                // Join background grammar-delivery and Engram reader threads and tear down host
+                // prefix offload while `MappedHost` mailboxes and CUDA contexts remain live on
+                // every rank.
+                for rank in ranks.iter_mut().rev() {
+                    rank.release_grammar_delivery();
+                }
                 engram.clear();
                 offload.reset();
             },
@@ -3474,7 +3497,12 @@ mod tests {
                 events.borrow_mut().push(format!("drain-{rank}"));
                 true
             },
-            || events.borrow_mut().push("host-subsystems".into()),
+            |ranks| {
+                for rank in ranks.iter().rev() {
+                    events.borrow_mut().push(format!("release-grammar-{rank}"));
+                }
+                events.borrow_mut().push("host-subsystems".into());
+            },
             |rank| {
                 events.borrow_mut().push(format!("destroy-{rank}"));
                 true
@@ -3490,6 +3518,10 @@ mod tests {
                 "drain-2",
                 "drain-1",
                 "drain-0",
+                "release-grammar-3",
+                "release-grammar-2",
+                "release-grammar-1",
+                "release-grammar-0",
                 "host-subsystems",
                 "destroy-3",
                 "destroy-2",
@@ -3513,7 +3545,7 @@ mod tests {
                 events.borrow_mut().push(format!("drain-{rank}"));
                 *rank != 2
             },
-            || events.borrow_mut().push("host-subsystems".into()),
+            |_| events.borrow_mut().push("host-subsystems".into()),
             |rank| {
                 events.borrow_mut().push(format!("destroy-{rank}"));
                 true
@@ -4768,5 +4800,77 @@ mod identity_tests {
         assert!(resolve_wake_tuning_graphs(&oob, &names, &executables, &allocations).is_empty());
 
         assert!(resolve_wake_tuning_graphs(&exec, &names, &executables[..1], &allocations).is_empty());
+    }
+
+    #[test]
+    fn grammar_delivery_topology_rejects_multi_rank_topologies() {
+        let make_core = |gd: Option<protobuf::wire::GrammarDelivery>| Core {
+            resources: std::collections::HashMap::new(),
+            events: vec![],
+            architecture: [12, 0],
+            allocations: vec![],
+            modules: vec![],
+            functions: vec![],
+            graphs: vec![],
+            reservations: vec![],
+            execution: Some(protobuf::wire::Execution {
+                grammar_delivery: gd,
+                ..Default::default()
+            }),
+            context: super::super::format::Context::default(),
+            strided_initializers: vec![],
+            external_extents: vec![],
+        };
+        let replicated_gd = protobuf::wire::GrammarDelivery {
+            mailbox_buffer: "mb".into(),
+            row_mask_index_buffer: "rmi".into(),
+            masks_buffer: "masks".into(),
+            ready_event: "ev".into(),
+            max_packed_rows: 8,
+            mask_words: 4,
+            commit_token_capacity: 8,
+            readiness_interval: None,
+        };
+
+        // Single-rank cores accept grammar_delivery.
+        validate_grammar_delivery_topology(&[make_core(Some(replicated_gd.clone()))], None)
+            .unwrap();
+
+        // Multi-rank cores without grammar_delivery continue to succeed.
+        validate_grammar_delivery_topology(&[make_core(None), make_core(None)], None).unwrap();
+
+        // Single-host multi-GPU TP rejects grammar_delivery on rank 0 or peer ranks.
+        assert!(validate_grammar_delivery_topology(
+            &[make_core(Some(replicated_gd.clone())), make_core(None)],
+            None,
+        )
+        .is_err());
+        assert!(validate_grammar_delivery_topology(
+            &[make_core(None), make_core(Some(replicated_gd.clone()))],
+            None,
+        )
+        .is_err());
+
+        // Multi-host cluster rejects grammar_delivery on every rank.
+        let rank0 = ClusterRank {
+            world: 2,
+            rank: 0,
+            export_id: "cluster-export".into(),
+        };
+        let rank1 = ClusterRank {
+            world: 2,
+            rank: 1,
+            export_id: "cluster-export".into(),
+        };
+        validate_grammar_delivery_topology(&[make_core(None)], Some(&rank0)).unwrap();
+        assert!(validate_grammar_delivery_topology(
+            &[make_core(Some(replicated_gd.clone()))],
+            Some(&rank0),
+        )
+        .is_err());
+        assert!(
+            validate_grammar_delivery_topology(&[make_core(Some(replicated_gd))], Some(&rank1))
+                .is_err()
+        );
     }
 }

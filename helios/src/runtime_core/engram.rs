@@ -777,6 +777,7 @@ mod tests {
             graphs: vec![],
             reservations: vec![],
             execution: Some(wire::Execution {
+                grammar_delivery: None,
                 abi_version: 1,
                 completion_token_capacity: 8,
                 max_active: 1,
@@ -1040,6 +1041,7 @@ mod tests {
                 graphs: vec![],
                 reservations: vec![],
                 execution: Some(wire::Execution {
+                    grammar_delivery: None,
                     abi_version: 1,
                     completion_token_capacity: 8,
                     max_active: 1,

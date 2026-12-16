@@ -892,6 +892,47 @@ fn socket_parallel_execution_rejects_persistent_workers() {
 }
 
 #[test]
+fn socket_parallel_execution_rejects_grammar_delivery() {
+    let mut manifest = crate::execution::tests::manifest();
+    let controller = crate::grammar_delivery::Controller::new_for_test(
+        crate::grammar_delivery::Descriptor {
+            mailbox_buffer: "grammar_proposal_mailbox".into(),
+            row_mask_index_buffer: "grammar_row_mask_index".into(),
+            masks_buffer: "grammar_masks".into(),
+            ready_event: "grammar_ready".into(),
+            max_packed_rows: 8,
+            mask_words: 4,
+            commit_token_capacity: 16,
+            readiness_interval: None,
+        },
+        manifest.request_capacity(),
+        manifest.completion_token_capacity,
+    )
+    .unwrap();
+    manifest.grammar_delivery = Some(crate::grammar_delivery::Binding {
+        controller,
+        event: 0x1234,
+    });
+    let (root_stream, peer_stream) = crate::execution::rank_stream::test_pair().unwrap();
+    let root_err = unsafe { TensorParallelExecutor::new(manifest.clone(), vec![root_stream]) }
+        .err()
+        .expect("TensorParallelExecutor::new must reject grammar_delivery");
+    assert!(
+        root_err.to_string().contains("single-rank"),
+        "unexpected error: {root_err}"
+    );
+    let shutdown = unsafe { serve_rank(manifest, peer_stream, 1, 2) };
+    assert!(shutdown.drained);
+    let peer_err = shutdown
+        .error
+        .expect("serve_rank must reject grammar_delivery");
+    assert!(
+        peer_err.to_string().contains("single-rank"),
+        "unexpected error: {peer_err}"
+    );
+}
+
+#[test]
 fn socket_parallel_execution_budgets_output_digest_trailer_and_allows_large_all_rank_outputs() {
     let mut manifest = crate::execution::tests::manifest();
     // Each all-rank output carries only a 40-byte (nbytes, blake2b-256) digest on COMPLETE,

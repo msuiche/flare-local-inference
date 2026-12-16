@@ -43,7 +43,10 @@ CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 18),
            "RECLAIMED_PAGE_MASKING_EDGE ", 10),
           ("DiffusionLifecycle",
            "scheduler::diffusion::lifecycle_tests::diffusion_scheduler_matches_lifecycle_model",
-           "DIFFUSION_LIFECYCLE_EDGE ", 37)]
+           "DIFFUSION_LIFECYCLE_EDGE ", 37),
+          ("GrammarDelivery",
+           "grammar_delivery::lifecycle_tests::grammar_delivery_matches_tla_model",
+           "GRAMMAR_DELIVERY_EDGE ", 20)]
 MODELS = [check[0] for check in CHECKS] + ["RankDispatch"]
 
 OBSERVED_BRIDGES = {
@@ -605,6 +608,21 @@ def main():
                  "    /\\ dst \\in (Bits(before.freeMask) \\cap HostPages)",
                  "    /\\ dst \\in Bits(before.freeMask)",
                  "MigrationAndRestoreConsistency"),
+                ("GrammarDelivery",
+                 "    /\\ before.frameStage[p] = StageQueued\n"
+                 "    /\\ EarlierFrameFinished(before, p)\n"
+                 "    /\\ after = [before EXCEPT !.mailboxSeq = before.frameSeq[p],",
+                 "    /\\ before.frameStage[p] = StageQueued\n"
+                 "    /\\ after = [before EXCEPT !.mailboxSeq = before.frameSeq[p],",
+                 "MailboxNoOverwriteWhileRead"),
+                ("GrammarDelivery",
+                 "    /\\ before.slotRegistered[s]\n"
+                 "    /\\ seq <= before.completed\n"
+                 "    /\\ after = IF ~before.slotError[s] /\\ seq > before.slotAppliedSeq[s]",
+                 "    /\\ before.slotRegistered[s]\n"
+                 "    /\\ seq <= before.submitted\n"
+                 "    /\\ after = IF ~before.slotError[s] /\\ seq > before.slotAppliedSeq[s]",
+                 "CommitSeqMonotonic"),
                 ("CacheOwnership", "!.nodes[child][6] = Max(U(before, child), Max(U(before, n), R(before, n)))]",
                  "!.nodes[child][6] = U(before, child)]", "InheritedLastUse"),
                 ("Speculation", "Advance(st, ceiling) == Min(ceiling, Geometry(st)[7])",
@@ -741,17 +759,11 @@ def main():
                 ("unconfirmed drain", "if !shutdown.drained {", "if false {",
                  "unconfirmed drain accepted resource release"),
                 ("grammar toggle with pending work",
-                 "        if request.pending != 0\n"
-                 "            || matches!(request.phase, RequestPhase::Inbound | RequestPhase::Finishing)\n"
-                 "            || (request.phase == RequestPhase::Snapshot && request.boundary_capture.is_none())",
-                 "        if matches!(request.phase, RequestPhase::Inbound | RequestPhase::Finishing)\n"
-                 "            || (request.phase == RequestPhase::Snapshot && request.boundary_capture.is_none())",
+                 "        if request.pending != 0 || phase_blocked {\n"
+                 "            return Err(message.into());",
+                 "        if phase_blocked {\n"
+                 "            return Err(message.into());",
                  "set_grammar_constrained accepted a request with pending GPU work"),
-                ("pause_for_park without pending work",
-                 "        if request.pending == 0\n"
-                 "            || matches!(request.phase, RequestPhase::Inbound | RequestPhase::Finishing)",
-                 "        if matches!(request.phase, RequestPhase::Inbound | RequestPhase::Finishing)",
-                 "pause_for_park accepted a request with no pending work"),
                 ("finish_for_park with pending work",
                  "        if request.pending != 0 || request.phase == RequestPhase::Inbound {",
                  "        if request.phase == RequestPhase::Inbound {",
@@ -761,25 +773,6 @@ def main():
                  ".is_some_and(|_step| !sub.blocks_following)",
                  "prefill tail must require empty queue behind in-flight Decode"),
             ])
-            check_mutations(cargo, ROOT / "helios/src/scheduler/policy.rs", TEST, [
-                ("paused_for_park scheduling bypass",
-                 "        if request.paused_for_park\n            || request.window_snapshot_ready",
-                 "        if request.window_snapshot_ready",
-                 "paused_for_park request was scheduled into a new plan"),
-            ])
-            check_mutations(
-                cargo,
-                ROOT / "helios/src/server/runtime.rs",
-                "server::runtime::phase_tests::preemption_coincident_with_grammar_transition_preserves_grammar_mode_and_reasoning_budget",
-                [
-                    ("preemption clobbers pending_grammar_park",
-                     "                    && !live.paused_for_park()\n"
-                     "                    && let Some(park) = request.pending_grammar_park.take()",
-                     "                    && false\n"
-                     "                    && let Some(park) = request.pending_grammar_park.take()",
-                     "publish must apply pending_grammar_park before park_if_preempted"),
-                ],
-            )
             check_mutations(
                 cargo,
                 ROOT / "helios/src/offload/copy_gate.rs",
@@ -1247,7 +1240,7 @@ def main():
                         "                        || live.preempted()\n"
                         "                        || matches!(live.phase, RequestPhase::Finishing);",
                         "                    let skip_clear = false;",
-                        "preempted one-shot mask request must not schedule a grammar park",
+                        "preempted one-shot mask request must not schedule a one-shot park",
                     ),
                 ],
             )

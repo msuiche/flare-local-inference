@@ -1356,9 +1356,10 @@ impl RequestScheduler {
     }
 
     pub(super) fn eligible(&self, request: &LiveRequest) -> bool {
-        if request.paused_for_park
-            || request.window_snapshot_ready
-            || self.request_kind(request).is_none()
+        let Some(kind) = self.request_kind(request) else {
+            return false;
+        };
+        if request.window_snapshot_ready
             || (request.phase == RequestPhase::Vision && !request.conditioned_inputs_ready)
         {
             return false;
@@ -1371,7 +1372,8 @@ impl RequestScheduler {
                     && request.scheduled_consumed < request.prefill_limit() as u64
                     && request.scheduled_consumed < request.prompt_tokens as u64))
                 && request.pending < 2
-                && !request.grammar_constrained)
+                && (!request.grammar_constrained
+                    || self.has_async_grammar_graph(request, kind, 1)))
         {
             return false;
         }
@@ -2105,6 +2107,9 @@ impl RequestScheduler {
             let Some(predictor) = self.costs.mixed_entry(batch, width, prefill) else {
                 continue;
             };
+            if !self.mixed_allows_request(r, batch, width, prefill) {
+                continue;
+            }
             if r.consumed_tokens < r.prompt_tokens as u64
                 && !r.prompt_logprobs
                 && !r.deferred_prefill
@@ -2351,6 +2356,9 @@ impl RequestScheduler {
                     let Some(request) = entry.request.as_ref() else {
                         continue;
                     };
+                    if !self.mixed_allows_request(request, batch, width, prefill) {
+                        continue;
+                    }
                     let offered = mask & (1 << slot) != 0;
                     if offered && terminal_cleanup(request) {
                         continue;
@@ -2400,6 +2408,9 @@ impl RequestScheduler {
                         if offered && terminal_cleanup(request) {
                             finishing[f] = (slot, values[slot].finish(first_ms, total_ms));
                             f += 1;
+                            continue;
+                        }
+                        if !self.mixed_allows_request(request, batch, width, prefill) {
                             continue;
                         }
                         let promoted_kind = offered
@@ -2526,7 +2537,8 @@ impl RequestScheduler {
                     .flatten();
                 let accepts = |k: GraphKind| {
                     if mixed {
-                        (k == GraphKind::Prefill && !request.deferred_prefill) || k == decode
+                        self.mixed_allows_request(request, batch, width, prefill)
+                            && ((k == GraphKind::Prefill && !request.deferred_prefill) || k == decode)
                     } else {
                         k == following
                     }
@@ -3557,7 +3569,10 @@ impl RequestScheduler {
             self.costs.duration_key(key).is_none_or(|ns| ns == 0)
         } || !kind.pipelines()
             || bits(selected).any(|slot| {
-                self.slots[slot].request.as_ref().unwrap().grammar_constrained
+                self.requires_sync_grammar(
+                    self.slots[slot].request.as_ref().unwrap(),
+                    (kind, batch, drafts, capacity, packed, 0),
+                )
             });
         let (selected, rate) = self
             .continuation_candidate(
@@ -3835,7 +3850,9 @@ impl RequestScheduler {
             let mut prefill_slots = [(0usize, 0usize, 0u64); REQUEST_LANES];
             let mut prefill_count = 0usize;
             for (slot, entry) in self.slots.iter().enumerate() {
-                let Some(r) = entry.request.as_ref().filter(|r| self.eligible(r)) else {
+                let Some(r) = entry.request.as_ref().filter(|r| {
+                    self.eligible(r) && self.mixed_allows_request(r, batch, width, prefill)
+                }) else {
                     continue;
                 };
                 match self.request_kind(r) {
@@ -3853,6 +3870,7 @@ impl RequestScheduler {
                                     && w == width
                                     && smaller < prefill
                                     && self.prefill_work(r, smaller) == work
+                                    && self.mixed_allows_request(r, b, w, smaller)
                             })
                         {
                             continue;
@@ -3894,10 +3912,20 @@ impl RequestScheduler {
                 (mask, expected)
             };
             let skip_unmeasured_decode = decode_ns == 0
-                && self
-                    .mixed_catalog
-                    .iter()
-                    .any(|&(b, w, smaller)| b == batch && w == width && smaller < prefill);
+                && decoder_count > 0
+                && self.mixed_catalog.iter().any(|&(b, w, smaller)| {
+                    b == batch
+                        && w == width
+                        && smaller < prefill
+                        && decoder_slots[..decoder_count].iter().all(|&slot| {
+                            self.mixed_allows_request(
+                                self.slots[slot].request.as_ref().unwrap(),
+                                b,
+                                w,
+                                smaller,
+                            )
+                        })
+                });
             if prompt_slot.is_none() && !skip_unmeasured_decode {
                 let (decode_mask, decode_expected) = score_decoders(decode_ns, batch);
                 if decode_mask != 0 {
@@ -4616,7 +4644,17 @@ impl RequestScheduler {
             let catalog = self.mixed_catalog.iter()
                 .filter(|&&(batch, width, _)| batch == candidate.batch && width == candidate.capacity)
                 .map(|&(_, _, prefill)| prefill)
-                .filter(|&prefill| max_prefill_capacity.is_none_or(|cap| prefill <= cap));
+                .filter(|&prefill| {
+                    max_prefill_capacity.is_none_or(|cap| prefill <= cap)
+                        && bits(candidate.mask).all(|slot| {
+                            self.mixed_allows_request(
+                                self.slots[slot].request.as_ref().unwrap(),
+                                candidate.batch,
+                                candidate.capacity,
+                                prefill,
+                            )
+                        })
+                });
             let max_prefill = if age_price > 0.0 {
                 candidate.prefill_capacity.min(catalog.clone().max()?)
             } else {

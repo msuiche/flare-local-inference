@@ -3194,6 +3194,7 @@ mod tests {
             }
             let handle = manifest.graphs.len() + 1;
             manifest.graphs.push(GraphDescriptor {
+                grammar_delivery: false,
                 name: name.into(),
                 kind,
                 sampling_mode: SamplingMode::General,
@@ -3736,6 +3737,7 @@ mod tests {
                     wall_ns: dur_ns,
                     queued: false,
                     readiness: None,
+                    grammar_wait_ns: None,
                 },
             }))
         }
@@ -3810,7 +3812,6 @@ mod tests {
             stop_sequences: Vec::new(),
             stop_strings: Vec::new(),
             grammar: None,
-            grammar_reasoning: None,
             tml_guard: None,
             ignore_eos: false,
             cache_salt: None,
@@ -4374,6 +4375,7 @@ mod tests {
             });
         }
         manifest.graphs.push(GraphDescriptor {
+            grammar_delivery: false,
             name: "vision_64".into(),
             kind: GraphKind::Vision,
             sampling_mode: SamplingMode::General,
@@ -4982,6 +4984,7 @@ mod tests {
             });
         }
         manifest.graphs.push(GraphDescriptor {
+            grammar_delivery: false,
             name: "vision_64".into(),
             kind: GraphKind::Vision,
             sampling_mode: SamplingMode::General,
@@ -5036,6 +5039,7 @@ mod tests {
         let decode_32x16_ibs = manifest.graphs[decode_template_idx].input_bindings.clone();
         let decode_32x16_inputs = config.contract.graphs[decode_template_idx].inputs.clone();
         manifest.graphs.push(GraphDescriptor {
+            grammar_delivery: false,
             name: "diffusion_decode_32x16".into(),
             kind: GraphKind::DiffusionDecode,
             sampling_mode: SamplingMode::General,

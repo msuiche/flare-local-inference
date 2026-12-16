@@ -183,6 +183,11 @@ pub(super) fn prepare_inference_cached(
     input_store: Option<&flare_selene::input::InputStore>,
 ) -> Result<PreparedInference> {
     compile_strict_validators(compiler, request)?;
+    for tool in &request.tools {
+        if let Some(tool_grammar) = &tool.grammar {
+            compiler.compile_text(&tool_grammar.syntax, &tool_grammar.source)?;
+        }
+    }
     prepare_validated_inference(frontend, processor, compiler, config, request, index, count_only, input_store)
 }
 
@@ -349,31 +354,60 @@ fn prepare_inference_inner(
             compiler.delimiters(),
         )?)
     };
+    let tool_syntax = config
+        .contract
+        .frontend
+        .tools
+        .as_ref()
+        .map(|t| (t.kind, t.wrapping_newlines as usize, t.tag_separator.clone()));
+    let selected_tool = |tool: &super::inference::Tool| match &request.tool_choice {
+        ToolChoice::Named(name) => tool.native_name() == *name,
+        _ => true,
+    };
+    let has_active_strict_tool = request.tool_choice != ToolChoice::None
+        && request
+            .tools
+            .iter()
+            .any(|tool| tool.strict && selected_tool(tool));
+    let has_compilable_custom_grammar = request.tool_choice != ToolChoice::None
+        && tool_syntax.as_ref().is_some_and(|(kind, _, _)| {
+            request.tools.iter().any(|tool| {
+                selected_tool(tool)
+                    && tool.grammar.as_ref().is_some_and(|g| {
+                        crate::grammar::strict::compiles_custom_tool_grammar(*kind, &g.syntax)
+                    })
+            })
+        });
     let active_tools: Vec<crate::grammar::strict::StrictToolSpec> =
-        if request.tool_choice != ToolChoice::None && request.tools.iter().any(|t| t.strict) {
+        if has_active_strict_tool || has_compilable_custom_grammar {
             request
                 .tools
                 .iter()
-                .filter(|tool| match &request.tool_choice {
-                    ToolChoice::Named(name) => tool.native_name() == *name,
-                    _ => true,
-                })
+                .filter(|tool| selected_tool(tool))
                 .map(|tool| crate::grammar::strict::StrictToolSpec {
                     name: tool.native_name(),
-                    strict_schema: tool.strict.then_some(&tool.parameters),
+                    constraint: if tool.strict {
+                        crate::grammar::strict::ToolConstraint::StrictSchema(&tool.parameters)
+                    } else if let Some(grammar) = &tool.grammar {
+                        crate::grammar::strict::ToolConstraint::CustomGrammar {
+                            syntax: &grammar.syntax,
+                            source: &grammar.source,
+                        }
+                    } else {
+                        crate::grammar::strict::ToolConstraint::Free
+                    },
                 })
                 .collect()
         } else {
             Vec::new()
         };
-    let has_active_strict_tool = active_tools.iter().any(|t| t.strict_schema.is_some());
-    if has_active_strict_tool && raw.is_some() {
+    if !active_tools.is_empty() && raw.is_some() {
         return Err("strict function tools are not supported on raw Completions".into());
     }
     let envelope = output
         .as_ref()
         .and_then(crate::output::OutputPipeline::grammar_envelope);
-    let grammar = if has_active_strict_tool {
+    let grammar = if !active_tools.is_empty() {
         use crate::grammar::strict::{AnswerConstraint, ToolGrammarPlan};
         let answer_constraint = opts.constraint.as_ref().map(|c| match c {
             Constraint::JsonObject => AnswerConstraint::JsonObject,
@@ -389,12 +423,7 @@ fn prepare_inference_inner(
         });
         let plan = ToolGrammarPlan {
             tools: active_tools,
-            syntax: config
-                .contract
-                .frontend
-                .tools
-                .as_ref()
-                .map(|t| (t.kind, t.wrapping_newlines as usize, t.tag_separator.clone())),
+            syntax: tool_syntax,
             dsml_token,
             allow_undeclared: request.tool_choice == ToolChoice::Auto,
             require_call: matches!(
@@ -530,25 +559,6 @@ fn prepare_inference_inner(
     if ignore_eos && grammar.is_some() {
         return Err("structured output cannot ignore end-of-sequence tokens".into());
     }
-    let grammar_reasoning = grammar
-        .is_some()
-        .then(|| {
-            output
-                .as_ref()
-                .filter(|out| {
-                    out.content.start == crate::output::tagged::OutputStart::Reasoning
-                        || envelope.as_ref().is_some_and(|env| {
-                            env.recipient.is_some()
-                                && matches!(
-                                    out.content.start,
-                                    crate::output::tagged::OutputStart::RecipientHeader
-                                        | crate::output::tagged::OutputStart::RecipientFrame
-                                )
-                        })
-                })
-                .cloned()
-        })
-        .flatten();
     let tml_guard = if grammar.is_none() && raw.is_none() {
         output
             .as_ref()
@@ -597,7 +607,6 @@ fn prepare_inference_inner(
             stop_sequences,
             stop_strings,
             grammar,
-            grammar_reasoning,
             tml_guard,
             ignore_eos,
             cache_salt: opts.cache_salt.clone(),

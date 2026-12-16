@@ -611,6 +611,7 @@ fn scheduler_with_geometry(active: usize, pages: u32, snapshots: u32, page_token
             },
             draft_pages_per_request: 1,
             completion_inputs: vec![],
+            async_grammar_graphs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request: None,
             core_parameters: vec![],
@@ -666,7 +667,7 @@ fn duration_graphs_for_batches(active: usize, batches: &[usize]) -> Vec<crate::e
             GraphKind::Speculative,
         ] {
             for tokens in 1..=if kind == GraphKind::Speculative { 8 } else { 1 } {
-                graphs.push(crate::execution::GraphDescriptor { output_bindings: vec![], tuned_bindings: vec![], confidence_width: 0,
+                graphs.push(crate::execution::GraphDescriptor { grammar_delivery: false, output_bindings: vec![], tuned_bindings: vec![], confidence_width: 0,
                     draft_tokens: if kind == GraphKind::Speculative { tokens - 1 } else { 0 },
                     packed_token_capacity: if kind == GraphKind::Speculative { batch * tokens } else { 0 },
                     name: format!("{kind:?}-{batch}-{tokens}"),
@@ -687,7 +688,7 @@ fn duration_graphs_for_batches(active: usize, batches: &[usize]) -> Vec<crate::e
         (GraphKind::Vision, vec![8, 16, 256, 1024, 4096, 16384]),
     ] {
         for tokens in capacities {
-            graphs.push(crate::execution::GraphDescriptor { output_bindings: vec![], tuned_bindings: vec![], confidence_width: 0, draft_tokens: 0, packed_token_capacity: 0,
+            graphs.push(crate::execution::GraphDescriptor { grammar_delivery: false, output_bindings: vec![], tuned_bindings: vec![], confidence_width: 0, draft_tokens: 0, packed_token_capacity: 0,
                 name: format!("{kind:?}-{tokens}"),
                 kind,
                 sampling_mode: crate::execution::SamplingMode::General,
@@ -1073,6 +1074,7 @@ fn configured_prefill_chunks_and_tails_preserve_alignment_and_live_page_extents(
                 },
                 draft_pages_per_request: 1,
                 completion_inputs: vec![],
+                async_grammar_graphs: vec![],
             speculative_allocations: vec![],
                 state_rows_per_request: None,
                 core_parameters: vec![],
@@ -1155,6 +1157,7 @@ fn invalid_prefill_limits_reject_before_request_resources_are_created() {
                 },
                 draft_pages_per_request: 1,
                 completion_inputs: vec![],
+                async_grammar_graphs: vec![],
             speculative_allocations: vec![],
                 state_rows_per_request: None,
                 core_parameters: vec![],
@@ -2452,6 +2455,88 @@ fn fixed_graph_masks_grammar_to_one_token_and_keeps_feedback_barrier() {
     }
 }
 #[test]
+fn async_grammar_unlocks_full_speculative_width_and_two_frame_pipelining() {
+    let mut s = scheduler(2, 64, 4);
+    s.enable_speculation(&[1, 2, 4, 8]).unwrap();
+    let mut graphs = duration_graphs(2);
+    graphs.retain(|graph| graph.kind != GraphKind::Speculative || graph.token_capacity == 8);
+    s.costs = measured_costs(&graphs);
+    s.speculative_fixed_width = Some(8);
+    s.capabilities.async_grammar_graphs = vec![
+        (GraphKind::Speculative, 1, 7, 8, 8, 0),
+        (GraphKind::Speculative, 2, 7, 8, 16, 0),
+    ];
+    let h1 = s.admit(spec(65, 32)).unwrap();
+    let h2 = s.admit(spec(65, 32)).unwrap();
+    s.request_mut(h1).unwrap().grammar_constrained = true;
+    s.request_mut(h1).unwrap().async_grammar = true;
+    // Warm up both h1 and h2 through init, prefill, and prompt snapshot so both are in decode.
+    while s.request(h1).unwrap().phase != RequestPhase::Decode
+        || s.request(h2).unwrap().phase != RequestPhase::Decode
+    {
+        let p = s.plan().unwrap();
+        let fence = Fence(s.submitted.0 + 1);
+        s.commit(&p, fence).unwrap();
+        let mut recs = vec![CompletionRecord::default(); 2];
+        for lane in &p.lanes {
+            let r = match p.kind {
+                GraphKind::Init => records(lane.request, fence.0, 0, 0, -1, 1),
+                GraphKind::Prefill => records(lane.request, fence.0, 65, 1, 42, 1),
+                GraphKind::Snapshot => records(lane.request, fence.0, 65, 1, -1, 1),
+                other => unreachable!("unexpected warmup graph {other:?}"),
+            };
+            let slot = lane.request.slot as usize;
+            recs[slot] = r[slot].clone();
+        }
+        s.complete(fence, &recs, Default::default()).unwrap();
+    }
+
+    // First speculative round batches both async-grammar h1 and unconstrained h2 at full width 8,
+    // with NO feedback barrier and NO empty-queue barrier.
+    let step1 = s.plan().unwrap();
+    assert_eq!(step1.kind, GraphKind::Speculative);
+    assert_eq!(step1.lanes.len(), 2);
+    assert_eq!(step1.token_capacity, 8);
+    assert!(!step1.requires_feedback);
+    assert!(!s.plan_requires_empty_queue(&step1));
+    for lane in &step1.lanes {
+        assert_eq!(lane.tokens, 8);
+    }
+    let f1 = Fence(s.submitted.0 + 1);
+    s.commit(&step1, f1).unwrap();
+
+    // Second speculative round pipelines immediately while f1 is still in flight!
+    let step2 = s.plan().expect("async grammar must allow 2-frame pipelining");
+    assert_eq!(step2.kind, GraphKind::Speculative);
+    assert_eq!(step2.lanes.len(), 2);
+    assert!(!step2.requires_feedback);
+    let f2 = Fence(s.submitted.0 + 1);
+    s.commit(&step2, f2).unwrap();
+    assert_eq!(s.submissions.len(), 2);
+
+    // Complete both pipelined frames cleanly (prefill emitted 1 token; each round emits 5).
+    for (fence, ctx, generated) in [(f1, 70, 6), (f2, 75, 11)] {
+        let mut recs = vec![CompletionRecord::default(); 2];
+        let s1 = h1.slot as usize;
+        let s2 = h2.slot as usize;
+        recs[s1] =
+            bounded_vector_records(h1, fence.0, ctx, generated, &[10, 11, 12, 13, 14], 8, 1, 8)[s1]
+                .clone();
+        recs[s2] =
+            bounded_vector_records(h2, fence.0, ctx, generated, &[20, 21, 22, 23, 24], 8, 1, 8)[s2]
+                .clone();
+        s.complete(fence, &recs, Default::default()).unwrap();
+    }
+
+    // Disabling async_grammar (e.g., one-shot close mask) restores sync width-1 + feedback barrier.
+    s.set_grammar_async(h1, false).unwrap();
+    let sync_step = s.plan().unwrap();
+    assert!(sync_step.requires_feedback);
+    assert!(s.plan_requires_empty_queue(&sync_step));
+    let h1_lane = sync_step.lanes.iter().find(|l| l.request == h1).unwrap();
+    assert_eq!(h1_lane.tokens, 1);
+}
+#[test]
 fn speculative_width_catalog_is_validated() {
     use super::speculation::validate_widths;
     for bad in [vec![2], vec![0, 1], vec![1, 1], vec![1, 4, 2]] {
@@ -2548,6 +2633,7 @@ fn execution_plan_survives_unrelated_arrival_and_cost_observation() {
         &plan,
         crate::execution::ExecutionTiming {
             readiness: None,
+            grammar_wait_ns: None,
             gpu_ns: [
                 Some(20),
                 Some(30),
@@ -2729,6 +2815,7 @@ fn graph_duration_median_excludes_host_delay_and_queue_wait() {
             &plan,
             ExecutionTiming {
                 readiness: None,
+                grammar_wait_ns: None,
                 gpu_ns: [
                     Some(1100),
                     None,
@@ -2763,6 +2850,7 @@ fn graph_duration_median_excludes_host_delay_and_queue_wait() {
         &plan,
         ExecutionTiming {
             readiness: None,
+            grammar_wait_ns: None,
             gpu_ns: [None; 16],
             wall_ns: 999_999,
             queued: false,
@@ -2782,7 +2870,7 @@ fn readiness_correction_changes_shape_cost_without_changing_service_time() {
     gpu_ns[0] = Some(10_000);
     gpu_ns[1] = Some(9_000);
     let mut timing = ExecutionTiming { gpu_ns, readiness: Some(ReadinessIntervals::decode(&timestamps).unwrap()),
-        wall_ns: 12_000, queued: false };
+        grammar_wait_ns: None, wall_ns: 12_000, queued: false };
     costs.observe(&step, timing);
     assert_eq!(costs.get(&step), Some(8_000));
     assert_eq!(cost::observed_duration_ns(timing), Some(12_000));
@@ -2883,6 +2971,7 @@ fn declared_model_capabilities_drive_state_slots_and_vision_buckets() {
         },
         draft_pages_per_request: 1,
         completion_inputs: vec![],
+        async_grammar_graphs: vec![],
             speculative_allocations: vec![],
         state_rows_per_request: None,
         core_parameters: vec![],
@@ -2943,6 +3032,7 @@ fn declared_model_capabilities_drive_state_slots_and_vision_buckets() {
             completion_token_capacity: 16,
             draft_pages_per_request: 9,
             completion_inputs: vec![],
+            async_grammar_graphs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request: None,
             ..capabilities.clone()
@@ -4789,21 +4879,14 @@ fn set_grammar_constrained_and_checkpoint_park_guards_reject_invalid_states_atom
     assert!(!s.request(h).unwrap().grammar_constrained);
     assert!(s.commit(&stale_plan, Fence(4)).is_err());
 
-    // pause_for_park requires pending > 0 and rejects pending == 0 without mutating state.
-    assert!(s.pause_for_park(h).is_err());
-    assert!(!s.request(h).unwrap().paused_for_park);
-
-    // Commit a non-feedback decode frame and pause_for_park while pending == 1.
+    // Commit a non-feedback decode frame and complete it -> finish_for_park arms a terminal Snapshot.
     let decode = s.plan().unwrap();
     assert_eq!(decode.kind, GraphKind::Decode);
     assert!(!decode.requires_feedback);
     s.commit(&decode, Fence(4)).unwrap();
     assert_eq!(s.request(h).unwrap().pending(), 1);
-    s.pause_for_park(h).unwrap();
-    // Paused slot must not schedule a second pipelined frame while draining.
-    assert!(s.plan().is_none());
+    assert!(s.finish_for_park(h).is_err());
 
-    // Complete draining frame -> finish_for_park arms a terminal Snapshot.
     s.complete(Fence(4), &records(h, 4, 65, 2, 8, 1), Default::default())
         .unwrap();
     assert_eq!(s.request(h).unwrap().pending(), 0);

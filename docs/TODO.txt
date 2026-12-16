@@ -1,3 +1,8 @@
+[ ] Extend Execution.grammar_delivery to multi-rank single-host TP and
+    multi-host RoCE topologies (removing the single-rank load-time rejection in
+    helios/src/runtime_core/model.rs and verifying multi-GPU mask delivery and
+    teardown on real TP hardware).
+
 [ ] Run end-to-end `flare run <core> --prefix-cache-memory <size> --prefix-cache-disk <dir>`
     A/B startup timing checks against `main` under Linux THP `enabled=madvise,
     defrag=madvise` on fragmented and unfragmented memory, plus live RDMA

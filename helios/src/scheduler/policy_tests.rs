@@ -94,6 +94,7 @@ fn tight_batch_prunes_wider_padded_ragged_speculative_shapes_for_active_cohort()
             estimated_duration_ns: 11 * MS,
             input_bindings: vec![],
             output_bindings: vec![],
+            grammar_delivery: false,
         });
     }
     for &p in &b8_shapes {
@@ -114,6 +115,7 @@ fn tight_batch_prunes_wider_padded_ragged_speculative_shapes_for_active_cohort()
             estimated_duration_ns: if p == 11 { 7 * MS } else { 10 * MS },
             input_bindings: vec![],
             output_bindings: vec![],
+            grammar_delivery: false,
         });
     }
     s.capabilities.speculative_allocations = allocations;
@@ -187,6 +189,7 @@ fn wider_speculative_batch_is_retained_when_tighter_batch_lacks_token_capacity()
             estimated_duration_ns: ns,
             input_bindings: vec![],
             output_bindings: vec![],
+            grammar_delivery: false,
         });
     }
     s.measured_graph_durations(&graphs).unwrap();
@@ -232,6 +235,7 @@ fn prune_padding_gpu_ragged_requires_surviving_witness_covering_cohort() {
             estimated_duration_ns: ns,
             input_bindings: vec![],
             output_bindings: vec![],
+            grammar_delivery: false,
         });
     }
     s.measured_graph_durations(&graphs).unwrap();
@@ -345,6 +349,7 @@ fn engine_with_geometry(
             vision: crate::model::VisionCapabilities::disabled(),
             draft_pages_per_request: 0,
             completion_inputs: vec![],
+            async_grammar_graphs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request,
             core_parameters: vec![],
@@ -1391,6 +1396,7 @@ fn interactive_engine(active: usize, speculative: bool) -> RequestScheduler {
             vision: crate::model::VisionCapabilities::disabled(),
             draft_pages_per_request: 0,
             completion_inputs: vec![],
+            async_grammar_graphs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request: None,
             core_parameters: vec![],
@@ -2117,7 +2123,7 @@ fn mixed_engine(
             .unwrap();
     }
     for &(batch, width, prefill, nanos) in shapes {
-        graphs.push(crate::execution::GraphDescriptor { output_bindings: vec![], tuned_bindings: vec![], confidence_width: 0, draft_tokens: 0, packed_token_capacity: 0,
+        graphs.push(crate::execution::GraphDescriptor { grammar_delivery: false, output_bindings: vec![], tuned_bindings: vec![], confidence_width: 0, draft_tokens: 0, packed_token_capacity: 0,
             name: format!("mixed-{batch}-{prefill}-{width}"),
             kind: GraphKind::Mixed,
             sampling_mode: SamplingMode::General,
@@ -3512,6 +3518,7 @@ fn feedback_window_engine(rows: Option<usize>, policy: PolicyConfig) -> RequestS
             vision: crate::model::VisionCapabilities::disabled(),
             draft_pages_per_request: 0,
             completion_inputs: vec![],
+            async_grammar_graphs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request: rows,
             core_parameters: vec![],
@@ -4129,7 +4136,7 @@ fn joined_round_engine(allocation: crate::execution::PrefixAllocation) -> Reques
     let mut scheduler = engine(2, true);
     let mut graphs = super::tests::duration_graphs(2);
     graphs.iter_mut().for_each(|graph| graph.estimated_duration_ns = 10 * MS);
-    let graph = crate::execution::GraphDescriptor { output_bindings: vec![], tuned_bindings: vec![],
+    let graph = crate::execution::GraphDescriptor { grammar_delivery: false, output_bindings: vec![], tuned_bindings: vec![],
         confidence_width: if allocation == crate::execution::PrefixAllocation::Gpu { 7 } else { 0 },
         name: "speculative-b2-d7-w8-p5".into(),
         kind: GraphKind::Speculative, sampling_mode: SamplingMode::General,
@@ -4276,7 +4283,7 @@ fn funded_acceptance_probe_compares_offered_prefixes_across_equal_width_budgets(
     let mut graphs = super::tests::duration_graphs(2);
     graphs.iter_mut().for_each(|graph| graph.estimated_duration_ns = 10 * MS);
     for (packed, duration) in [(4, MS), (7, 13 * MS / 10)] {
-        graphs.push(crate::execution::GraphDescriptor { output_bindings: vec![], tuned_bindings: vec![], confidence_width: 0,
+        graphs.push(crate::execution::GraphDescriptor { grammar_delivery: false, output_bindings: vec![], tuned_bindings: vec![], confidence_width: 0,
             name: format!("speculative-b2-d7-w8-p{packed}"), kind: GraphKind::Speculative,
             sampling_mode: SamplingMode::General, draft_tokens: 7, handle: 1,
             batch_capacity: 2, token_capacity: 8, packed_token_capacity: packed,
@@ -4431,7 +4438,7 @@ fn registered_ragged_graphs_preserve_physical_width_above_average_row_budget() {
             let mut graphs = super::tests::duration_graphs(batch);
             graphs.retain(|graph| graph.kind != GraphKind::Speculative || graph.token_capacity == 1);
             for graph in &mut graphs { graph.estimated_duration_ns = 10 * MS; }
-            graphs.push(crate::execution::GraphDescriptor { output_bindings: vec![], tuned_bindings: vec![],
+            graphs.push(crate::execution::GraphDescriptor { grammar_delivery: false, output_bindings: vec![], tuned_bindings: vec![],
                 name: format!("speculative-b{batch}-d7-w8-p{packed}"),
                 kind: GraphKind::Speculative, sampling_mode: SamplingMode::General,
                 confidence_width: if allocation == PrefixAllocation::Gpu { 7 } else { 0 },
@@ -4486,7 +4493,7 @@ fn fixed_host_round_engine(batch: usize, packed: usize) -> RequestScheduler {
     scheduler.fixed_speculative_width(Some(8)).unwrap();
     let mut graphs = super::tests::duration_graphs(4);
     for graph in &mut graphs { graph.estimated_duration_ns = 10 * MS; }
-    graphs.push(crate::execution::GraphDescriptor { output_bindings: vec![], tuned_bindings: vec![], confidence_width: 0,
+    graphs.push(crate::execution::GraphDescriptor { grammar_delivery: false, output_bindings: vec![], tuned_bindings: vec![], confidence_width: 0,
         name: format!("speculative-b{batch}-d7-w8-p{packed}"), kind: GraphKind::Speculative,
         sampling_mode: SamplingMode::General, draft_tokens: 7, handle: 1,
         batch_capacity: batch, token_capacity: 8, packed_token_capacity: packed,
@@ -4573,7 +4580,7 @@ fn fixed_host_speculative_duration_ignores_unmeasured_same_width_sibling() {
             10 * MS
         };
     }
-    graphs.push(crate::execution::GraphDescriptor { output_bindings: vec![],
+    graphs.push(crate::execution::GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
         tuned_bindings: vec![],
         confidence_width: 0,
         name: "speculative-b4-d7-w8-p5".into(),
@@ -4614,7 +4621,7 @@ fn continuation_candidate_ignores_unmeasured_full_speculative_sibling() {
             _ => 10 * MS,
         };
     }
-    graphs.push(crate::execution::GraphDescriptor { output_bindings: vec![],
+    graphs.push(crate::execution::GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
         tuned_bindings: vec![],
         confidence_width: 0,
         name: "speculative-b4-d7-w8-p16".into(),
@@ -4663,7 +4670,7 @@ fn mixed_tail_planning_cpu_measurement() {
         let mut graphs = super::tests::duration_graphs(active);
         graphs.retain(|graph| graph.kind != GraphKind::Speculative || graph.token_capacity == 1);
         for &(batch, packed) in &shapes {
-            graphs.push(crate::execution::GraphDescriptor { output_bindings: vec![], tuned_bindings: vec![], confidence_width: if mode == "adaptive_gpu" { 7 } else { 0 },
+            graphs.push(crate::execution::GraphDescriptor { grammar_delivery: false, output_bindings: vec![], tuned_bindings: vec![], confidence_width: if mode == "adaptive_gpu" { 7 } else { 0 },
                 name: format!("speculative-b{batch}-d7-w8-p{packed}"), kind: GraphKind::Speculative,
                 sampling_mode: SamplingMode::General, draft_tokens: 7, handle: 1,
                 batch_capacity: batch, token_capacity: 8, packed_token_capacity: packed,
@@ -4792,7 +4799,7 @@ fn single_lane_packed_engine(page_tokens: usize) -> RequestScheduler {
     scheduler.enable_speculation(&[1, 8]).unwrap();
     let mut graphs = super::tests::duration_graphs(1);
     for graph in &mut graphs { graph.estimated_duration_ns = 10 * MS; }
-    graphs.push(crate::execution::GraphDescriptor { output_bindings: vec![], tuned_bindings: vec![], confidence_width: 7,
+    graphs.push(crate::execution::GraphDescriptor { grammar_delivery: false, output_bindings: vec![], tuned_bindings: vec![], confidence_width: 7,
         name: "speculative-b1-d7-w8-p3".into(), kind: GraphKind::Speculative,
         sampling_mode: SamplingMode::General, draft_tokens: 7, handle: 1,
         batch_capacity: 1, token_capacity: 8, packed_token_capacity: 3,
@@ -4938,7 +4945,7 @@ fn fixed_host_prefixes_preserve_lengths_above_255() {
     let mut scheduler = RequestScheduler::new([0; 32], fixture.limits.clone(), capabilities).unwrap();
     scheduler.enable_speculation(&[1, 257]).unwrap();
     scheduler.fixed_speculative_width(Some(257)).unwrap();
-    let graphs = vec![crate::execution::GraphDescriptor { output_bindings: vec![],
+    let graphs = vec![crate::execution::GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
         tuned_bindings: vec![], confidence_width: 0, name: "speculative-b1-d256-w257-p257".into(),
         kind: GraphKind::Speculative, sampling_mode: SamplingMode::General, draft_tokens: 256,
         handle: 1, batch_capacity: 1, token_capacity: 257, packed_token_capacity: 257,
@@ -4971,6 +4978,7 @@ fn prefill_catalog_engine(
             vision: crate::model::VisionCapabilities::disabled(),
             draft_pages_per_request: 0,
             completion_inputs: vec![],
+            async_grammar_graphs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request: None,
             core_parameters: vec![],
@@ -4986,7 +4994,7 @@ fn prefill_catalog_engine(
         (GraphKind::TerminalPrefill, "terminal-prefill", 1000, terminal, &terminal_ns as &dyn Fn(usize) -> u64),
     ] {
         for &capacity in capacities {
-            graphs.push(crate::execution::GraphDescriptor { output_bindings: vec![],
+            graphs.push(crate::execution::GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
                 tuned_bindings: vec![],
                 confidence_width: 0,
                 name: format!("{prefix}-{capacity}"),
@@ -5382,7 +5390,7 @@ fn mixed_graphs_excluded_for_deferred_prefill_and_prompt_logprobs() {
     let mut graphs = super::tests::duration_graphs(2);
     graphs.retain(|g| g.kind != GraphKind::Prefill);
     for &capacity in &[64usize, 128, 256, 512] {
-        graphs.push(crate::execution::GraphDescriptor { output_bindings: vec![],
+        graphs.push(crate::execution::GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             tuned_bindings: vec![],
             confidence_width: 0,
             name: format!("prefill-{capacity}"),
@@ -5399,7 +5407,7 @@ fn mixed_graphs_excluded_for_deferred_prefill_and_prompt_logprobs() {
             estimated_duration_ns: if capacity < 256 { 10 * MS } else { (capacity as u64 / 64 + 1) * MS },
             input_bindings: vec![],
         });
-        graphs.push(crate::execution::GraphDescriptor { output_bindings: vec![],
+        graphs.push(crate::execution::GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             tuned_bindings: vec![],
             confidence_width: 0,
             name: format!("scored-prefill-{capacity}"),
@@ -5416,7 +5424,7 @@ fn mixed_graphs_excluded_for_deferred_prefill_and_prompt_logprobs() {
         });
     }
     for &capacity in &[256usize, 512] {
-        graphs.push(crate::execution::GraphDescriptor { output_bindings: vec![],
+        graphs.push(crate::execution::GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             tuned_bindings: vec![],
             confidence_width: 0,
             name: format!("terminal-prefill-{capacity}"),
@@ -5432,7 +5440,7 @@ fn mixed_graphs_excluded_for_deferred_prefill_and_prompt_logprobs() {
             input_bindings: vec![],
         });
     }
-    graphs.push(crate::execution::GraphDescriptor { output_bindings: vec![],
+    graphs.push(crate::execution::GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
         tuned_bindings: vec![],
         confidence_width: 0,
         name: "mixed-2-1-512".into(),
@@ -5867,7 +5875,7 @@ fn gpu_allocation_surplus_rescues_packed_speculative_at_alpha_one_and_falls_back
         };
     }
     // Add a packed B=16, D=7, W=8, P=48 GPU-allocated graph (22 ms) competing against B=16, W=1 (10 ms).
-    graphs.push(crate::execution::GraphDescriptor { output_bindings: vec![],
+    graphs.push(crate::execution::GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
         name: "packed-16x8-p48".into(),
         kind: GraphKind::Speculative,
         sampling_mode: SamplingMode::General,
@@ -6056,7 +6064,7 @@ fn gpu_allocation_surplus_supports_width_two_depth_one_and_falls_back_conservati
             _ => 50 * MS,
         };
     }
-    graphs.push(crate::execution::GraphDescriptor { output_bindings: vec![],
+    graphs.push(crate::execution::GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
         name: "packed-16x2-p24".into(),
         kind: GraphKind::Speculative,
         sampling_mode: SamplingMode::General,
@@ -6450,7 +6458,7 @@ fn cold_scored_prefill_checkpoint_cuts_and_atomic_spans_use_natural_fit_discover
     graphs.retain(|g| g.kind != GraphKind::Prefill);
     for &capacity in &DEEPSEEK_16K_PREFILL_CATALOG {
         for (kind, base) in [(GraphKind::Prefill, 100usize), (GraphKind::ScoredPrefill, 2000)] {
-            graphs.push(crate::execution::GraphDescriptor { output_bindings: vec![],
+            graphs.push(crate::execution::GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
                 tuned_bindings: vec![],
                 confidence_width: 0,
                 name: format!("{kind:?}-{capacity}"),
@@ -6559,6 +6567,7 @@ fn retention_engine(pages: u32, snapshots: u32) -> RequestScheduler {
             vision: crate::model::VisionCapabilities::disabled(),
             draft_pages_per_request: 0,
             completion_inputs: vec![],
+            async_grammar_graphs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request: None,
             core_parameters: vec![],
@@ -7350,7 +7359,7 @@ fn coalescing_speculative_mean_output_averages_per_decoder_budgets() {
         let mut s = engine(4, true);
         let mut graphs = super::tests::duration_graphs(4);
         graphs.retain(|g| g.kind != GraphKind::Speculative);
-        graphs.push(crate::execution::GraphDescriptor { output_bindings: vec![],
+        graphs.push(crate::execution::GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             tuned_bindings: vec![],
             name: "speculative-b2-d7-w8-p16".to_string(),
             kind: GraphKind::Speculative,
@@ -7365,7 +7374,7 @@ fn coalescing_speculative_mean_output_averages_per_decoder_budgets() {
             estimated_duration_ns: 20 * MS,
             input_bindings: vec![],
         });
-        graphs.push(crate::execution::GraphDescriptor { output_bindings: vec![],
+        graphs.push(crate::execution::GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             tuned_bindings: vec![],
             name: "speculative-b4-d0-w1-p4".to_string(),
             kind: GraphKind::Speculative,
@@ -7382,7 +7391,7 @@ fn coalescing_speculative_mean_output_averages_per_decoder_budgets() {
         });
         let mut registered = vec![(2, 8), (4, 1)];
         if let Some((packed_tokens, nanos_ms)) = packed_b4 {
-            graphs.push(crate::execution::GraphDescriptor { output_bindings: vec![],
+            graphs.push(crate::execution::GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
                 tuned_bindings: vec![],
                 name: format!("speculative-b4-d7-w8-p{packed_tokens}"),
                 kind: GraphKind::Speculative,
@@ -7508,7 +7517,7 @@ fn unmeasured_terminal_prefill_discovery_uses_terminal_catalog_and_mixed_respect
     s.terminal_prefill_graphs(&[4096]).unwrap();
     let mut graphs = super::tests::duration_graphs(2);
     graphs.retain(|g| !g.kind.is_prefill() || matches!(g.token_capacity, 64 | 512 | 4096));
-    graphs.push(crate::execution::GraphDescriptor { output_bindings: vec![],
+    graphs.push(crate::execution::GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
         name: "terminal-4096".into(),
         kind: GraphKind::TerminalPrefill,
         sampling_mode: SamplingMode::General,
@@ -7855,7 +7864,7 @@ fn first_output_wait_excludes_mixed_graphs_and_respects_packed_speculative_feasi
     let mut graphs = super::tests::duration_graphs(4);
     graphs.retain(|g| g.kind != GraphKind::Speculative);
     for (handle, tokens, duration_ns) in [(701, 5, 10 * MS), (702, 32, 20 * MS)] {
-        graphs.push(crate::execution::GraphDescriptor { output_bindings: vec![],
+        graphs.push(crate::execution::GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             tuned_bindings: vec![],
             confidence_width: 0,
             name: format!("spec-b4-w8-t{tokens}"),
@@ -8186,6 +8195,7 @@ fn gb10_prefill_storm_unblocks_smaller_prefill_chunks_and_eliminates_one_second_
             vision: crate::model::VisionCapabilities::disabled(),
             draft_pages_per_request: 0,
             completion_inputs: vec![],
+            async_grammar_graphs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request: None,
             core_parameters: vec![],
@@ -8195,7 +8205,7 @@ fn gb10_prefill_storm_unblocks_smaller_prefill_chunks_and_eliminates_one_second_
     s.prefill_graphs(&caps).unwrap();
     s.terminal_prefill_graphs(&term_caps).unwrap();
     let mut graphs = vec![
-        GraphDescriptor { output_bindings: vec![],
+        GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             name: "init-16".into(),
             kind: GraphKind::Init,
             sampling_mode: SamplingMode::General,
@@ -8210,7 +8220,7 @@ fn gb10_prefill_storm_unblocks_smaller_prefill_chunks_and_eliminates_one_second_
             input_bindings: vec![],
             tuned_bindings: vec![],
         },
-        GraphDescriptor { output_bindings: vec![],
+        GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             name: "snap-16".into(),
             kind: GraphKind::Snapshot,
             sampling_mode: SamplingMode::General,
@@ -8227,7 +8237,7 @@ fn gb10_prefill_storm_unblocks_smaller_prefill_chunks_and_eliminates_one_second_
         },
     ];
     for &b in &[1usize, 2, 4, 8, 12, 16] {
-        graphs.push(GraphDescriptor { output_bindings: vec![],
+        graphs.push(GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             name: format!("decode-{b}"),
             kind: GraphKind::Decode,
             sampling_mode: SamplingMode::General,
@@ -8244,7 +8254,7 @@ fn gb10_prefill_storm_unblocks_smaller_prefill_chunks_and_eliminates_one_second_
         });
     }
     for &c in &caps {
-        graphs.push(GraphDescriptor { output_bindings: vec![],
+        graphs.push(GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             name: format!("prefill-{c}"),
             kind: GraphKind::Prefill,
             sampling_mode: SamplingMode::General,
@@ -8261,7 +8271,7 @@ fn gb10_prefill_storm_unblocks_smaller_prefill_chunks_and_eliminates_one_second_
         });
     }
     for &c in &term_caps {
-        graphs.push(GraphDescriptor { output_bindings: vec![],
+        graphs.push(GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             name: format!("terminal-prefill-{c}"),
             kind: GraphKind::TerminalPrefill,
             sampling_mode: SamplingMode::General,
@@ -8401,6 +8411,7 @@ fn continuation_candidate_excludes_oversized_padded_unmeasured_prefill() {
                 vision: crate::model::VisionCapabilities::disabled(),
                 draft_pages_per_request: 0,
                 completion_inputs: vec![],
+                async_grammar_graphs: vec![],
                 speculative_allocations: vec![],
                 state_rows_per_request: None,
                 core_parameters: vec![],
@@ -8410,7 +8421,7 @@ fn continuation_candidate_excludes_oversized_padded_unmeasured_prefill() {
         s.prefill_graphs(&caps).unwrap();
         s.terminal_prefill_graphs(&term_caps).unwrap();
         let make = |name: String, kind: GraphKind, batch: usize, cap: usize, handle: usize| {
-            GraphDescriptor { output_bindings: vec![],
+            GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
                 name,
                 kind,
                 sampling_mode: SamplingMode::General,
@@ -8486,6 +8497,7 @@ fn resize_prefill_caps_age_priced_chunk_when_checkpoint_cut_drops() {
             vision: crate::model::VisionCapabilities::disabled(),
             draft_pages_per_request: 0,
             completion_inputs: vec![],
+            async_grammar_graphs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request: None,
             core_parameters: vec![],
@@ -8495,7 +8507,7 @@ fn resize_prefill_caps_age_priced_chunk_when_checkpoint_cut_drops() {
     s.prefill_graphs(&caps).unwrap();
     s.terminal_prefill_graphs(&term_caps).unwrap();
     let make = |name: String, kind: GraphKind, batch: usize, cap: usize, handle: usize| {
-        GraphDescriptor { output_bindings: vec![],
+        GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             name,
             kind,
             sampling_mode: SamplingMode::General,
@@ -8614,6 +8626,7 @@ fn deferred_prefill_never_selects_non_terminal_catalog_capacity_when_needs_termi
             vision: crate::model::VisionCapabilities::disabled(),
             draft_pages_per_request: 0,
             completion_inputs: vec![],
+            async_grammar_graphs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request: None,
             core_parameters: vec![],
@@ -8623,7 +8636,7 @@ fn deferred_prefill_never_selects_non_terminal_catalog_capacity_when_needs_termi
     s.prefill_graphs(&caps).unwrap();
     s.terminal_prefill_graphs(&term_caps).unwrap();
     let make = |name: String, kind: GraphKind, batch: usize, cap: usize, handle: usize| {
-        GraphDescriptor { output_bindings: vec![],
+        GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             name,
             kind,
             sampling_mode: SamplingMode::General,
@@ -8713,6 +8726,7 @@ fn resize_prefill_uses_terminal_catalog_under_deferred_prefill_and_atomic_span()
             vision: crate::model::VisionCapabilities::disabled(),
             draft_pages_per_request: 0,
             completion_inputs: vec![],
+            async_grammar_graphs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request: None,
             core_parameters: vec![],
@@ -8722,7 +8736,7 @@ fn resize_prefill_uses_terminal_catalog_under_deferred_prefill_and_atomic_span()
     s.prefill_graphs(&caps).unwrap();
     s.terminal_prefill_graphs(&term_caps).unwrap();
     let make = |name: String, kind: GraphKind, batch: usize, cap: usize, handle: usize| {
-        GraphDescriptor { output_bindings: vec![],
+        GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             name,
             kind,
             sampling_mode: SamplingMode::General,
@@ -8839,6 +8853,7 @@ fn service_rates_falls_back_to_measured_prefill_when_terminal_unmeasured_under_a
                 vision: crate::model::VisionCapabilities::disabled(),
                 draft_pages_per_request: 0,
                 completion_inputs: vec![],
+                async_grammar_graphs: vec![],
                 speculative_allocations: vec![],
                 state_rows_per_request: None,
                 core_parameters: vec![],
@@ -8848,7 +8863,7 @@ fn service_rates_falls_back_to_measured_prefill_when_terminal_unmeasured_under_a
         s.prefill_graphs(&caps).unwrap();
         s.terminal_prefill_graphs(terminal_catalog).unwrap();
         let make = |name: String, kind: GraphKind, batch: usize, cap: usize, handle: usize| {
-            GraphDescriptor { output_bindings: vec![],
+            GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
                 name,
                 kind,
                 sampling_mode: SamplingMode::General,
@@ -8960,6 +8975,7 @@ fn service_rates_prefers_faster_feasible_prefill_over_slower_measured_terminal_u
                 vision: crate::model::VisionCapabilities::disabled(),
                 draft_pages_per_request: 0,
                 completion_inputs: vec![],
+                async_grammar_graphs: vec![],
                 speculative_allocations: vec![],
                 state_rows_per_request: None,
                 core_parameters: vec![],
@@ -8969,7 +8985,7 @@ fn service_rates_prefers_faster_feasible_prefill_over_slower_measured_terminal_u
         s.prefill_graphs(&caps).unwrap();
         s.terminal_prefill_graphs(&term_caps).unwrap();
         let make = |name: String, kind: GraphKind, batch: usize, cap: usize, handle: usize| {
-            GraphDescriptor { output_bindings: vec![],
+            GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
                 name,
                 kind,
                 sampling_mode: SamplingMode::General,
@@ -9195,6 +9211,7 @@ fn add_candidate_excludes_oversized_unmeasured_terminal_prefill_above_prefill_na
             vision: crate::model::VisionCapabilities::disabled(),
             draft_pages_per_request: 0,
             completion_inputs: vec![],
+            async_grammar_graphs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request: None,
             core_parameters: vec![],
@@ -9204,7 +9221,7 @@ fn add_candidate_excludes_oversized_unmeasured_terminal_prefill_above_prefill_na
     s.prefill_graphs(&caps).unwrap();
     s.terminal_prefill_graphs(&term_caps).unwrap();
     let make = |name: String, kind: GraphKind, batch: usize, cap: usize, handle: usize| {
-        GraphDescriptor { output_bindings: vec![],
+        GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             name,
             kind,
             sampling_mode: SamplingMode::General,
@@ -9281,6 +9298,7 @@ fn interpolated_unmeasured_prefill_returns_discovery_even_when_refresh_or_accept
             vision: crate::model::VisionCapabilities::disabled(),
             draft_pages_per_request: 0,
             completion_inputs: vec![],
+            async_grammar_graphs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request: None,
             core_parameters: vec![],
@@ -10339,6 +10357,7 @@ fn packed_prefill_burst_beats_solo_preserves_isolation_and_respects_budget() {
         },
         draft_pages_per_request: 0,
         completion_inputs: vec![],
+        async_grammar_graphs: vec![],
         speculative_allocations: vec![],
         core_parameters: vec![],
         state_rows_per_request: Some(1),
@@ -10352,7 +10371,7 @@ fn packed_prefill_burst_beats_solo_preserves_isolation_and_respects_budget() {
             GraphKind::Resume,
             GraphKind::Decode,
         ] {
-            graphs.push(GraphDescriptor { output_bindings: vec![],
+            graphs.push(GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
                 name: format!("{kind:?}-{batch}"),
                 kind,
                 sampling_mode: SamplingMode::General,
@@ -10371,7 +10390,7 @@ fn packed_prefill_burst_beats_solo_preserves_isolation_and_respects_budget() {
     }
     for cap in [128usize, 256, 512, 1024] {
         for kind in [GraphKind::Prefill, GraphKind::TerminalPrefill, GraphKind::ScoredPrefill] {
-            graphs.push(GraphDescriptor { output_bindings: vec![],
+            graphs.push(GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
                 name: format!("{kind:?}-1-{cap}"),
                 kind,
                 sampling_mode: SamplingMode::General,
@@ -10388,7 +10407,7 @@ fn packed_prefill_burst_beats_solo_preserves_isolation_and_respects_budget() {
             });
         }
     }
-    graphs.push(GraphDescriptor { output_bindings: vec![],
+    graphs.push(GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
         name: "vision-1-64".into(),
         kind: GraphKind::Vision,
         sampling_mode: SamplingMode::General,
@@ -10409,7 +10428,7 @@ fn packed_prefill_burst_beats_solo_preserves_isolation_and_respects_budget() {
         (GraphKind::TerminalPrefill, 8, 128, 1024),
     ];
     for (kind, batch, width, packed) in packed_shapes {
-        graphs.push(GraphDescriptor { output_bindings: vec![],
+        graphs.push(GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             name: format!("{kind:?}-{batch}-{width}-{packed}"),
             kind,
             sampling_mode: SamplingMode::General,
@@ -10703,7 +10722,7 @@ fn mixed_step_captures_checkpoint_when_prefill_capacity_matches_terminal_prefill
     let mut s = mixed_engine(2, false, &[(2, 1, 512, 100_000)]);
     let mut graphs = super::tests::duration_graphs(2);
     for &cap in &[256usize, 512] {
-        graphs.push(crate::execution::GraphDescriptor { output_bindings: vec![],
+        graphs.push(crate::execution::GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             name: format!("terminal-prefill-{cap}"),
             kind: GraphKind::TerminalPrefill,
             sampling_mode: SamplingMode::General,
@@ -10719,7 +10738,7 @@ fn mixed_step_captures_checkpoint_when_prefill_capacity_matches_terminal_prefill
             tuned_bindings: vec![],
         });
     }
-    graphs.push(crate::execution::GraphDescriptor { output_bindings: vec![],
+    graphs.push(crate::execution::GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
         name: "mixed-2-512-1".into(),
         kind: GraphKind::Mixed,
         sampling_mode: SamplingMode::General,
@@ -10800,7 +10819,7 @@ fn packed_prefill_resolves_storage_quoted_checkpoint_cuts_under_snapshot_pressur
                 .unwrap();
         }
         for &cap in &terminal_caps {
-            graphs.push(crate::execution::GraphDescriptor { output_bindings: vec![],
+            graphs.push(crate::execution::GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
                 name: format!("terminal-prefill-1-{cap}"),
                 kind: GraphKind::TerminalPrefill,
                 sampling_mode: SamplingMode::General,
@@ -10817,7 +10836,7 @@ fn packed_prefill_resolves_storage_quoted_checkpoint_cuts_under_snapshot_pressur
             });
         }
         for &(kind, batch, width, packed) in packed_shapes {
-            graphs.push(crate::execution::GraphDescriptor { output_bindings: vec![],
+            graphs.push(crate::execution::GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
                 name: format!("{kind:?}-{batch}-{width}-{packed}"),
                 kind,
                 sampling_mode: SamplingMode::General,
@@ -11018,7 +11037,7 @@ fn packed_prefill_multi_lane_checkpoint_captures_and_anchor_waiting() {
         s.packed_prefill_graphs(&packed_shapes).unwrap();
         let mut graphs = super::tests::duration_graphs(4);
         for cap in terminal_caps {
-            graphs.push(crate::execution::GraphDescriptor { output_bindings: vec![],
+            graphs.push(crate::execution::GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
                 name: format!("tp-1-{cap}"),
                 kind: GraphKind::TerminalPrefill,
                 sampling_mode: SamplingMode::General,
@@ -11034,7 +11053,7 @@ fn packed_prefill_multi_lane_checkpoint_captures_and_anchor_waiting() {
                 tuned_bindings: vec![],
             });
         }
-        graphs.push(crate::execution::GraphDescriptor { output_bindings: vec![],
+        graphs.push(crate::execution::GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             name: "tp-2-128-256".into(),
             kind: GraphKind::TerminalPrefill,
             sampling_mode: SamplingMode::General,
@@ -11050,7 +11069,7 @@ fn packed_prefill_multi_lane_checkpoint_captures_and_anchor_waiting() {
             tuned_bindings: vec![],
         });
         if extra_batch3 {
-            graphs.push(crate::execution::GraphDescriptor { output_bindings: vec![],
+            graphs.push(crate::execution::GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
                 name: "tp-3-128-384".into(),
                 kind: GraphKind::TerminalPrefill,
                 sampling_mode: SamplingMode::General,
@@ -11624,6 +11643,7 @@ fn gb10_short_warmup_extrapolates_upward_and_avoids_monolithic_prefill_stall() {
             vision: crate::model::VisionCapabilities::disabled(),
             draft_pages_per_request: 0,
             completion_inputs: vec![],
+            async_grammar_graphs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request: None,
             core_parameters: vec![],
@@ -11633,13 +11653,13 @@ fn gb10_short_warmup_extrapolates_upward_and_avoids_monolithic_prefill_stall() {
     s.prefill_graphs(&caps).unwrap();
     s.terminal_prefill_graphs(&term_caps).unwrap();
     let mut graphs = vec![
-        GraphDescriptor { output_bindings: vec![],
+        GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             name: "init-8".into(), kind: GraphKind::Init, sampling_mode: SamplingMode::General,
             confidence_width: 0, draft_tokens: 0, handle: 1, batch_capacity: 8, token_capacity: 1,
             packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
             input_bindings: vec![], tuned_bindings: vec![],
         },
-        GraphDescriptor { output_bindings: vec![],
+        GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             name: "snap-8".into(), kind: GraphKind::Snapshot, sampling_mode: SamplingMode::General,
             confidence_width: 0, draft_tokens: 0, handle: 2, batch_capacity: 8, token_capacity: 1,
             packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
@@ -11647,7 +11667,7 @@ fn gb10_short_warmup_extrapolates_upward_and_avoids_monolithic_prefill_stall() {
         },
     ];
     for &b in &[1usize, 2, 4] {
-        graphs.push(GraphDescriptor { output_bindings: vec![],
+        graphs.push(GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             name: format!("decode-{b}"), kind: GraphKind::Decode, sampling_mode: SamplingMode::General,
             confidence_width: 0, draft_tokens: 0, handle: 10 + b, batch_capacity: b, token_capacity: 1,
             packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
@@ -11655,7 +11675,7 @@ fn gb10_short_warmup_extrapolates_upward_and_avoids_monolithic_prefill_stall() {
         });
     }
     for &c in &caps {
-        graphs.push(GraphDescriptor { output_bindings: vec![],
+        graphs.push(GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             name: format!("prefill-{c}"), kind: GraphKind::Prefill, sampling_mode: SamplingMode::General,
             confidence_width: 0, draft_tokens: 0, handle: 100 + c, batch_capacity: 1, token_capacity: c,
             packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
@@ -11663,7 +11683,7 @@ fn gb10_short_warmup_extrapolates_upward_and_avoids_monolithic_prefill_stall() {
         });
     }
     for &c in &term_caps {
-        graphs.push(GraphDescriptor { output_bindings: vec![],
+        graphs.push(GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             name: format!("terminal-prefill-{c}"), kind: GraphKind::TerminalPrefill, sampling_mode: SamplingMode::General,
             confidence_width: 0, draft_tokens: 0, handle: 1000 + c, batch_capacity: 1, token_capacity: c,
             packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
@@ -11791,6 +11811,7 @@ fn gb10_cold_start_with_active_decoders_seeds_smallest_prefill_then_extrapolates
                 vision: crate::model::VisionCapabilities::disabled(),
                 draft_pages_per_request: 0,
                 completion_inputs: vec![],
+                async_grammar_graphs: vec![],
                 speculative_allocations: vec![],
                 state_rows_per_request: None,
                 core_parameters: vec![],
@@ -11801,19 +11822,19 @@ fn gb10_cold_start_with_active_decoders_seeds_smallest_prefill_then_extrapolates
         s.prefill_graphs(&caps).unwrap();
         s.terminal_prefill_graphs(&term_caps).unwrap();
         let mut graphs = vec![
-            GraphDescriptor { output_bindings: vec![],
+            GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
                 name: "init-8".into(), kind: GraphKind::Init, sampling_mode: SamplingMode::General,
                 confidence_width: 0, draft_tokens: 0, handle: 1, batch_capacity: 8, token_capacity: 1,
                 packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
                 input_bindings: vec![], tuned_bindings: vec![],
             },
-            GraphDescriptor { output_bindings: vec![],
+            GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
                 name: "snap-8".into(), kind: GraphKind::Snapshot, sampling_mode: SamplingMode::General,
                 confidence_width: 0, draft_tokens: 0, handle: 2, batch_capacity: 8, token_capacity: 1,
                 packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
                 input_bindings: vec![], tuned_bindings: vec![],
             },
-            GraphDescriptor { output_bindings: vec![],
+            GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
                 name: "decode-2".into(), kind: GraphKind::Decode, sampling_mode: SamplingMode::General,
                 confidence_width: 0, draft_tokens: 0, handle: 12, batch_capacity: 2, token_capacity: 1,
                 packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
@@ -11821,7 +11842,7 @@ fn gb10_cold_start_with_active_decoders_seeds_smallest_prefill_then_extrapolates
             },
         ];
         for &c in &caps {
-            graphs.push(GraphDescriptor { output_bindings: vec![],
+            graphs.push(GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
                 name: format!("prefill-{c}"), kind: GraphKind::Prefill, sampling_mode: SamplingMode::General,
                 confidence_width: 0, draft_tokens: 0, handle: 100 + c, batch_capacity: 1, token_capacity: c,
                 packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
@@ -11829,7 +11850,7 @@ fn gb10_cold_start_with_active_decoders_seeds_smallest_prefill_then_extrapolates
             });
         }
         for &c in &term_caps {
-            graphs.push(GraphDescriptor { output_bindings: vec![],
+            graphs.push(GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
                 name: format!("terminal-prefill-{c}"), kind: GraphKind::TerminalPrefill, sampling_mode: SamplingMode::General,
                 confidence_width: 0, draft_tokens: 0, handle: 1000 + c, batch_capacity: 1, token_capacity: c,
                 packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
@@ -11934,6 +11955,7 @@ fn cold_start_seed_respects_atomic_span_terminal_only_deferred_prefill_and_resum
                 vision: crate::model::VisionCapabilities::disabled(),
                 draft_pages_per_request: 0,
                 completion_inputs: vec![],
+                async_grammar_graphs: vec![],
                 speculative_allocations: vec![],
                 state_rows_per_request: None,
                 core_parameters: vec![],
@@ -11943,25 +11965,25 @@ fn cold_start_seed_respects_atomic_span_terminal_only_deferred_prefill_and_resum
         s.prefill_graphs(&caps).unwrap();
         s.terminal_prefill_graphs(&term_caps).unwrap();
         let mut graphs = vec![
-            GraphDescriptor { output_bindings: vec![],
+            GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
                 name: "init-8".into(), kind: GraphKind::Init, sampling_mode: SamplingMode::General,
                 confidence_width: 0, draft_tokens: 0, handle: 1, batch_capacity: 8, token_capacity: 1,
                 packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
                 input_bindings: vec![], tuned_bindings: vec![],
             },
-            GraphDescriptor { output_bindings: vec![],
+            GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
                 name: "snap-8".into(), kind: GraphKind::Snapshot, sampling_mode: SamplingMode::General,
                 confidence_width: 0, draft_tokens: 0, handle: 2, batch_capacity: 8, token_capacity: 1,
                 packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
                 input_bindings: vec![], tuned_bindings: vec![],
             },
-            GraphDescriptor { output_bindings: vec![],
+            GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
                 name: "decode-1".into(), kind: GraphKind::Decode, sampling_mode: SamplingMode::General,
                 confidence_width: 0, draft_tokens: 0, handle: 11, batch_capacity: 1, token_capacity: 1,
                 packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
                 input_bindings: vec![], tuned_bindings: vec![],
             },
-            GraphDescriptor { output_bindings: vec![],
+            GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
                 name: "resume-1".into(), kind: GraphKind::Resume, sampling_mode: SamplingMode::General,
                 confidence_width: 0, draft_tokens: 0, handle: 12, batch_capacity: 1, token_capacity: 1,
                 packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
@@ -11969,7 +11991,7 @@ fn cold_start_seed_respects_atomic_span_terminal_only_deferred_prefill_and_resum
             },
         ];
         for &c in &caps {
-            graphs.push(GraphDescriptor { output_bindings: vec![],
+            graphs.push(GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
                 name: format!("prefill-{c}"), kind: GraphKind::Prefill, sampling_mode: SamplingMode::General,
                 confidence_width: 0, draft_tokens: 0, handle: 100 + c, batch_capacity: 1, token_capacity: c,
                 packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
@@ -11977,7 +11999,7 @@ fn cold_start_seed_respects_atomic_span_terminal_only_deferred_prefill_and_resum
             });
         }
         for &c in &term_caps {
-            graphs.push(GraphDescriptor { output_bindings: vec![],
+            graphs.push(GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
                 name: format!("terminal-prefill-{c}"), kind: GraphKind::TerminalPrefill, sampling_mode: SamplingMode::General,
                 confidence_width: 0, draft_tokens: 0, handle: 1000 + c, batch_capacity: 1, token_capacity: c,
                 packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
@@ -12016,7 +12038,8 @@ fn cold_start_seed_respects_atomic_span_terminal_only_deferred_prefill_and_resum
         SchedulerCapabilities {
             completion_token_capacity: 1, vocabulary: 1024, page_tokens: 128,
             vision: crate::model::VisionCapabilities::disabled(), draft_pages_per_request: 0,
-            completion_inputs: vec![], speculative_allocations: vec![],
+            completion_inputs: vec![],
+            async_grammar_graphs: vec![], speculative_allocations: vec![],
             state_rows_per_request: None, core_parameters: vec![],
         },
     )
@@ -12024,19 +12047,19 @@ fn cold_start_seed_respects_atomic_span_terminal_only_deferred_prefill_and_resum
     s_term.prefill_graphs(&term_caps).unwrap();
     s_term.terminal_prefill_graphs(&term_caps).unwrap();
     let mut term_graphs = vec![
-        GraphDescriptor { output_bindings: vec![],
+        GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             name: "init-8".into(), kind: GraphKind::Init, sampling_mode: SamplingMode::General,
             confidence_width: 0, draft_tokens: 0, handle: 1, batch_capacity: 8, token_capacity: 1,
             packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
             input_bindings: vec![], tuned_bindings: vec![],
         },
-        GraphDescriptor { output_bindings: vec![],
+        GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             name: "snap-8".into(), kind: GraphKind::Snapshot, sampling_mode: SamplingMode::General,
             confidence_width: 0, draft_tokens: 0, handle: 2, batch_capacity: 8, token_capacity: 1,
             packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
             input_bindings: vec![], tuned_bindings: vec![],
         },
-        GraphDescriptor { output_bindings: vec![],
+        GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             name: "decode-1".into(), kind: GraphKind::Decode, sampling_mode: SamplingMode::General,
             confidence_width: 0, draft_tokens: 0, handle: 11, batch_capacity: 1, token_capacity: 1,
             packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
@@ -12044,13 +12067,13 @@ fn cold_start_seed_respects_atomic_span_terminal_only_deferred_prefill_and_resum
         },
     ];
     for &c in &term_caps {
-        term_graphs.push(GraphDescriptor { output_bindings: vec![],
+        term_graphs.push(GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             name: format!("prefill-{c}"), kind: GraphKind::Prefill, sampling_mode: SamplingMode::General,
             confidence_width: 0, draft_tokens: 0, handle: 100 + c, batch_capacity: 1, token_capacity: c,
             packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
             input_bindings: vec![], tuned_bindings: vec![],
         });
-        term_graphs.push(GraphDescriptor { output_bindings: vec![],
+        term_graphs.push(GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             name: format!("terminal-prefill-{c}"), kind: GraphKind::TerminalPrefill, sampling_mode: SamplingMode::General,
             confidence_width: 0, draft_tokens: 0, handle: 1000 + c, batch_capacity: 1, token_capacity: c,
             packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
@@ -12116,6 +12139,7 @@ fn fast_gpu_upward_extrapolation_still_discovers_large_prefill_immediately() {
             vision: crate::model::VisionCapabilities::disabled(),
             draft_pages_per_request: 0,
             completion_inputs: vec![],
+            async_grammar_graphs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request: None,
             core_parameters: vec![],
@@ -12124,19 +12148,19 @@ fn fast_gpu_upward_extrapolation_still_discovers_large_prefill_immediately() {
     .unwrap();
     s.prefill_graphs(&caps).unwrap();
     let mut graphs = vec![
-        GraphDescriptor { output_bindings: vec![],
+        GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             name: "init-8".into(), kind: GraphKind::Init, sampling_mode: SamplingMode::General,
             confidence_width: 0, draft_tokens: 0, handle: 1, batch_capacity: 8, token_capacity: 1,
             packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
             input_bindings: vec![], tuned_bindings: vec![],
         },
-        GraphDescriptor { output_bindings: vec![],
+        GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             name: "snap-8".into(), kind: GraphKind::Snapshot, sampling_mode: SamplingMode::General,
             confidence_width: 0, draft_tokens: 0, handle: 2, batch_capacity: 8, token_capacity: 1,
             packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
             input_bindings: vec![], tuned_bindings: vec![],
         },
-        GraphDescriptor { output_bindings: vec![],
+        GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             name: "decode-2".into(), kind: GraphKind::Decode, sampling_mode: SamplingMode::General,
             confidence_width: 0, draft_tokens: 0, handle: 12, batch_capacity: 2, token_capacity: 1,
             packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
@@ -12144,7 +12168,7 @@ fn fast_gpu_upward_extrapolation_still_discovers_large_prefill_immediately() {
         },
     ];
     for &c in &caps {
-        graphs.push(GraphDescriptor { output_bindings: vec![],
+        graphs.push(GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             name: format!("prefill-{c}"), kind: GraphKind::Prefill, sampling_mode: SamplingMode::General,
             confidence_width: 0, draft_tokens: 0, handle: 100 + c, batch_capacity: 1, token_capacity: c,
             packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
@@ -12208,6 +12232,7 @@ fn cold_seed_missing_gpu_timing_yields_to_waiting_decoder_then_retries_and_no_de
                 vision: crate::model::VisionCapabilities::disabled(),
                 draft_pages_per_request: 0,
                 completion_inputs: vec![],
+                async_grammar_graphs: vec![],
                 speculative_allocations: vec![],
                 state_rows_per_request: None,
                 core_parameters: vec![],
@@ -12216,31 +12241,31 @@ fn cold_seed_missing_gpu_timing_yields_to_waiting_decoder_then_retries_and_no_de
         .unwrap();
         s.prefill_graphs(&[128, 4096]).unwrap();
         s.graph_durations(&[
-            GraphDescriptor { output_bindings: vec![],
+            GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
                 name: "init-8".into(), kind: GraphKind::Init, sampling_mode: SamplingMode::General,
                 confidence_width: 0, draft_tokens: 0, handle: 1, batch_capacity: 8, token_capacity: 1,
                 packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
                 input_bindings: vec![], tuned_bindings: vec![],
             },
-            GraphDescriptor { output_bindings: vec![],
+            GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
                 name: "snap-8".into(), kind: GraphKind::Snapshot, sampling_mode: SamplingMode::General,
                 confidence_width: 0, draft_tokens: 0, handle: 2, batch_capacity: 8, token_capacity: 1,
                 packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
                 input_bindings: vec![], tuned_bindings: vec![],
             },
-            GraphDescriptor { output_bindings: vec![],
+            GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
                 name: "decode-1".into(), kind: GraphKind::Decode, sampling_mode: SamplingMode::General,
                 confidence_width: 0, draft_tokens: 0, handle: 11, batch_capacity: 1, token_capacity: 1,
                 packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
                 input_bindings: vec![], tuned_bindings: vec![],
             },
-            GraphDescriptor { output_bindings: vec![],
+            GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
                 name: "prefill-128".into(), kind: GraphKind::Prefill, sampling_mode: SamplingMode::General,
                 confidence_width: 0, draft_tokens: 0, handle: 101, batch_capacity: 1, token_capacity: 128,
                 packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
                 input_bindings: vec![], tuned_bindings: vec![],
             },
-            GraphDescriptor { output_bindings: vec![],
+            GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
                 name: "prefill-4096".into(), kind: GraphKind::Prefill, sampling_mode: SamplingMode::General,
                 confidence_width: 0, draft_tokens: 0, handle: 102, batch_capacity: 1, token_capacity: 4096,
                 packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
@@ -12390,6 +12415,7 @@ fn cold_seed_backoff_prompt_only_mixed_speculative_terminal_boundary_and_forced_
             vision: crate::model::VisionCapabilities::disabled(),
             draft_pages_per_request: 0,
             completion_inputs: vec![],
+            async_grammar_graphs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request: None,
             core_parameters: vec![],
@@ -12399,37 +12425,37 @@ fn cold_seed_backoff_prompt_only_mixed_speculative_terminal_boundary_and_forced_
     s.prefill_graphs(&[128, 4096]).unwrap();
     s.mixed_graphs(&[(2, 1, 256)]).unwrap();
     s.graph_durations(&[
-        GraphDescriptor { output_bindings: vec![],
+        GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             name: "init-8".into(), kind: GraphKind::Init, sampling_mode: SamplingMode::General,
             confidence_width: 0, draft_tokens: 0, handle: 1, batch_capacity: 8, token_capacity: 1,
             packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
             input_bindings: vec![], tuned_bindings: vec![],
         },
-        GraphDescriptor { output_bindings: vec![],
+        GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             name: "snap-8".into(), kind: GraphKind::Snapshot, sampling_mode: SamplingMode::General,
             confidence_width: 0, draft_tokens: 0, handle: 2, batch_capacity: 8, token_capacity: 1,
             packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
             input_bindings: vec![], tuned_bindings: vec![],
         },
-        GraphDescriptor { output_bindings: vec![],
+        GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             name: "decode-1".into(), kind: GraphKind::Decode, sampling_mode: SamplingMode::General,
             confidence_width: 0, draft_tokens: 0, handle: 11, batch_capacity: 1, token_capacity: 1,
             packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
             input_bindings: vec![], tuned_bindings: vec![],
         },
-        GraphDescriptor { output_bindings: vec![],
+        GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             name: "prefill-128".into(), kind: GraphKind::Prefill, sampling_mode: SamplingMode::General,
             confidence_width: 0, draft_tokens: 0, handle: 101, batch_capacity: 1, token_capacity: 128,
             packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
             input_bindings: vec![], tuned_bindings: vec![],
         },
-        GraphDescriptor { output_bindings: vec![],
+        GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             name: "prefill-4096".into(), kind: GraphKind::Prefill, sampling_mode: SamplingMode::General,
             confidence_width: 0, draft_tokens: 0, handle: 102, batch_capacity: 1, token_capacity: 4096,
             packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
             input_bindings: vec![], tuned_bindings: vec![],
         },
-        GraphDescriptor { output_bindings: vec![],
+        GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             name: "mixed-2-256".into(), kind: GraphKind::Mixed, sampling_mode: SamplingMode::General,
             confidence_width: 0, draft_tokens: 0, handle: 201, batch_capacity: 2, token_capacity: 1,
             packed_token_capacity: 0, prefill_capacity: 256, estimated_duration_ns: 0,
@@ -12638,6 +12664,7 @@ fn throughput_preset_with_terminal_cleanup_activates_cold_seed_and_backoff_yield
             vision: crate::model::VisionCapabilities::disabled(),
             draft_pages_per_request: 0,
             completion_inputs: vec![],
+            async_grammar_graphs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request: None,
             core_parameters: vec![],
@@ -12647,31 +12674,31 @@ fn throughput_preset_with_terminal_cleanup_activates_cold_seed_and_backoff_yield
     s.configure_policy(PolicyConfig::throughput()).unwrap();
     s.prefill_graphs(&[128, 4096]).unwrap();
     s.graph_durations(&[
-        GraphDescriptor { output_bindings: vec![],
+        GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             name: "init-8".into(), kind: GraphKind::Init, sampling_mode: SamplingMode::General,
             confidence_width: 0, draft_tokens: 0, handle: 1, batch_capacity: 8, token_capacity: 1,
             packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
             input_bindings: vec![], tuned_bindings: vec![],
         },
-        GraphDescriptor { output_bindings: vec![],
+        GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             name: "snap-8".into(), kind: GraphKind::Snapshot, sampling_mode: SamplingMode::General,
             confidence_width: 0, draft_tokens: 0, handle: 2, batch_capacity: 8, token_capacity: 1,
             packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
             input_bindings: vec![], tuned_bindings: vec![],
         },
-        GraphDescriptor { output_bindings: vec![],
+        GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             name: "decode-1".into(), kind: GraphKind::Decode, sampling_mode: SamplingMode::General,
             confidence_width: 0, draft_tokens: 0, handle: 11, batch_capacity: 1, token_capacity: 1,
             packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
             input_bindings: vec![], tuned_bindings: vec![],
         },
-        GraphDescriptor { output_bindings: vec![],
+        GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             name: "prefill-128".into(), kind: GraphKind::Prefill, sampling_mode: SamplingMode::General,
             confidence_width: 0, draft_tokens: 0, handle: 101, batch_capacity: 1, token_capacity: 128,
             packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
             input_bindings: vec![], tuned_bindings: vec![],
         },
-        GraphDescriptor { output_bindings: vec![],
+        GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             name: "prefill-4096".into(), kind: GraphKind::Prefill, sampling_mode: SamplingMode::General,
             confidence_width: 0, draft_tokens: 0, handle: 102, batch_capacity: 1, token_capacity: 4096,
             packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
@@ -12753,6 +12780,7 @@ fn packed_prefill_honors_active_age_cold_seed_backoff_and_upward_secant_guard() 
                 vision: crate::model::VisionCapabilities::disabled(),
                 draft_pages_per_request: 0,
                 completion_inputs: vec![],
+                async_grammar_graphs: vec![],
                 speculative_allocations: vec![],
                 state_rows_per_request: None,
                 core_parameters: vec![],
@@ -12763,19 +12791,19 @@ fn packed_prefill_honors_active_age_cold_seed_backoff_and_upward_secant_guard() 
         s.terminal_prefill_graphs(solo_caps).unwrap();
         s.packed_prefill_graphs(packed_shapes).unwrap();
         let mut graphs = vec![
-            GraphDescriptor { output_bindings: vec![],
+            GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
                 name: "init-16".into(), kind: GraphKind::Init, sampling_mode: SamplingMode::General,
                 confidence_width: 0, draft_tokens: 0, handle: 1, batch_capacity: 16, token_capacity: 1,
                 packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
                 input_bindings: vec![], tuned_bindings: vec![],
             },
-            GraphDescriptor { output_bindings: vec![],
+            GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
                 name: "snap-16".into(), kind: GraphKind::Snapshot, sampling_mode: SamplingMode::General,
                 confidence_width: 0, draft_tokens: 0, handle: 2, batch_capacity: 16, token_capacity: 1,
                 packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
                 input_bindings: vec![], tuned_bindings: vec![],
             },
-            GraphDescriptor { output_bindings: vec![],
+            GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
                 name: "decode-2".into(), kind: GraphKind::Decode, sampling_mode: SamplingMode::General,
                 confidence_width: 0, draft_tokens: 0, handle: 12, batch_capacity: 2, token_capacity: 1,
                 packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
@@ -12783,13 +12811,13 @@ fn packed_prefill_honors_active_age_cold_seed_backoff_and_upward_secant_guard() 
             },
         ];
         for &c in solo_caps {
-            graphs.push(GraphDescriptor { output_bindings: vec![],
+            graphs.push(GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
                 name: format!("prefill-{c}"), kind: GraphKind::Prefill, sampling_mode: SamplingMode::General,
                 confidence_width: 0, draft_tokens: 0, handle: 100 + c, batch_capacity: 1, token_capacity: c,
                 packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
                 input_bindings: vec![], tuned_bindings: vec![],
             });
-            graphs.push(GraphDescriptor { output_bindings: vec![],
+            graphs.push(GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
                 name: format!("tprefill-{c}"), kind: GraphKind::TerminalPrefill, sampling_mode: SamplingMode::General,
                 confidence_width: 0, draft_tokens: 0, handle: 1000 + c, batch_capacity: 1, token_capacity: c,
                 packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
@@ -12797,7 +12825,7 @@ fn packed_prefill_honors_active_age_cold_seed_backoff_and_upward_secant_guard() 
             });
         }
         for (idx, &(kind, batch, width, packed)) in packed_shapes.iter().enumerate() {
-            graphs.push(GraphDescriptor { output_bindings: vec![],
+            graphs.push(GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
                 name: format!("packed-{idx}-{batch}-{width}-{packed}"), kind,
                 sampling_mode: SamplingMode::General, confidence_width: 0, draft_tokens: 0,
                 handle: 2000 + idx, batch_capacity: batch, token_capacity: width,
@@ -12957,6 +12985,7 @@ fn open_reasoning_anchor_split_avoids_redundant_endpoint_and_tail_starvation() {
             estimated_duration_ns: ms * MS,
             input_bindings: vec![],
             output_bindings: vec![],
+            grammar_delivery: false,
         }
     }
 
@@ -12981,6 +13010,7 @@ fn open_reasoning_anchor_split_avoids_redundant_endpoint_and_tail_starvation() {
                 speculative_allocations: vec![],
                 core_parameters: vec![],
                 state_rows_per_request: None,
+                async_grammar_graphs: vec![],
             },
         )
         .unwrap();
@@ -13626,6 +13656,7 @@ fn restored_deep_only_speculative_refresh_commits_and_skips_shallow_refresh() {
             input_bindings: vec![],
             tuned_bindings: vec![],
             output_bindings: Vec::new(),
+            grammar_delivery: false,
         });
         graphs.push(GraphDescriptor {
             name: "spec-b4-w4".into(),
@@ -13642,6 +13673,7 @@ fn restored_deep_only_speculative_refresh_commits_and_skips_shallow_refresh() {
             input_bindings: vec![],
             tuned_bindings: vec![],
             output_bindings: Vec::new(),
+            grammar_delivery: false,
         });
         graphs
     };
@@ -13663,6 +13695,7 @@ fn restored_deep_only_speculative_refresh_commits_and_skips_shallow_refresh() {
                 vision: crate::model::VisionCapabilities::disabled(),
                 draft_pages_per_request: 0,
                 completion_inputs: vec![],
+                async_grammar_graphs: vec![],
                 speculative_allocations: vec![],
                 state_rows_per_request: None,
                 core_parameters: vec![],
@@ -13812,6 +13845,7 @@ fn coalescing_prefill_log_bonus_matches_reference_and_bounds_powered_evaluations
             input_bindings: vec![],
             tuned_bindings: vec![],
             output_bindings: Vec::new(),
+            grammar_delivery: false,
         });
     }
     let mut policy = PolicyConfig::default();
@@ -13834,6 +13868,7 @@ fn coalescing_prefill_log_bonus_matches_reference_and_bounds_powered_evaluations
             vision: crate::model::VisionCapabilities::disabled(),
             draft_pages_per_request: 0,
             completion_inputs: vec![],
+            async_grammar_graphs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request: None,
             core_parameters: vec![],
@@ -13977,6 +14012,7 @@ fn mixed_shallow_and_deep_speculative_cohorts_price_each_bin_consistently_and_al
         input_bindings: vec![],
         tuned_bindings: vec![],
         output_bindings: Vec::new(),
+        grammar_delivery: false,
     };
     let build = |graphs: &[GraphDescriptor]| {
         let mut s = RequestScheduler::new(
@@ -13996,6 +14032,7 @@ fn mixed_shallow_and_deep_speculative_cohorts_price_each_bin_consistently_and_al
                 vision: crate::model::VisionCapabilities::disabled(),
                 draft_pages_per_request: 0,
                 completion_inputs: vec![],
+                async_grammar_graphs: vec![],
                 speculative_allocations: vec![],
                 state_rows_per_request: None,
                 core_parameters: vec![],
@@ -14282,6 +14319,7 @@ fn speculative_refresh_probes_opposite_bin_of_winning_ordinary_shape() {
         input_bindings: vec![],
         tuned_bindings: vec![],
         output_bindings: Vec::new(),
+        grammar_delivery: false,
     };
     let build = |graphs: &[GraphDescriptor]| {
         let mut s = RequestScheduler::new(
@@ -14301,6 +14339,7 @@ fn speculative_refresh_probes_opposite_bin_of_winning_ordinary_shape() {
                 vision: crate::model::VisionCapabilities::disabled(),
                 draft_pages_per_request: 0,
                 completion_inputs: vec![],
+                async_grammar_graphs: vec![],
                 speculative_allocations: vec![],
                 state_rows_per_request: None,
                 core_parameters: vec![],
@@ -14471,6 +14510,7 @@ fn ttft_max_chunk_survives_resize_prefill_on_refused_interior_cut() {
                 vision: crate::model::VisionCapabilities::disabled(),
                 draft_pages_per_request: 0,
                 completion_inputs: vec![],
+                async_grammar_graphs: vec![],
                 speculative_allocations: vec![],
                 state_rows_per_request: None,
                 core_parameters: vec![],
@@ -14501,6 +14541,7 @@ fn ttft_max_chunk_survives_resize_prefill_on_refused_interior_cut() {
             input_bindings: vec![],
             tuned_bindings: vec![],
             output_bindings: vec![],
+            grammar_delivery: false,
         };
         let mut graphs = vec![
             mk("init-1".into(), GraphKind::Init, 1, 1, 0, 1, MS),
@@ -14616,4 +14657,196 @@ fn ttft_max_chunk_survives_resize_prefill_on_refused_interior_cut() {
             prefill_tokens
         );
     }
+}
+
+#[test]
+fn mixed_resize_prefill_and_discovery_respect_async_grammar_coverage() {
+    use crate::execution::GraphDescriptor;
+
+    let build = |measured: bool| {
+        let mut s = RequestScheduler::new(
+            [9; 32],
+            SchedulerLimits {
+                max_active: 4,
+                request_slots: 4,
+                max_sequence_tokens: 4_096,
+                prefill_chunk_size: 2_048,
+                pages: 1_024,
+                snapshots: 8,
+            },
+            SchedulerCapabilities {
+                completion_token_capacity: 1,
+                vocabulary: 1024,
+                page_tokens: 128,
+                vision: crate::model::VisionCapabilities::disabled(),
+                draft_pages_per_request: 0,
+                completion_inputs: vec![],
+                // Only Mixed(2, 1, 2048) declares grammar_delivery; Mixed(2, 1, 1024) does not.
+                async_grammar_graphs: vec![
+                    (GraphKind::Decode, 1, 0, 1, 0, 0),
+                    (GraphKind::Prefill, 1, 0, 512, 0, 0),
+                    (GraphKind::Prefill, 1, 0, 1024, 0, 0),
+                    (GraphKind::Prefill, 1, 0, 2048, 0, 0),
+                    (GraphKind::TerminalPrefill, 1, 0, 512, 0, 0),
+                    (GraphKind::TerminalPrefill, 1, 0, 1024, 0, 0),
+                    (GraphKind::TerminalPrefill, 1, 0, 2048, 0, 0),
+                    (GraphKind::Mixed, 2, 0, 1, 0, 2048),
+                ],
+                speculative_allocations: vec![],
+                state_rows_per_request: None,
+                core_parameters: vec![],
+            },
+        )
+        .unwrap();
+        s.policy = PolicyConfig {
+            checkpoint_extra_work_fraction: 1.0,
+            ..PolicyConfig::default()
+        };
+        s.prefill_graphs(&[512, 1024, 2048]).unwrap();
+        s.terminal_prefill_graphs(&[512, 1024, 2048]).unwrap();
+        s.mixed_graphs(&[(2, 1, 1024), (2, 1, 2048)]).unwrap();
+        let mk = |name: &str,
+                  kind: GraphKind,
+                  batch: usize,
+                  cap: usize,
+                  prefill: usize,
+                  handle: usize,
+                  ns: u64,
+                  gd: bool| GraphDescriptor {
+            name: name.into(),
+            kind,
+            sampling_mode: SamplingMode::General,
+            confidence_width: 0,
+            draft_tokens: 0,
+            handle,
+            batch_capacity: batch,
+            token_capacity: cap,
+            packed_token_capacity: 0,
+            prefill_capacity: prefill,
+            estimated_duration_ns: ns,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+            output_bindings: vec![],
+            grammar_delivery: gd,
+        };
+        let mut graphs = vec![
+            mk("init-1", GraphKind::Init, 1, 1, 0, 1, MS, false),
+            mk("decode-1", GraphKind::Decode, 1, 1, 0, 2, 20 * MS, true),
+            mk("snap-1", GraphKind::Snapshot, 1, 1, 0, 3, MS, false),
+            mk("p-512", GraphKind::Prefill, 1, 512, 0, 10, 10 * MS, true),
+            mk("p-1024", GraphKind::Prefill, 1, 1024, 0, 4, 25 * MS, true),
+            mk("p-2048", GraphKind::Prefill, 1, 2048, 0, 5, 40 * MS, true),
+            mk("t-512", GraphKind::TerminalPrefill, 1, 512, 0, 11, 11 * MS, true),
+            mk("t-1024", GraphKind::TerminalPrefill, 1, 1024, 0, 6, 26 * MS, true),
+            mk("t-2048", GraphKind::TerminalPrefill, 1, 2048, 0, 7, 41 * MS, true),
+        ];
+        if measured {
+            // Keep Mixed graphs strictly faster than solo prefill/decode, and close enough in
+            // latency that a 2-lane Mixed(2, 1, 2048) (prefill + decoder) outranks a 1-lane
+            // Mixed(2, 1, 1024) (prefill only) before resize_prefill runs.
+            graphs.push(mk("m-1024", GraphKind::Mixed, 2, 1, 1024, 8, 5_900_000, false));
+            graphs.push(mk("m-2048", GraphKind::Mixed, 2, 1, 2048, 9, 6_000_000, true));
+        } else {
+            graphs.push(mk("m-1024", GraphKind::Mixed, 2, 1, 1024, 8, 0, false));
+            graphs.push(mk("m-2048", GraphKind::Mixed, 2, 1, 2048, 9, 0, true));
+        }
+        s.measured_graph_durations(&graphs).unwrap();
+        s
+    };
+
+    // Case 1 & 2: checkpoint-cut adjustment in resize_prefill must not shrink Mixed(2, 1, 2048)
+    // down to Mixed(2, 1, 1024) (which lacks grammar_delivery) when either the prefill lane or
+    // the decode lane runs with async_grammar == true.
+    for (label, prefill_async, decode_async) in [
+        ("prefill lane async_grammar", true, false),
+        ("decode lane async_grammar", false, true),
+    ] {
+        let mut s = build(true);
+        let decoder = add(&mut s, 1, 256, 64);
+        ready(&mut s, &[decoder]);
+        if decode_async {
+            let req = s.request_mut(decoder).unwrap();
+            req.grammar_constrained = true;
+            req.async_grammar = true;
+        }
+        let prefill = add(&mut s, 2, 1024, 64);
+        {
+            let req = s.request_mut(prefill).unwrap();
+            req.message_boundaries = vec![768, 1024];
+            if prefill_async {
+                req.grammar_constrained = true;
+                req.async_grammar = true;
+            }
+        }
+        initialize(&mut s, prefill);
+        // Exhaust free snapshots so estimated_checkpoint_cut (768) differs from
+        // checkpoint_cut (1024), forcing available_plan_inner through resize_prefill.
+        s.free_snapshots.clear();
+        {
+            let req = s.request(prefill).unwrap();
+            assert_eq!(s.estimated_checkpoint_cut(req), Some(768));
+            assert_eq!(s.checkpoint_cut(req), Some(1024));
+            assert_eq!(s.prefill_work(req, 2048), 768);
+            assert_eq!(s.prefill_work_through(req, 2048, Some(1024)), 1024);
+        }
+        let plan = s.plan().unwrap();
+        assert_eq!(plan.kind, GraphKind::Mixed, "{label}: expected Mixed plan");
+        assert_eq!(
+            plan.lanes.len(),
+            2,
+            "{label}: expected both prefill and decode lanes in Mixed plan"
+        );
+        let mixed_step = plan.step.mixed.as_ref().unwrap();
+        assert_eq!(
+            mixed_step.prefill_capacity, 2048,
+            "{label}: resize_prefill must not shrink onto Mixed(2, 1, 1024) without grammar_delivery"
+        );
+        assert_eq!(plan.lanes[mixed_step.prefill_row.unwrap()].tokens, 1024);
+    }
+
+    // Case 3: unmeasured Mixed(2, 1, 2048) discovery must not be suppressed by smaller
+    // Mixed(2, 1, 1024) when Mixed(2, 1, 1024) is disallowed for active async-grammar requests.
+    let mut s = build(false);
+    let decoder = add(&mut s, 1, 256, 64);
+    ready(&mut s, &[decoder]);
+    {
+        let req = s.request_mut(decoder).unwrap();
+        req.grammar_constrained = true;
+        req.async_grammar = true;
+    }
+    let prefill = add(&mut s, 2, 1024, 64);
+    {
+        let req = s.request_mut(prefill).unwrap();
+        req.grammar_constrained = true;
+        req.async_grammar = true;
+    }
+    initialize(&mut s, prefill);
+    let plan = s.plan().unwrap();
+    assert_eq!(
+        plan.kind,
+        GraphKind::Mixed,
+        "unmeasured Mixed(2, 1, 2048) must be discovered when Mixed(2, 1, 1024) lacks grammar_delivery"
+    );
+    assert_eq!(plan.step.mixed.as_ref().unwrap().prefill_capacity, 2048);
+
+    // Case 4: unmeasured Mixed(2, 1, 2048) decode-only discovery must not be suppressed when an
+    // unconstrained decoder is co-active with an async-grammar decoder and Mixed(2, 1, 1024)
+    // lacks grammar_delivery.
+    let mut s = build(false);
+    let unconstrained_decoder = add(&mut s, 1, 256, 64);
+    let constrained_decoder = add(&mut s, 2, 256, 64);
+    ready(&mut s, &[unconstrained_decoder, constrained_decoder]);
+    {
+        let req = s.request_mut(constrained_decoder).unwrap();
+        req.grammar_constrained = true;
+        req.async_grammar = true;
+    }
+    let plan = s.plan().unwrap();
+    assert_eq!(
+        plan.kind,
+        GraphKind::Mixed,
+        "unmeasured Mixed(2, 1, 2048) decode-only must not be skipped while a co-active async-grammar decoder requires it"
+    );
+    assert_eq!(plan.lanes.len(), 2);
+    assert_eq!(plan.step.mixed.as_ref().unwrap().prefill_capacity, 2048);
 }

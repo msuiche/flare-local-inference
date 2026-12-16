@@ -62,9 +62,6 @@ pub enum AdmissionGrammar {
     /// Device grammar masking is disabled (`GrammarEnabled = 0`, all-ones mask).
     #[default]
     Disabled,
-    /// Device grammar masking is enabled (`GrammarEnabled = 1`) with an all-ones mask
-    /// so non-speculative requests can toggle masks in place without `Restore`.
-    UnmaskedEnabled,
     /// Device grammar masking is enabled (`GrammarEnabled = 1`) with an explicit mask.
     Masked(Vec<i32>),
 }
@@ -77,14 +74,14 @@ impl AdmissionGrammar {
     pub fn mask(&self) -> Option<&[i32]> {
         match self {
             Self::Masked(mask) => Some(mask.as_slice()),
-            Self::Disabled | Self::UnmaskedEnabled => None,
+            Self::Disabled => None,
         }
     }
 
     pub fn mask_mut(&mut self) -> Option<&mut Vec<i32>> {
         match self {
             Self::Masked(mask) => Some(mask),
-            Self::Disabled | Self::UnmaskedEnabled => None,
+            Self::Disabled => None,
         }
     }
 }
@@ -171,7 +168,6 @@ impl Admission {
             prompt.tokens.len(),
             ignore_eos,
             grammar_constrained,
-            grammar_constrained,
             None,
         )
     }
@@ -185,7 +181,6 @@ impl Admission {
         initial_prompt_tokens: usize,
         ignore_eos: bool,
         grammar_mask_active: bool,
-        grammar_enabled: bool,
         mask_override: Option<Vec<i32>>,
     ) -> Result<Self> {
         let grammar = if let Some(mask) = mask_override {
@@ -195,7 +190,6 @@ impl Admission {
                 Some(grammar) if grammar_mask_active => {
                     AdmissionGrammar::Masked(grammar.mask().to_vec())
                 }
-                Some(_) if grammar_enabled => AdmissionGrammar::UnmaskedEnabled,
                 _ => AdmissionGrammar::Disabled,
             }
         };

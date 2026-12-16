@@ -256,9 +256,13 @@ Execution.max_active.next_power_of_two()`, `draft_capacity` in
 The terminal completion reports offers, accepted drafts, and emitted tokens,
 validated against lane ceilings and `P` before advancing state. Compatible
 decode, speculative, and barrier-free non-terminal prefill graphs may occupy
-both frames; grammar constraints, host-fed pending tokens, history inputs,
-unknown/stale costs, checkpoint/logprobs barriers, and phase transitions require
-completion feedback. String and token-sequence host stops do not disable
+both frames; synchronous host-uploaded grammar constraints, host-fed pending
+tokens, history inputs, unknown/stale costs, checkpoint/logprobs barriers, and
+phase transitions require completion feedback. Cores declaring
+`Execution.grammar_delivery` evaluate conditional grammar masks asynchronously
+mid-graph across draft prefixes, keeping two-frame pipelining and full
+speculative widths active on participating graphs without a host feedback
+barrier. String and token-sequence host stops do not disable
 two-frame pipelining or force width one (a matched stop retires any in-flight
 frame without leaking output or publishing a checkpoint). Cancellation keeps
 slots, pages, mailboxes, scratch, and owners through the terminal fence. Engram

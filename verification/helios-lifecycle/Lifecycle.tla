@@ -8,7 +8,6 @@ Slots == {0, 1}
 Free == 0
 Live == 1
 Retiring == 2
-Paused == 3
 
 Members(mask) == CASE mask = 1 -> {0}
                   [] mask = 2 -> {1}
@@ -64,19 +63,14 @@ Complete(before, after) ==
                              IF s \in released THEN 0 ELSE before.lastUse[s]]]
 
 Cancel(before, after, slot) ==
-    /\ before.phase[slot] \in {Live, Paused}
+    /\ before.phase[slot] = Live
     /\ LET waiting == before.lastUse[slot] > before.completed
        IN after = [before EXCEPT !.phase[slot] = IF waiting THEN Retiring ELSE Free,
                                 !.lastUse[slot] = IF waiting THEN @ ELSE 0,
                                 !.grammar[slot] = 0]
 
-PauseForPark(before, after, slot) ==
-    /\ before.phase[slot] = Live
-    /\ \E i \in 1..Len(before.queue) : slot \in before.queue[i].members
-    /\ after = [before EXCEPT !.phase[slot] = Paused]
-
 FinishForPark(before, after, slot) ==
-    /\ before.phase[slot] \in {Live, Paused}
+    /\ before.phase[slot] = Live
     /\ ~\E i \in 1..Len(before.queue) : slot \in before.queue[i].members
     /\ after = [before EXCEPT !.phase[slot] = Live]
 
@@ -96,7 +90,6 @@ Next == (\E s \in Slots : Admit(state, state', s))
      \/ (\E mask \in 1..3, barrier \in 0..1, prefill \in 0..1 : Commit(state, state', mask, barrier, prefill))
      \/ Complete(state, state')
      \/ (\E s \in Slots : Cancel(state, state', s))
-     \/ (\E s \in Slots : PauseForPark(state, state', s))
      \/ (\E s \in Slots : FinishForPark(state, state', s))
      \/ (\E s \in Slots : ToggleGrammar(state, state', s))
      \/ UnconfirmedDrain(state, state')
@@ -105,7 +98,7 @@ Next == (\E s \in Slots : Admit(state, state', s))
 WellTyped(st) ==
     /\ st.submitted \in 0..MaxSubmissions
     /\ st.completed \in 0..st.submitted
-    /\ st.phase \in [Slots -> {Free, Live, Retiring, Paused}]
+    /\ st.phase \in [Slots -> {Free, Live, Retiring}]
     /\ st.generation \in [Slots -> 1..MaxGeneration]
     /\ st.lastUse \in [Slots -> 0..st.submitted]
     /\ st.grammar \in [Slots -> {0, 1}]
@@ -140,7 +133,7 @@ FeedbackIsExclusiveAt(st) ==
                       /\ st.queue[2].prefill = 1)
 
 GrammarRequiresFeedbackBarrierAt(st) ==
-    /\ \A s \in Slots : st.grammar[s] = 1 => st.phase[s] \in {Live, Paused}
+    /\ \A s \in Slots : st.grammar[s] = 1 => st.phase[s] = Live
     /\ \A i \in 1..Len(st.queue) :
         (\E s \in st.queue[i].members : st.grammar[s] = 1) =>
             /\ st.queue[i].barrier = 1
@@ -202,7 +195,6 @@ AllowedEdge(edge) ==
          [] action[1] = 4 -> Cancel(before, after, action[2])
          [] action[1] = 5 -> UnconfirmedDrain(before, after)
          [] action[1] = 6 -> ConfirmedDrain(before, after)
-         [] action[1] = 7 -> PauseForPark(before, after, action[2])
          [] action[1] = 8 -> FinishForPark(before, after, action[2])
          [] action[1] = 9 -> ToggleGrammar(before, after, action[2])
          [] OTHER -> FALSE

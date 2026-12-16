@@ -327,6 +327,7 @@ fn generic_core_parameters_resolve_pack_and_enforce_text_forward_contracts() {
         draft_tokens: 0,
         confidence_width: 0,
         output_bindings: vec![],
+        grammar_delivery: false,
         sampling_mode: crate::execution::SamplingMode::General,
         handle: 0,
         input_bindings: vec![crate::execution::InputBinding {
@@ -1413,6 +1414,7 @@ fn mixed_manifest(config: &mut ModelConfig, width: usize) -> crate::execution::E
         manifest.graphs.push(GraphDescriptor { tuned_bindings: vec![], confidence_width: 0, draft_tokens: 0,
             packed_token_capacity: 0,
             output_bindings: vec![],
+            grammar_delivery: false,
             name,
             kind: GraphKind::Mixed,
             sampling_mode: SamplingMode::General,
@@ -1758,6 +1760,7 @@ fn legacy_bracketed_core_omitting_patch_features_loads_and_stages_1176_wide_pixe
             input_bindings: bindings,
             output_bindings: vec![],
             tuned_bindings: vec![],
+            grammar_delivery: false,
         });
         for (index, graph) in m.graphs.iter_mut().enumerate() {
             graph.handle = index + 1;
@@ -2121,87 +2124,6 @@ fn grammar_mask_cache_discards_unsubmitted_rows_after_pack_error() {
     let uploaded: usize = inputs.uploads().iter().filter(|u| u.buffer == "sampling_grammar_mask").map(|u| u.bytes.len()).sum();
     assert_eq!(uploaded, 2 * words * 4, "the failed pack uploaded neither row");
     pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
-    assert!(!inputs.uploads().iter().any(|u| u.buffer == "sampling_grammar_mask"));
-}
-
-#[test]
-fn grammar_enabled_unmasked_packs_enabled_with_cached_all_ones_mask_and_toggles_in_place() {
-    use crate::scheduler::{ScheduledLane, ScheduledStep};
-
-    let (config, manifest, scheduler, mut admissions, step) = grammar_packing_fixture();
-    let words = config.contract.vocabulary.div_ceil(32);
-    let mut inputs = Inputs::new(&config, &manifest).unwrap();
-
-    // Non-speculative unmasked reasoning initializes `grammar_enabled = 1` with `grammar_mask = None`
-    // (all-ones mask) so `Init` sets GPU `grammar_enabled[slot] = 1` while `Decode` caches the
-    // all-ones mask and in-place mask toggling immediately enforces constraints.
-    let h = step.lanes[0].request;
-    let slot = h.slot as usize;
-    admissions[slot].as_mut().unwrap().grammar = AdmissionGrammar::UnmaskedEnabled;
-    let init = ScheduledStep {
-        draft_tokens: 0,
-        packed_token_capacity: 0,
-        kind: GraphKind::Init,
-        batch_capacity: 1,
-        token_capacity: 1,
-        mixed: None,
-        lanes: vec![ScheduledLane {
-            request: h,
-            start_position: 0,
-            tokens: 0,
-        }],
-        requires_feedback: true,
-    };
-    pack_inputs(&mut inputs, &config, &scheduler, &init, &admissions).unwrap();
-    let enabled_upload = inputs
-        .uploads()
-        .into_iter()
-        .find(|u| u.buffer == "admission_grammar_enabled")
-        .expect("Init must upload admission_grammar_enabled");
-    assert_eq!(i32::from_le_bytes(enabled_upload.bytes[..4].try_into().unwrap()), 1);
-    let init_mask = inputs
-        .uploads()
-        .into_iter()
-        .find(|u| u.buffer == "admission_grammar_mask")
-        .expect("Init must upload all-ones admission_grammar_mask");
-    assert_eq!(init_mask.bytes.len(), words * 4);
-    assert!(init_mask.bytes.iter().all(|&b| b == 0xff));
-
-    // Decode step caches all-ones mask on first pack, omits upload on second pack, and uploads
-    // exact constrained mask immediately when toggled in place.
-    let mut decode = step;
-    decode.lanes = vec![ScheduledLane {
-        request: h,
-        start_position: 1,
-        tokens: 1,
-    }];
-    pack_inputs(&mut inputs, &config, &scheduler, &decode, &admissions).unwrap();
-    assert!(inputs
-        .uploads()
-        .iter()
-        .any(|u| u.buffer == "sampling_grammar_mask" && u.bytes.iter().all(|&b| b == 0xff)));
-    pack_inputs(&mut inputs, &config, &scheduler, &decode, &admissions).unwrap();
-    assert!(!inputs.uploads().iter().any(|u| u.buffer == "sampling_grammar_mask"));
-
-    let mut constrained = vec![0i32; words];
-    constrained[0] = 1 << 5;
-    admissions[slot].as_mut().unwrap().grammar = AdmissionGrammar::Masked(constrained);
-    pack_inputs(&mut inputs, &config, &scheduler, &decode, &admissions).unwrap();
-    let mask_upload = inputs
-        .uploads()
-        .into_iter()
-        .find(|u| u.buffer == "sampling_grammar_mask")
-        .expect("in-place mask toggle must upload constrained mask");
-    assert_eq!(i32::from_le_bytes(mask_upload.bytes[..4].try_into().unwrap()), 1 << 5);
-
-    // Toggling back to unmasked reasoning re-uploads all-ones once and caches it again.
-    admissions[slot].as_mut().unwrap().grammar = AdmissionGrammar::UnmaskedEnabled;
-    pack_inputs(&mut inputs, &config, &scheduler, &decode, &admissions).unwrap();
-    assert!(inputs
-        .uploads()
-        .iter()
-        .any(|u| u.buffer == "sampling_grammar_mask" && u.bytes.iter().all(|&b| b == 0xff)));
-    pack_inputs(&mut inputs, &config, &scheduler, &decode, &admissions).unwrap();
     assert!(!inputs.uploads().iter().any(|u| u.buffer == "sampling_grammar_mask"));
 }
 

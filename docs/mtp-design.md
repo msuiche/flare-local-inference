@@ -96,48 +96,59 @@ layout rather than truncating to a non-speculative one-column binding. Because
 width-one speculative graphs still absorb draft feedback, their cost differs
 from non-speculative decode.
 
-## Grammar barriers, open reasoning, and host stops
+## Grammar enforcement, TMLv0 frame recovery, and host stops
 
-Device-generated drafts cannot reuse a single grammar mask across conditional
-positions, so active device grammar masks restrict speculative requests to
-width one with a step-level feedback barrier until host grammar state and
-uploaded masks are ready.
+Device-generated drafts cannot reuse a single static grammar mask across
+conditional positions. Helios enforces request grammars uniformly across both
+reasoning and structured-answer spans through one of two mechanisms selected
+from core metadata, with no host-unmasked reasoning rollback or `</think>`
+transition path:
 
-Inside an open reasoning region declared by the output envelope (including
-reasoning after a constrained recipient or content header), the host validates
-emitted tokens without recomputing the vocabulary mask. Non-speculative cores
-keep a feedback barrier with `GrammarEnabled` active and a cached all-ones
-mask, toggling in place on close/re-open without thinking-budget expansion (or
-snapshotting and restoring when budget expansion applies). Speculative cores
-run open reasoning unmasked at full speculative widths with two-frame
-pipelining:
+- **Synchronous host-uploaded masks (cores omitting
+  `Execution.grammar_delivery`):** active device grammar masks restrict
+  speculative requests to width one with a step-level feedback barrier until
+  host grammar state and uploaded masks are ready.
+- **Asynchronous mid-graph grammar delivery (cores declaring
+  `Execution.grammar_delivery` and `ExecutionGraph.grammar_delivery = true`):**
+  constrained speculative requests run at full speculative widths (`W > 1`)
+  with two-frame pipelining and zero host feedback barrier across both open
+  reasoning and structured outputs. Immediately after draft proposal generation
+  and before target layer execution, the captured graph publishes active lane
+  descriptors, depth-1 committed tokens (for pipelined commit carryover across
+  the two-frame window), and draft proposals into `mailbox_buffer`
+  (`Memory::MappedHost`) via `ignition/components/grammar_delivery.py`. While
+  target layers execute on the GPU, the `flare-grammar` host worker advances
+  each constrained lane's `llguidance` parser through any unapplied committed
+  tokens, evaluates conditional bitmasks across `[pending, d[0], ..., d[K-1]]`
+  in parallel across lanes, aliases unreachable rows behind an invalid draft to
+  the last reachable row's mask, isolates any per-lane parser error into
+  all-zero fail-closed masks (failing only that lane with
+  `INVALID_DISTRIBUTION`), stages compact mask rows into two-frame pinned host
+  memory, copies only active rows to device on a dedicated grammar transfer
+  stream, and releases the stream wait preceding `ready_event`. Before logit
+  masking, `PreparedGrammarWait` awaits `ready_event`, and target/single-token
+  score kernels index `row_mask_index` into compact `masks` rows (falling back
+  to any `one_shot_mask` when a row is `-1`). Steps with zero active
+  asynchronous-grammar lanes bypass the worker via a host-staged all-`-1` index
+  copy. `Mixed` graphs without `grammar_delivery = true` exclude
+  asynchronous-grammar requests; when an explicit thinking-token budget injects
+  a closing delimiter (`reasoning_cut`), Helios reclaims the lane's parser from
+  `flare-grammar`, advances it across the injected close token, and parks the
+  request for readmission.
 
-- **In-place toggle:** with no burst overshoot, no queued second frame, and no
-  thinking-budget expansion, cores binding `ValueSource::GrammarEnabled` toggle
-  the constraint, `GrammarEnabled`, and mask in place on the live slot.
-- **Drain and checkpoint readmission:** with no burst overshoot when sampling
-  graphs omit `ValueSource::GrammarEnabled`, thinking-budget expansion applies,
-  or a second frame is in flight, Helios pauses slot scheduling while the
-  in-flight frame drains; if `consumed_tokens <= exact_len`, it publishes a
-  terminal checkpoint (`Snapshot` -> `finish`) and readmits via `Restore`
-  (`Prefill(1)` or `Resume`) with the updated grammar mode.
-- **Cancel and mask resync:** on burst overshoot, a draining second frame
-  passing the boundary, or host grammar rejection, Helios suppresses overshoot
-  tokens, cancels the slot without publishing a terminal snapshot, syncs the
-  mask at the exact boundary prefix, and readmits with device grammar masking.
-
-Unconstrained TMLv0 chat requests reuse the same `grammar_constrained` width-1
-feedback barrier and transition helpers only on rare frame-protocol violations:
-`TmlFrameGuard` leaves `grammar_constrained = false` on the common path so full
-speculative widths and two-frame pipelining stay active, and on a multi-token
-violation rolls back before the offending token and readmits with a single-step
-`one_shot_mask` (`grammar_constrained = true`). After that masked token is
-accepted, the runtime clears `one_shot_mask` and returns to unconstrained
-decoding via `decide_grammar_transition` (in-place toggle on cores binding
-`ValueSource::GrammarEnabled`, checkpoint-preserving park otherwise, or skip if
-the slot is already preempted, failed, or finishing). On a singleton recovery
-it injects the legal control token and parks unconstrained; on empty-frame spin
-or intervention cap it terminates cleanly via `Termination::ProtocolStop`.
+Unconstrained TMLv0 chat requests reuse the synchronous width-1 feedback
+barrier only on rare frame-protocol violations: `TmlFrameGuard` leaves
+`grammar_constrained = false` on the common path so full speculative widths and
+two-frame pipelining stay active, and on a multi-token violation rolls back
+before the offending token and readmits with a single-step `one_shot_mask`
+(`grammar_constrained = true`). After that masked token is accepted, the
+runtime clears `one_shot_mask` and returns to unconstrained decoding (in-place
+toggle on cores binding `ValueSource::GrammarEnabled`, checkpoint-preserving
+`finish_for_park` when non-deferred otherwise, rollback on deferred prefill, or
+skip if the slot is already preempted, failed, or finishing). On a singleton
+recovery it injects the legal control token and parks unconstrained; on
+empty-frame spin or intervention cap it terminates cleanly via
+`Termination::ProtocolStop`.
 
 Host-evaluated custom stops (stop strings and token sequences) run at full
 speculative widths with two-frame pipelining and no feedback barrier. On

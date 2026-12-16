@@ -166,6 +166,7 @@ pub(super) fn manifest() -> ExecutionManifest {
     ];
     let graph = GraphDescriptor { tuned_bindings: vec![], confidence_width: 0, draft_tokens: 0, packed_token_capacity: 0,
         output_bindings: vec![],
+        grammar_delivery: false,
         name: "decode4".into(),
         kind: GraphKind::Decode,
         sampling_mode: SamplingMode::General,
@@ -194,6 +195,7 @@ pub(super) fn manifest() -> ExecutionManifest {
     };
     ExecutionManifest { completion_token_capacity: 16, tuning_graphs: vec![], persistent_workers: vec![],
         engram: None,
+        grammar_delivery: None,
         collectives: None,
         async_transfers: None,
         cache: None,
@@ -1694,4 +1696,210 @@ fn output_readback_manifest_validation_checks_generic_bindings_drain_and_overlap
             .collect::<Vec<_>>(),
         ["out_sidecar"]
     );
+}
+
+#[test]
+fn mixed_graph_sampling_rows_and_grammar_delivery_validation_cover_decode_only_cohorts() {
+    let mut base = manifest();
+    let req_cap = base.request_capacity();
+    let commit_cap = base.completion_token_capacity;
+    let mask_words = 4;
+
+    // Mixed(B=4, W=6, prefill=64): decode-only cohorts need B * W = 24 sampling rows,
+    // not 1 + (B - 1) * W = 19.
+    let mut mixed = base.graphs[0].clone();
+    mixed.name = "mixed_b4_w6_p64".into();
+    mixed.handle = 0x7777;
+    mixed.kind = GraphKind::Mixed;
+    mixed.batch_capacity = 4;
+    mixed.token_capacity = 6;
+    mixed.draft_tokens = 0;
+    mixed.prefill_capacity = 64;
+    mixed.packed_token_capacity = 0;
+    mixed.grammar_delivery = true;
+    assert_eq!(mixed.sampling_rows(), 24);
+
+    base.buffers.push(BufferDescriptor {
+        name: "prefill_row".into(),
+        address: 0x30_0000,
+        nbytes: 4,
+        dtype: Dtype::Int32,
+        shape: vec![1],
+        strides: vec![1],
+    });
+    let prefill_row_offset = base.input_frame_bytes;
+    mixed.input_bindings.push(InputBinding {
+        buffer_name: "prefill_row".into(),
+        host_offset: prefill_row_offset,
+        nbytes: 4,
+    });
+    base.input_frame_bytes = prefill_row_offset + 8;
+    base.graphs.push(mixed);
+
+    let attach_grammar = |m: &mut ExecutionManifest, max_packed_rows: usize| {
+        let controller = crate::grammar_delivery::Controller::new_for_test(
+            crate::grammar_delivery::Descriptor {
+                mailbox_buffer: "grammar_proposal_mailbox".into(),
+                row_mask_index_buffer: "grammar_row_mask_index".into(),
+                masks_buffer: "grammar_masks".into(),
+                ready_event: "grammar_ready".into(),
+                max_packed_rows,
+                mask_words,
+                commit_token_capacity: commit_cap,
+                readiness_interval: None,
+            },
+            req_cap,
+            commit_cap,
+        )
+        .unwrap();
+        m.grammar_delivery = Some(crate::grammar_delivery::Binding {
+            controller,
+            event: 0x1234,
+        });
+        let mb_words = crate::grammar_delivery::mailbox_words(req_cap, commit_cap).unwrap();
+        m.buffers.push(BufferDescriptor {
+            name: "grammar_proposal_mailbox".into(),
+            address: 0x40_0000,
+            nbytes: mb_words * 8,
+            dtype: Dtype::Int64,
+            shape: vec![mb_words],
+            strides: vec![1],
+        });
+        m.buffers.push(BufferDescriptor {
+            name: "grammar_row_mask_index".into(),
+            address: 0x50_0000,
+            nbytes: max_packed_rows * 4,
+            dtype: Dtype::Int32,
+            shape: vec![max_packed_rows],
+            strides: vec![1],
+        });
+        m.buffers.push(BufferDescriptor {
+            name: "grammar_masks".into(),
+            address: 0x60_0000,
+            nbytes: max_packed_rows * mask_words * 4,
+            dtype: Dtype::Int32,
+            shape: vec![max_packed_rows, mask_words],
+            strides: vec![mask_words, 1],
+        });
+    };
+
+    // max_packed_rows = 19 (1 + 3 * 6) must be rejected.
+    let mut undersized = base.clone();
+    attach_grammar(&mut undersized, 19);
+    let err = undersized
+        .validate()
+        .expect_err("Mixed grammar_delivery graph must reject max_packed_rows < B * W")
+        .to_string();
+    assert!(err.contains("24"), "unexpected error: {err}");
+
+    // max_packed_rows = 24 (4 * 6) is accepted.
+    let mut sized = base;
+    attach_grammar(&mut sized, 24);
+    sized.validate().unwrap();
+}
+
+#[test]
+fn grammar_delivery_manifest_rejects_overlapping_engram_readiness_interval() {
+    use crate::engram::{Binding, Index, Plane, Shared, Table};
+
+    let make_manifest = |readiness_intervals: usize, grammar_interval: usize| {
+        let mut m = manifest();
+        let req_cap = m.request_capacity();
+        let commit_cap = m.completion_token_capacity;
+        let max_packed_rows = 8;
+        let mask_words = 4;
+        let shared = Shared::layout_fixture(
+            Index {
+                tables: vec![Table {
+                    layer: 1,
+                    planes: crate::engram::Planes::two(
+                        Plane::single(0, 0, 25600, 256),
+                        Plane::single(0, 0, 800, 8),
+                    ),
+                    partition: None,
+                    heads: 24,
+                    per_rank: false,
+                    weights: "weights".into(),
+                    scales: Some("scales".into()),
+                    hashes: "hashes".into(),
+                    event: "ready".into(),
+                    request: Some("requests".into()),
+                    prefetch: None,
+                }],
+            },
+            1,
+        );
+        m.engram = Some(Binding {
+            shared,
+            rank: 0,
+            events: vec![0x5555],
+        });
+        let controller = crate::grammar_delivery::Controller::new_for_test(
+            crate::grammar_delivery::Descriptor {
+                mailbox_buffer: "grammar_proposal_mailbox".into(),
+                row_mask_index_buffer: "grammar_row_mask_index".into(),
+                masks_buffer: "grammar_masks".into(),
+                ready_event: "grammar_ready".into(),
+                max_packed_rows,
+                mask_words,
+                commit_token_capacity: commit_cap,
+                readiness_interval: Some(grammar_interval),
+            },
+            req_cap,
+            commit_cap,
+        )
+        .unwrap();
+        m.grammar_delivery = Some(crate::grammar_delivery::Binding {
+            controller,
+            event: 0x1234,
+        });
+        let mb_words = crate::grammar_delivery::mailbox_words(req_cap, commit_cap).unwrap();
+        m.buffers.push(BufferDescriptor {
+            name: "grammar_proposal_mailbox".into(),
+            address: 0x40_0000,
+            nbytes: mb_words * 8,
+            dtype: Dtype::Int64,
+            shape: vec![mb_words],
+            strides: vec![1],
+        });
+        m.buffers.push(BufferDescriptor {
+            name: "grammar_row_mask_index".into(),
+            address: 0x50_0000,
+            nbytes: max_packed_rows * 4,
+            dtype: Dtype::Int32,
+            shape: vec![max_packed_rows],
+            strides: vec![1],
+        });
+        m.buffers.push(BufferDescriptor {
+            name: "grammar_masks".into(),
+            address: 0x60_0000,
+            nbytes: max_packed_rows * mask_words * 4,
+            dtype: Dtype::Int32,
+            shape: vec![max_packed_rows, mask_words],
+            strides: vec![mask_words, 1],
+        });
+        let cols = readiness_intervals * 3;
+        m.buffers.push(BufferDescriptor {
+            name: "readiness_timestamps".into(),
+            address: 0x70_0000,
+            nbytes: 2 * cols * 8,
+            dtype: Dtype::Int64,
+            shape: vec![2, cols],
+            strides: vec![cols, 1],
+        });
+        m
+    };
+
+    // Overlapping interval 0 (engram uses interval 0) must be rejected.
+    let err = make_manifest(2, 0)
+        .validate()
+        .expect_err("grammar readiness_interval overlapping engram must fail")
+        .to_string();
+    assert!(err.contains("engram"), "unexpected error: {err}");
+
+    // Extra unused intervals beyond engram + grammar must be rejected.
+    assert!(make_manifest(3, 1).validate().is_err());
+
+    // Interval 1 with 2 total intervals (1 engram + 1 grammar) is accepted.
+    make_manifest(2, 1).validate().unwrap();
 }

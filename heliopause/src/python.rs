@@ -255,6 +255,13 @@ pub(crate) fn execution_manifest(value: &Bound<'_, PyAny>) -> PyResult<Execution
                 }
                 _ => Vec::new(),
             },
+            grammar_delivery: graph
+                .get_item("grammar_delivery")
+                .ok()
+                .filter(|v| !v.is_none())
+                .map(|v| v.extract::<bool>())
+                .transpose()?
+                .unwrap_or(false),
             input_bindings,
             tuned_bindings,
         });
@@ -343,21 +350,81 @@ pub(crate) fn execution_manifest(value: &Bound<'_, PyAny>) -> PyResult<Execution
         Err(error) if error.is_instance_of::<pyo3::exceptions::PyKeyError>(value.py()) => {}
         Err(error) => return Err(error),
     }
+    let context = field!(value, "context", usize);
+    let device = field!(value, "device", i32);
+    let max_active = field!(value, "max_active", usize);
+    let completion_token_capacity = helios_core::execution::resolve_completion_token_capacity(
+        match value.get_item("completion_token_capacity") {
+            Ok(value) => value.extract::<u32>()?,
+            Err(error) if error.is_instance_of::<pyo3::exceptions::PyKeyError>(value.py()) => 0,
+            Err(error) => return Err(error),
+        },
+    );
+    let grammar_delivery = match value.get_item("grammar_delivery") {
+        Ok(gd) if !gd.is_none() => {
+            let desc = helios_core::grammar_delivery::Descriptor {
+                mailbox_buffer: field!(gd, "mailbox_buffer", String),
+                row_mask_index_buffer: field!(gd, "row_mask_index_buffer", String),
+                masks_buffer: field!(gd, "masks_buffer", String),
+                ready_event: field!(gd, "ready_event", String),
+                max_packed_rows: field!(gd, "max_packed_rows", usize),
+                mask_words: field!(gd, "mask_words", usize),
+                commit_token_capacity: field!(gd, "commit_token_capacity", usize),
+                readiness_interval: match gd.get_item("readiness_interval") {
+                    Ok(v) if !v.is_none() => Some(v.extract::<usize>()?),
+                    Ok(_) => None,
+                    Err(error)
+                        if error.is_instance_of::<pyo3::exceptions::PyKeyError>(value.py()) =>
+                    {
+                        None
+                    }
+                    Err(error) => return Err(error),
+                },
+            };
+            let request_capacity = max_active.checked_next_power_of_two().ok_or_else(|| {
+                PyValueError::new_err("max_active overflow while sizing grammar delivery")
+            })?;
+            desc.validate(request_capacity, completion_token_capacity)
+                .map_err(|error| PyValueError::new_err(error.to_string()))?;
+            let event = match gd.get_item("ready_event_handle") {
+                Ok(v) if !v.is_none() => v.extract::<usize>()?,
+                _ => {
+                    return Err(PyValueError::new_err(
+                        "grammar_delivery requires ready_event_handle for in-process execution",
+                    ));
+                }
+            };
+            if event == 0 {
+                return Err(PyValueError::new_err(
+                    "grammar_delivery ready_event_handle must be nonzero",
+                ));
+            }
+            let controller = helios_core::grammar_delivery::Controller::new(
+                desc,
+                request_capacity,
+                completion_token_capacity,
+                context,
+                device,
+            )
+            .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+            Some(helios_core::grammar_delivery::Binding { controller, event })
+        }
+        Ok(_) => None,
+        Err(error) if error.is_instance_of::<pyo3::exceptions::PyKeyError>(value.py()) => None,
+        Err(error) => return Err(error),
+    };
     Ok(ExecutionManifest {
         collectives: None,
         async_transfers: None,
         engram: crate::embedding_tables::binding(value)?,
+        grammar_delivery,
         cache: None,
         offload: None,
         abi_version: field!(value, "abi_version", u32),
-        completion_token_capacity: helios_core::execution::resolve_completion_token_capacity(match value.get_item("completion_token_capacity") {
-            Ok(value) => value.extract::<u32>()?,
-            Err(error) if error.is_instance_of::<pyo3::exceptions::PyKeyError>(value.py()) => 0,
-            Err(error) => return Err(error),
-        }),
-        context: field!(value, "context", usize),
-        device: field!(value, "device", i32),
-        max_active: field!(value, "max_active", usize),
+        completion_token_capacity,
+        context,
+        device,
+        max_active,
         input_frame_bytes: field!(value, "input_frame_bytes", usize),
         buffers,
         graphs,

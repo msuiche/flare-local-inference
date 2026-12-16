@@ -1415,7 +1415,7 @@ mod tests {
             dtype: Dtype::Int32, shape: vec![2], strides: vec![4],
         };
         let mut manifest = ExecutionManifest {
-            engram: None, collectives: None, async_transfers: None, cache: None, offload: None,
+            engram: None, grammar_delivery: None, collectives: None, async_transfers: None, cache: None, offload: None,
             abi_version: crate::execution::ABI_VERSION, context: 0, device: 0,
             completion_token_capacity: 8,
             max_active: 1, input_frame_bytes: 8,
@@ -1872,7 +1872,7 @@ mod tests {
         denoise_bindings.push(InputBinding { buffer_name: "cfg_scale".into(), host_offset: 1060, nbytes: 4 });
 
         let manifest = ExecutionManifest {
-            engram: None, collectives: None, async_transfers: None, cache: None, offload: None,
+            engram: None, grammar_delivery: None, collectives: None, async_transfers: None, cache: None, offload: None,
             abi_version: crate::execution::ABI_VERSION,
             completion_token_capacity: 8,
             context: 1, device: 0, max_active: 1, input_frame_bytes: 2048,
@@ -1884,6 +1884,7 @@ mod tests {
                     handle: 1, batch_capacity: 1, token_capacity: 128, packed_token_capacity: 0, prefill_capacity: 0,
                     confidence_width: 0, draft_tokens: 0, estimated_duration_ns: 1000,
                     output_bindings: vec![],
+                    grammar_delivery: false,
                     input_bindings: encode_bindings, tuned_bindings: vec![],
                 },
                 GraphDescriptor {
@@ -1891,6 +1892,7 @@ mod tests {
                     handle: 2, batch_capacity: 1, token_capacity: 2048, packed_token_capacity: 0, prefill_capacity: 0,
                     confidence_width: 0, draft_tokens: 0, estimated_duration_ns: 1000,
                     output_bindings: vec![],
+                    grammar_delivery: false,
                     input_bindings: denoise_bindings, tuned_bindings: vec![],
                 },
                 GraphDescriptor {
@@ -1898,6 +1900,7 @@ mod tests {
                     handle: 3, batch_capacity: 1, token_capacity: 2048, packed_token_capacity: 0, prefill_capacity: 0,
                     confidence_width: 0, draft_tokens: 0, estimated_duration_ns: 1000,
                     output_bindings: vec![OutputReadback { buffer_name: "rgb_landscape".into(), rank_zero_only: true }],
+                    grammar_delivery: false,
                     input_bindings: base_bindings.clone(), tuned_bindings: vec![],
                 },
                 GraphDescriptor {
@@ -1905,6 +1908,7 @@ mod tests {
                     handle: 4, batch_capacity: 1, token_capacity: 2048, packed_token_capacity: 0, prefill_capacity: 0,
                     confidence_width: 0, draft_tokens: 0, estimated_duration_ns: 1000,
                     output_bindings: vec![OutputReadback { buffer_name: "rgb_portrait".into(), rank_zero_only: true }],
+                    grammar_delivery: false,
                     input_bindings: base_bindings, tuned_bindings: vec![],
                 },
             ],
@@ -2319,6 +2323,7 @@ mod tests {
                 buffer_name: "rgb_out".into(),
                 rank_zero_only: true,
             }],
+            grammar_delivery: false,
         });
         omni_contract.graphs.push(GraphContract {
             graph: "decode_image".into(),
@@ -2531,6 +2536,7 @@ mod tests {
                 input_bindings,
                 tuned_bindings: vec![],
                 output_bindings: readbacks,
+                grammar_delivery: false,
             });
             config.contract.graphs.push(GraphContract {
                 graph: name.into(),
@@ -2753,6 +2759,7 @@ mod tests {
             input_bindings: vision_input_bindings,
             tuned_bindings: vec![],
             output_bindings: vec![],
+            grammar_delivery: false,
         });
         config.contract.graphs.push(GraphContract {
             graph: "vision_64".into(),
@@ -2819,6 +2826,7 @@ mod tests {
             ],
             tuned_bindings: vec![],
             output_bindings: vec![],
+            grammar_delivery: false,
         });
         config.contract.graphs.push(GraphContract {
             graph: "diffusion_encode_64".into(),
@@ -2851,6 +2859,7 @@ mod tests {
             input_bindings: vec![frame_binding.clone(), seq_binding.clone(), guidance_ib],
             tuned_bindings: vec![],
             output_bindings: vec![],
+            grammar_delivery: false,
         });
         config.contract.graphs.push(GraphContract {
             graph: "diffusion_denoise_b1_t64".into(),
@@ -2883,6 +2892,7 @@ mod tests {
                 buffer_name: "rgb_out".into(),
                 rank_zero_only: true,
             }],
+            grammar_delivery: false,
         });
         config.contract.graphs.push(GraphContract {
             graph: "diffusion_decode_32x32".into(),

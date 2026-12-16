@@ -952,6 +952,13 @@ impl ThreadedExecutor {
                 "persistent workers are only supported on single-rank cores",
             ));
         }
+        if manifest.grammar_delivery.is_some()
+            || ranks.iter().any(|rank| rank.grammar_delivery.is_some())
+        {
+            return Err(invalid(
+                "grammar_delivery is only supported on single-rank cores",
+            ));
+        }
         for rank in &ranks {
             rank.validate()?;
             if !same_layout(&manifest, rank) {
@@ -2047,6 +2054,51 @@ mod tests {
         assert!(same_layout(&a, &b));
         b.completion_token_capacity += 1;
         assert!(!same_layout(&a, &b));
+    }
+
+    #[test]
+    fn threaded_executor_rejects_grammar_delivery_on_any_rank() {
+        let make_binding = || {
+            let controller = crate::grammar_delivery::Controller::new_for_test(
+                crate::grammar_delivery::Descriptor {
+                    mailbox_buffer: "grammar_proposal_mailbox".into(),
+                    row_mask_index_buffer: "grammar_row_mask_index".into(),
+                    masks_buffer: "grammar_masks".into(),
+                    ready_event: "grammar_ready".into(),
+                    max_packed_rows: 8,
+                    mask_words: 4,
+                    commit_token_capacity: 8,
+                    readiness_interval: Some(0),
+                },
+                4,
+                8,
+            )
+            .unwrap();
+            crate::grammar_delivery::Binding {
+                controller,
+                event: 0x1234,
+            }
+        };
+
+        let base = super::super::tests::manifest();
+
+        // Rank 0 declaring grammar_delivery is rejected in multi-rank execution.
+        let mut rank0_replicated = base.clone();
+        rank0_replicated.grammar_delivery = Some(make_binding());
+        let err = unsafe { ThreadedExecutor::new(rank0_replicated, vec![base.clone()]) }
+            .err()
+            .expect("rank-0 grammar_delivery must be rejected in multi-rank execution")
+            .to_string();
+        assert!(err.contains("single-rank"), "{err}");
+
+        // Peer ranks declaring grammar_delivery are rejected.
+        let mut peer_with_gd = base.clone();
+        peer_with_gd.grammar_delivery = Some(make_binding());
+        let err = unsafe { ThreadedExecutor::new(base, vec![peer_with_gd]) }
+            .err()
+            .expect("peer grammar_delivery must be rejected in multi-rank execution")
+            .to_string();
+        assert!(err.contains("single-rank"), "{err}");
     }
 
     #[test]

@@ -244,6 +244,8 @@ pub struct GraphDescriptor {
     pub tuned_bindings: Vec<TunedBinding>,
     /// Registered device buffers read back to the host after this graph completes.
     pub output_bindings: Vec<OutputReadback>,
+    /// True when this graph publishes grammar proposals and awaits `ExecutionManifest.grammar_delivery`.
+    pub grammar_delivery: bool,
 }
 
 impl GraphDescriptor {
@@ -259,6 +261,20 @@ impl GraphDescriptor {
         self.output_bindings
             .iter()
             .filter(|binding| !binding.rank_zero_only)
+    }
+
+    /// Maximum logit rows masked or sampled by one launch of this graph.
+    pub fn sampling_rows(&self) -> usize {
+        match self.kind {
+            GraphKind::Speculative => self.packed_tokens(),
+            GraphKind::Mixed => self.batch_capacity.saturating_mul(self.token_capacity),
+            GraphKind::Prefill
+            | GraphKind::TerminalPrefill
+            | GraphKind::ScoredPrefill
+            | GraphKind::Decode
+            | GraphKind::Resume => self.batch_capacity,
+            _ => 0,
+        }
     }
 
     pub fn packed_tokens(&self) -> usize {
@@ -554,6 +570,8 @@ impl PersistentWorkerDescriptor {
 #[derive(Clone, Debug)]
 pub struct ExecutionManifest {
     pub engram: Option<crate::engram::Binding>,
+    /// Optional asynchronous mid-graph grammar delivery binding for this rank.
+    pub grammar_delivery: Option<crate::grammar_delivery::Binding>,
     /// Present when this rank's graphs launch collectives over a transport between hosts.
     pub collectives: Option<CollectiveHandle>,
     /// Present when this rank owns `AsyncTransfer` channels whose fatal faults invalidate
@@ -610,6 +628,103 @@ impl ExecutionManifest {
     pub fn check_async_transfers(&self) -> Result<()> {
         if let Some(health) = &self.async_transfers {
             health.check()?;
+        }
+        Ok(())
+    }
+
+    fn validate_grammar_delivery(&self) -> Result<()> {
+        let Some(binding) = &self.grammar_delivery else {
+            if self.graphs.iter().any(|graph| graph.grammar_delivery) {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    "graph declares grammar_delivery without ExecutionManifest.grammar_delivery",
+                ));
+            }
+            return Ok(());
+        };
+        let desc = binding.controller.descriptor();
+        desc.validate(self.request_capacity(), self.completion_token_capacity)?;
+        if binding.event == 0 {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                "grammar delivery binding requires a live CUDA readiness event handle",
+            ));
+        }
+        let mailbox = self.buffer(&desc.mailbox_buffer)?;
+        let required_mailbox = crate::grammar_delivery::mailbox_bytes(
+            self.request_capacity(),
+            desc.commit_token_capacity,
+        )
+        .ok_or_else(|| {
+            Error::execution(
+                ExecutionError::Manifest,
+                "grammar proposal mailbox size overflow",
+            )
+        })?;
+        if mailbox.dtype != Dtype::Int64 || mailbox.nbytes < required_mailbox {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                "grammar proposal mailbox buffer must be int64 covering request capacity",
+            ));
+        }
+        let rmi = self.buffer(&desc.row_mask_index_buffer)?;
+        if rmi.dtype != Dtype::Int32
+            || rmi.shape != [desc.max_packed_rows]
+            || rmi.nbytes < desc.row_mask_index_bytes().unwrap()
+        {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                "grammar row_mask_index buffer must be int32[max_packed_rows]",
+            ));
+        }
+        let masks = self.buffer(&desc.masks_buffer)?;
+        if masks.dtype != Dtype::Int32
+            || masks.shape != [desc.max_packed_rows, desc.mask_words]
+            || masks.nbytes < desc.masks_bytes().unwrap()
+        {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                "grammar masks buffer must be int32[max_packed_rows, mask_words]",
+            ));
+        }
+        if let Some(interval) = desc.readiness_interval {
+            let readiness = self.buffer("readiness_timestamps")?;
+            let total_intervals = readiness.shape[1] / 3;
+            if interval >= total_intervals {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    "grammar delivery readiness_interval exceeds readiness_timestamps width",
+                ));
+            }
+            if let Some(engram) = &self.engram
+                && (interval != engram.events.len() || total_intervals != engram.events.len() + 1)
+            {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    "grammar delivery readiness_interval must follow all engram readiness intervals without overlap",
+                ));
+            }
+        }
+        for graph in &self.graphs {
+            if graph.grammar_delivery {
+                if !graph.kind.is_text_forward() {
+                    return Err(Error::execution(
+                        ExecutionError::Manifest,
+                        "only text-forward graphs may declare grammar_delivery",
+                    ));
+                }
+                if graph.sampling_rows() > desc.max_packed_rows {
+                    return Err(Error::execution(
+                        ExecutionError::Manifest,
+                        format!(
+                            "graph {:?} sampling rows ({}) exceed grammar delivery max_packed_rows ({})",
+                            graph.name,
+                            graph.sampling_rows(),
+                            desc.max_packed_rows
+                        ),
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -1053,6 +1168,7 @@ impl ExecutionManifest {
             }
         }
         self.validate_tuning()?;
+        self.validate_grammar_delivery()?;
         if !self.peer_copy_graphs.is_empty() && self.peer_copy_graphs.len() != self.graphs.len() {
             return Err(Error::execution(
                 ExecutionError::Manifest,

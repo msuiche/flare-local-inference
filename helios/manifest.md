@@ -7,8 +7,9 @@ runtime core written by Ignition before native serving starts; the model recipe
 defines each executable's numerical behavior.
 
 `proto/runtime_core.proto` (`Execution`, `ExecutionGraph`, `Buffer`,
-`TuningGraph`, `PersistentWorker`, and `AsyncTransfer`) defines the wire schema;
-`ignition/preparation/execution.py` builds the matching preparation descriptor.
+`TuningGraph`, `PersistentWorker`, `AsyncTransfer`, and `GrammarDelivery`)
+defines the wire schema; `ignition/preparation/execution.py` builds the
+matching preparation descriptor.
 Execution ABI numbers are descriptive metadata and do not gate loading or rank
 agreement; Helios validates declared graph operations, buffer geometry, and
 storage dependencies so engine upgrades load previously supported layouts.
@@ -225,6 +226,64 @@ directory layout inside `AsyncTransfer`; captured graphs own all slot mapping
 and policy state. In-process Python execution rejects `async_transfers`
 manifests; channels run only through exported cores served by `flare run`.
 
+## Asynchronous mid-graph grammar delivery
+
+`Execution.grammar_delivery` (`GrammarDelivery`, field 10 in
+`proto/runtime_core.proto`) paired with `ExecutionGraph.grammar_delivery`
+(field 17) connects captured sampling graphs to a dedicated host grammar worker
+(`flare-grammar`) so conditional vocabulary bitmasks for speculative draft
+prefixes are computed on the CPU while target layers execute on the GPU. Cores omitting `Execution.grammar_delivery` retain synchronous host-uploaded
+grammar masks without modification; because reasoning spans in
+grammar-constrained requests also execute under synchronous width-1 masking on
+those cores (with 1 step in flight), re-exporting with
+`Execution.grammar_delivery` is required to recover speculative decode width
+across reasoning and answer spans.
+
+Each rank's `GrammarDelivery` descriptor names:
+
+- `mailbox_buffer` (field 1): a fixed `Memory::MappedHost` `int64` allocation
+  holding `4 + request_capacity * (6 + 2 * commit_token_capacity) + 1` words:
+  a 4-word header (`lane_count`, `packed_rows`, `submission_sequence`,
+  `reserved`), `request_capacity` per-lane records (6 header words
+  `[slot, generation, row_offset, row_count, last_commit_seq, last_emitted_count]`
+  followed by `commit_token_capacity` depth-1 committed token IDs and
+  `commit_token_capacity` speculative draft token IDs), and a trailing
+  release-published sequence flag word.
+- `row_mask_index_buffer` (field 2): device `int32[max_packed_rows]` mapping
+  each packed target row to its compact mask row (`0..max_packed_rows - 1`) or
+  `-1` when unconstrained.
+- `masks_buffer` (field 3): device `int32[max_packed_rows, mask_words]` storing
+  packed 32-bit little-bit-order vocabulary masks. `Execution.grammar_delivery`
+  is supported only on single-rank cores; multi-rank single-host and multi-host
+  topologies are rejected at load time.
+- `ready_event` (field 4): a named external CUDA event awaited inside each
+  participating graph before logit masking (`ignition/components/grammar_delivery.py`).
+- `max_packed_rows` (field 5, `>= 1`), `mask_words` (field 6, `>= 1`),
+  `commit_token_capacity` (field 7, `>= max(1, completion_token_capacity)`),
+  and optional `readiness_interval` (field 8, zero-based interval index in
+  `readiness_timestamps`).
+
+Only text-forward graphs whose `sampling_rows()` do not exceed
+`max_packed_rows` may set `ExecutionGraph.grammar_delivery = true`. On each
+submission, the executor queues a frame-parity staging transfer (`STAGING_FRAMES
+= 2`) on a dedicated non-blocking grammar transfer stream and records
+`ready_event` before launching the graph on the compute stream. Steps with zero
+active asynchronous-grammar lanes take an immediate host-staged fast path that
+copies an all-`-1` index vector without waking the grammar worker. When at
+least one constrained lane is active, the captured graph writes active lane
+descriptors, depth-1 committed tokens (for two-frame pipelined commit
+carryover), and draft proposals into `mailbox_buffer` right after proposal
+generation and before target layers run. The `flare-grammar` worker advances
+each constrained lane's parser through any unapplied committed tokens,
+evaluates conditional bitmasks across its candidate prefix in parallel across
+lanes, aliases unreachable rows behind an invalid draft to the last reachable
+row's mask, isolates per-lane parser failures into all-zero fail-closed masks
+(triggering GPU `INVALID_DISTRIBUTION` on that lane alone), copies only active
+compact rows to device, and releases the mapped 32-bit stream-wait flag so
+`ready_event` fires before logit masking. Shutdown and cancellation release
+pending waits cleanly and drain the grammar transfer stream before unmapping
+pinned storage.
+
 ## Serving graph transport
 
 `Execution.completion_token_capacity` (uint32) resolves `0` or omission to `8`;
@@ -345,17 +404,23 @@ last extent `42` without explicit-ID inputs), and binds
 for pitched readback, staging geometry, and wire costs.
 
 Optional output `readiness_timestamps` (`int64[2,3*N]`, `1 <= N <= 64`) records
-three GPU timestamps per embedding table in each frame: before the external
-readiness wait, after readiness, and after the prepared all-rank reduction.
-Graphs consuming embedding tables write all triples for their frame; other
-graphs leave them untouched, and the executor retains readback through the
-transfer fence. Across ranks, the duration estimator takes the minimum
+three GPU timestamps per readiness interval in each frame: before the external
+readiness wait, after readiness, and after any prepared post-wait reduction
+(or identically equal to the post-wait timestamp for intervals with no
+reduction, such as `Execution.grammar_delivery.readiness_interval`). Graphs
+consuming an interval write its triple for their frame; other graphs leave it
+untouched, and the executor retains readback through the transfer fence. For
+embedding-table intervals, the duration estimator takes the minimum
 readiness-through-reduction span and minimum reduction-only span separately per
-table and subtracts them to estimate delivery delay exposed after the last rank
-arrives while retaining the reduction's own cost—using local durations without
-cross-device clock alignment. Differences in rank reduction completion instants
-remain measurement error; reported CUDA intervals and service charges retain all
-elapsed time. Cores without this output estimate costs from raw replay
+table across ranks and subtracts them to estimate delivery delay exposed after
+the last rank arrives while retaining the reduction's own cost—using local
+durations without cross-device clock alignment. Differences in rank reduction
+completion instants remain measurement error; reported CUDA intervals and
+service charges retain all elapsed time. For a grammar-delivery interval, Helios merges the maximum wait span across
+ranks, reports it through `flare_grammar_readiness_wait_nanoseconds_total`, and
+includes it in `ReadinessIntervals::wait_ns()` subtracted from the duration
+estimator while retaining all elapsed time in reported CUDA intervals and
+service charges. Cores without this output estimate costs from raw replay
 intervals.
 
 Each completion lane begins with eight signed 64-bit fields: (0) positive
@@ -416,9 +481,10 @@ non-feedback `prefill` frame on single-rank `GraphExecutor`, same-process
 age-priced stream, grammar, prompt-logprobs, already-armed checkpoint capture,
 completion-input, probe, or stale-cost barrier is active. `scored_prefill`, `mixed`, `resume`, `vision`,
 `diffusion_encode`, `diffusion_decode`, any graph with non-empty
-`output_bindings`, and state operations drain the window before replay. Among stop constraints, only device
-grammar enforcement requires an empty window; host string and token-sequence
-stops do not force single-frame serialization. Scheduler dependencies also serialize host-fed
+`output_bindings`, and state operations drain the window before replay. Among stop constraints, synchronous host-uploaded device grammar enforcement
+requires an empty window, whereas asynchronous mid-graph grammar delivery
+(`Execution.grammar_delivery`) and host string or token-sequence stops keep
+two-frame pipelining active on participating graphs. Scheduler dependencies also serialize host-fed
 pending tokens, committed cursors, history inputs, unknown or stale costs,
 probes, and phase transitions.
 

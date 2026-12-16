@@ -931,6 +931,7 @@ impl Core {
         if let Some(execution) = self.execution.as_ref() {
             super::protobuf::validate_persistent_workers(self, execution)?;
             super::protobuf::validate_async_transfers(self, execution)?;
+            super::protobuf::validate_grammar_delivery(self, execution)?;
         } else if !self.external_extents.is_empty() {
             return Err(invalid(
                 "external extent tables require an execution manifest",

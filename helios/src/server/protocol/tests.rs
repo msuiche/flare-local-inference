@@ -2368,7 +2368,79 @@ fn strict_function_tools_decode_and_gate_streaming_and_buffered_output_across_pr
     .unwrap();
     assert!(resp_ok.request.tools[0].strict);
 
-    // Reject strict:true without parameters, non-bool strict, or strict on custom tools
+    let msg_ok = decode(
+        Protocol::Messages,
+        json!({
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [
+                {
+                    "name": "lookup",
+                    "strict": true,
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {"q": {"type": "string"}},
+                        "required": ["q"],
+                        "additionalProperties": false
+                    }
+                },
+                {
+                    "type": "custom",
+                    "name": "lookup_custom_client",
+                    "strict": true,
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {"n": {"type": "integer", "minimum": 1}},
+                        "required": ["n"],
+                        "additionalProperties": false
+                    }
+                }
+            ]
+        }),
+        false,
+    )
+    .unwrap();
+    assert!(msg_ok.request.tools[0].strict);
+    assert!(msg_ok.request.tools[1].strict);
+
+    // Exact decimal raw-JSON scanning works for Messages input_schema too.
+    let msg_raw = br#"{
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{
+            "name": "bounded",
+            "strict": true,
+            "input_schema": {
+                "type": "object",
+                "properties": {"x": {"type": "integer", "minimum": 9007199254740993}},
+                "required": ["x"],
+                "additionalProperties": false
+            }
+        }]
+    }"#;
+    let mut msg_bounded = decode(
+        Protocol::Messages,
+        serde_json::from_slice(msg_raw).unwrap(),
+        false,
+    )
+    .unwrap();
+    super::attach_raw_strict_tool_parameters(
+        Protocol::Messages,
+        msg_raw,
+        &mut msg_bounded.request.tools,
+    )
+    .unwrap();
+    assert!(msg_bounded.request.tools[0].raw_parameters.is_some());
+    assert!(
+        crate::server::request::compile_strict_validators_requiring_raw(
+            &compiler,
+            &msg_bounded.request
+        )
+        .is_err(),
+        "unrepresentable >2^53 integer bound must be rejected on Messages strict tools"
+    );
+
+    // Reject strict:true without parameters/input_schema, non-bool strict, or strict on Responses custom tools
     for (protocol, bad_body) in [
         (
             Protocol::Chat,
@@ -2390,6 +2462,14 @@ fn strict_function_tools_decode_and_gate_streaming_and_buffered_output_across_pr
             Protocol::Responses,
             json!({"input":"hi","tools":[{"type":"custom","name":"f","strict":true}]}),
         ),
+        (
+            Protocol::Messages,
+            json!({"max_tokens":64,"messages":[{"role":"user","content":"hi"}],"tools":[{"name":"f","strict":true}]}),
+        ),
+        (
+            Protocol::Messages,
+            json!({"max_tokens":64,"messages":[{"role":"user","content":"hi"}],"tools":[{"name":"f","strict":"yes","input_schema":{"type":"object"}}]}),
+        ),
     ] {
         assert!(
             decode(protocol, bad_body.clone(), false).is_err(),
@@ -2407,7 +2487,7 @@ fn strict_function_tools_decode_and_gate_streaming_and_buffered_output_across_pr
         "required": ["a", "b"],
         "additionalProperties": false
     });
-    for protocol in [Protocol::Chat, Protocol::Responses] {
+    for protocol in [Protocol::Chat, Protocol::Responses, Protocol::Messages] {
         let make_enc = || {
             let validator = crate::grammar::strict::validate_strict_tool_schema(
                 &compiler, "lookup", &schema,
@@ -2495,6 +2575,13 @@ fn strict_function_tools_decode_and_gate_streaming_and_buffered_output_across_pr
             .unwrap();
         assert!(!end_frames.is_empty());
         enc.finish(0, Termination::Eos, 8, 0, None).unwrap();
+        if protocol == Protocol::Messages {
+            let resp = enc.response();
+            assert_eq!(resp["stop_reason"], "tool_use");
+            assert_eq!(resp["content"][0]["type"], "tool_use");
+            assert_eq!(resp["content"][0]["name"], "lookup");
+            assert_eq!(resp["content"][0]["input"], json!({"a": "ok", "b": 12}));
+        }
 
         // Validation must not convert a generated integer through binary64.
         let mut enc = make_enc();
@@ -2580,12 +2667,20 @@ fn strict_function_tools_decode_and_gate_streaming_and_buffered_output_across_pr
             .unwrap();
         assert!(held.is_empty());
         enc.finish(0, Termination::OutputLimit, 8, 0, None).unwrap();
-        if protocol == Protocol::Chat {
-            assert_eq!(enc.response()["choices"][0]["finish_reason"], "length");
-            assert!(enc.response()["choices"][0]["message"]["tool_calls"].is_null());
-        } else {
-            assert_eq!(enc.response()["status"], "incomplete");
-            assert!(enc.response()["output"].as_array().unwrap().is_empty());
+        match protocol {
+            Protocol::Chat => {
+                assert_eq!(enc.response()["choices"][0]["finish_reason"], "length");
+                assert!(enc.response()["choices"][0]["message"]["tool_calls"].is_null());
+            }
+            Protocol::Responses => {
+                assert_eq!(enc.response()["status"], "incomplete");
+                assert!(enc.response()["output"].as_array().unwrap().is_empty());
+            }
+            Protocol::Messages => {
+                assert_eq!(enc.response()["stop_reason"], "max_tokens");
+                assert!(enc.response()["content"].as_array().unwrap().is_empty());
+            }
+            Protocol::Completions => unreachable!(),
         }
     }
 }

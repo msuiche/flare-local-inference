@@ -779,6 +779,7 @@ impl RequestScheduler {
             draft_pages_per_request: 0,
             vision,
             completion_inputs: Vec::new(),
+            async_grammar_graphs: vec![],
             speculative_allocations: Vec::new(),
             core_parameters: Vec::new(),
         };
@@ -2917,6 +2918,7 @@ mod tests {
             wall_ns: ns,
             queued,
             readiness: None,
+            grammar_wait_ns: None,
         }
     }
 
@@ -2937,6 +2939,7 @@ mod tests {
         };
 
         let mut graphs = vec![GraphDescriptor {
+            grammar_delivery: false,
             name: "encode_b1_512".into(),
             kind: GraphKind::DiffusionEncode,
             sampling_mode: SamplingMode::General,
@@ -2973,6 +2976,7 @@ mod tests {
                 for &batch in denoise_batches {
                     let name = format!("denoise_p{patch_tokens}_b{batch}");
                     graphs.push(GraphDescriptor {
+                        grammar_delivery: false,
                         name: name.clone(),
                         kind: GraphKind::DiffusionDenoise,
                         sampling_mode: SamplingMode::General,
@@ -3019,6 +3023,7 @@ mod tests {
             next_addr += nbytes.next_multiple_of(4096);
             let name = format!("decode_{width}x{height}");
             graphs.push(GraphDescriptor {
+                grammar_delivery: false,
                 name: name.clone(),
                 kind: GraphKind::DiffusionDecode,
                 sampling_mode: SamplingMode::General,
@@ -3087,6 +3092,7 @@ mod tests {
             }),
         };
         let manifest = ExecutionManifest {
+            grammar_delivery: None,
             engram: None,
             collectives: None,
             async_transfers: None,
@@ -4217,6 +4223,7 @@ mod lifecycle_tests {
         let rgb_bytes = 512 * 512 * 3;
         let graphs = vec![
             GraphDescriptor {
+                grammar_delivery: false,
                 name: "encode_b1".into(),
                 kind: GraphKind::DiffusionEncode,
                 sampling_mode: SamplingMode::General,
@@ -4233,6 +4240,7 @@ mod lifecycle_tests {
                 tuned_bindings: vec![],
             },
             GraphDescriptor {
+                grammar_delivery: false,
                 name: "denoise_b1".into(),
                 kind: GraphKind::DiffusionDenoise,
                 sampling_mode: SamplingMode::General,
@@ -4249,6 +4257,7 @@ mod lifecycle_tests {
                 tuned_bindings: vec![],
             },
             GraphDescriptor {
+                grammar_delivery: false,
                 name: "denoise_b2".into(),
                 kind: GraphKind::DiffusionDenoise,
                 sampling_mode: SamplingMode::General,
@@ -4265,6 +4274,7 @@ mod lifecycle_tests {
                 tuned_bindings: vec![],
             },
             GraphDescriptor {
+                grammar_delivery: false,
                 name: "decode_b1".into(),
                 kind: GraphKind::DiffusionDecode,
                 sampling_mode: SamplingMode::General,
@@ -4370,6 +4380,7 @@ mod lifecycle_tests {
             }),
         };
         let manifest = ExecutionManifest {
+            grammar_delivery: None,
             engram: None,
             collectives: None,
             async_transfers: None,
@@ -4965,6 +4976,7 @@ mod omni_tests {
             wall_ns: ns,
             queued,
             readiness: None,
+            grammar_wait_ns: None,
         }
     }
 
@@ -4989,6 +5001,7 @@ mod omni_tests {
             draft_pages_per_request: 0,
             vision: VisionCapabilities::disabled(),
             completion_inputs: Vec::new(),
+            async_grammar_graphs: vec![],
             speculative_allocations: Vec::new(),
             core_parameters: Vec::new(),
         };
@@ -5005,6 +5018,7 @@ mod omni_tests {
                 (GraphKind::Decode, 4 * MS),
             ] {
                 graphs.push(GraphDescriptor {
+                    grammar_delivery: false,
                     name: format!("{kind:?}_{batch}"),
                     kind,
                     batch_capacity: batch,
@@ -5023,6 +5037,7 @@ mod omni_tests {
             }
         }
         graphs.push(GraphDescriptor {
+            grammar_delivery: false,
             name: "prefill_64".into(),
             kind: GraphKind::Prefill,
             batch_capacity: 1,
@@ -5474,6 +5489,7 @@ mod omni_tests {
             draft_pages_per_request: 0,
             vision: VisionCapabilities::disabled(),
             completion_inputs: Vec::new(),
+            async_grammar_graphs: vec![],
             speculative_allocations: Vec::new(),
             core_parameters: Vec::new(),
         };
@@ -5529,6 +5545,7 @@ mod omni_tests {
             draft_pages_per_request: 0,
             vision: vision.clone(),
             completion_inputs: Vec::new(),
+            async_grammar_graphs: vec![],
             speculative_allocations: Vec::new(),
             core_parameters: Vec::new(),
         };
@@ -5536,6 +5553,7 @@ mod omni_tests {
         let rgb_bytes = 512 * 512 * 3;
         let manifest_graphs = vec![
             GraphDescriptor {
+                grammar_delivery: false,
                 name: "encode_b1_512".into(),
                 kind: GraphKind::DiffusionEncode,
                 sampling_mode: SamplingMode::General,
@@ -5552,6 +5570,7 @@ mod omni_tests {
                 tuned_bindings: vec![],
             },
             GraphDescriptor {
+                grammar_delivery: false,
                 name: "denoise_p1024_b1".into(),
                 kind: GraphKind::DiffusionDenoise,
                 sampling_mode: SamplingMode::General,
@@ -5568,6 +5587,7 @@ mod omni_tests {
                 tuned_bindings: vec![],
             },
             GraphDescriptor {
+                grammar_delivery: false,
                 name: "decode_512x512".into(),
                 kind: GraphKind::DiffusionDecode,
                 sampling_mode: SamplingMode::General,
@@ -5587,6 +5607,7 @@ mod omni_tests {
                 tuned_bindings: vec![],
             },
             GraphDescriptor {
+                grammar_delivery: false,
                 name: "vision_64".into(),
                 kind: GraphKind::Vision,
                 sampling_mode: SamplingMode::General,
@@ -5603,6 +5624,7 @@ mod omni_tests {
                 tuned_bindings: vec![],
             },
             GraphDescriptor {
+                grammar_delivery: false,
                 name: "vision_32".into(),
                 kind: GraphKind::Vision,
                 sampling_mode: SamplingMode::General,
@@ -5725,6 +5747,7 @@ mod omni_tests {
             }),
         };
         let manifest = ExecutionManifest {
+            grammar_delivery: None,
             abi_version: crate::execution::ABI_VERSION,
             device: 0,
             context: 1,
@@ -5769,6 +5792,7 @@ mod omni_tests {
                 (GraphKind::Decode, 4 * MS),
             ] {
                 text_graphs.push(GraphDescriptor {
+                    grammar_delivery: false,
                     name: format!("{kind:?}_{batch}"),
                     kind,
                     batch_capacity: batch,
@@ -5787,6 +5811,7 @@ mod omni_tests {
             }
         }
         text_graphs.push(GraphDescriptor {
+            grammar_delivery: false,
             name: "prefill_64".into(),
             kind: GraphKind::Prefill,
             batch_capacity: 1,
@@ -5803,6 +5828,7 @@ mod omni_tests {
             output_bindings: Vec::new(),
         });
         text_graphs.push(GraphDescriptor {
+            grammar_delivery: false,
             name: "vision_32".into(),
             kind: GraphKind::Vision,
             batch_capacity: 1,
@@ -5819,6 +5845,7 @@ mod omni_tests {
             output_bindings: Vec::new(),
         });
         text_graphs.push(GraphDescriptor {
+            grammar_delivery: false,
             name: "vision_64".into(),
             kind: GraphKind::Vision,
             batch_capacity: 1,
@@ -6101,6 +6128,7 @@ mod omni_tests {
 
         let rgb_bytes = 512 * 512 * 3;
         let manifest = ExecutionManifest {
+            grammar_delivery: None,
             abi_version: crate::execution::ABI_VERSION,
             device: 0,
             context: 1,
@@ -6119,6 +6147,7 @@ mod omni_tests {
             }],
             graphs: vec![
                 GraphDescriptor {
+                    grammar_delivery: false,
                     name: "encode_b1_512".into(),
                     kind: GraphKind::DiffusionEncode,
                     sampling_mode: SamplingMode::General,
@@ -6135,6 +6164,7 @@ mod omni_tests {
                     tuned_bindings: vec![],
                 },
                 GraphDescriptor {
+                    grammar_delivery: false,
                     name: "denoise_p1024_b1".into(),
                     kind: GraphKind::DiffusionDenoise,
                     sampling_mode: SamplingMode::General,
@@ -6151,6 +6181,7 @@ mod omni_tests {
                     tuned_bindings: vec![],
                 },
                 GraphDescriptor {
+                    grammar_delivery: false,
                     name: "decode_512x512".into(),
                     kind: GraphKind::DiffusionDecode,
                     sampling_mode: SamplingMode::General,
@@ -6170,6 +6201,7 @@ mod omni_tests {
                     tuned_bindings: vec![],
                 },
                 GraphDescriptor {
+                    grammar_delivery: false,
                     name: "vision_64".into(),
                     kind: GraphKind::Vision,
                     sampling_mode: SamplingMode::General,

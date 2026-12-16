@@ -799,6 +799,7 @@ pub(super) fn timing(reader: &mut Reader<'_>) -> Result<super::super::ExecutionT
     };
     Ok(super::super::ExecutionTiming {
         readiness,
+        grammar_wait_ns: None,
         gpu_ns: [
             (present == 1).then_some(gpu_ns),
             None,

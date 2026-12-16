@@ -268,10 +268,13 @@ offload, and async-transfer series. Key invariants:
   excluding prefill, resume sampling, padding, failed lanes, and non-progressing
   terminal rounds).
 - **Grammar metrics.** `flare_mixed_grammar_decode_steps_total` (successful
-  decode/speculative submissions mixing constrained and unconstrained lanes)
-  and `flare_constrained_max_inflight` (max outstanding executor frames right
-  after a constrained submission: `0` before any constrained submission, must
-  stay `1` afterward).
+  decode/speculative submissions mixing constrained and unconstrained lanes),
+  `flare_constrained_max_inflight` (max outstanding executor frames right after
+  a constrained submission: `0` before any constrained submission, `1` under
+  synchronous host-uploaded masks, up to `2` under asynchronous mid-graph
+  grammar delivery), and `flare_grammar_readiness_wait_nanoseconds_total`
+  (cumulative GPU nanoseconds spent waiting on `Execution.grammar_delivery`
+  readiness events when `readiness_interval` is declared).
 - **Two-tier online KV metrics.** `flare_device_kv_pages` and
   `flare_host_kv_pages` report configured page counts in the device-only
   (`[0..device_pages)`) and host-extended (`[device_pages..total_pages)`, where
@@ -504,8 +507,10 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   system prompt instruction on Jinja/TMLv0 (none on DeepSeek V4/V4.1: thinking
   renders like `"auto"`, non-thinking opens the DSML block) and validates ≥1
   completed declared call (missing -> HTTP 500 or terminal SSE error).
-  Responses maps text custom tools via `{"input": string}` (post-completion
-  Lark/regex validation, unconstrained during generation) and flattens
+  Responses maps text custom tools via `{"input": string}` (with Lark/regex
+  grammars enforced during generation on DSML, Qwen/ChatML, and GLM, regex
+  enforced during generation on TMLv0, and post-completion validation across all
+  syntaxes) and flattens
   namespaces to unique `namespace__name` (400 on collision/duplicate; empty
   wrappers omitted). `parallel_tool_calls: false` / `disable_parallel_tool_use:
   true` discards any second call (before name check) and cancels at submission
@@ -515,9 +520,16 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   preceding assistant message reorder to call order (text+images together;
   missing/duplicate/unknown IDs keep supplied order; never cross another
   assistant message).
-- **Strict function tools (`strict: true`).** Chat/Responses only on DSML,
-  Qwen/ChatML, GLM, and TMLv0 (rejected on Messages, custom tools, `TAGGED_JSON`,
-  and with Lark answer grammars on DSML/Qwen/GLM). All declared strict schemas
+- **Strict function tools (`strict: true`) and custom tool grammars.**
+  `strict: true` is supported on Chat Completions, Responses function tools, and
+  Anthropic Messages client tools across DSML, Qwen/ChatML, GLM, and TMLv0
+  (rejected on Responses `type: "custom"` tools, `TAGGED_JSON` and other
+  unsupported tool syntaxes, and with Lark answer grammars on DSML/Qwen/GLM).
+  Active Responses `type: "custom"` tools with `format: {type: "grammar"}`
+  compile into the same whole-generation tool grammar (Lark and regex on
+  DSML/Qwen/GLM; regex on TMLv0), while standalone Lark custom tools on TMLv0
+  and custom tool grammars on other syntaxes remain post-validated after
+  completion. All declared strict schemas
   validate at admission even when unselected: root/nested objects require
   `"type": "object"`, `"additionalProperties": false`, every property in
   `"required"`, no mixed `"string"` + non-string top-level types on
@@ -549,14 +561,17 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
 | GLM argument tags | `</arg_value>`, `</tool_call>` |
 
   Strict calls buffer until validated (no partial SSE; limit/stop omits
-  incomplete calls, EOS inside errors). Active strict tools attach a
-  whole-generation grammar: inside open reasoning, tokens validate on host
-  without mask recomputation (non-speculative keeps 1 step in flight with
-  all-ones mask and toggles in place; speculative keeps full widths and
-  two-frame pipelining and transitions via toggle or terminal-checkpoint
-  restore with rollback fallback); outside open reasoning (including `"auto"`
-  prose), device grammar enforcement runs at MTP width 1 with 1 step in flight
-  for any batch containing the request ([execution manifest](../helios/manifest.md)).
+  incomplete calls, EOS inside errors). Active strict tools, generation-compiled
+  custom tool grammars, and structured
+  output grammars attach a whole-generation grammar enforced across both
+  reasoning and answer spans: cores declaring `Execution.grammar_delivery`
+  evaluate conditional bitmasks asynchronously mid-graph at full speculative
+  widths with up to 2 steps in flight on participating graphs, while cores
+  without `Execution.grammar_delivery` enforce device grammars synchronously at
+  MTP width 1 with 1 step in flight across both reasoning and answer spans for
+  any batch containing the request (re-export with `Execution.grammar_delivery`
+  to recover speculative decode width inside reasoning and answer spans)
+  ([execution manifest](../helios/manifest.md)).
   Unconstrained TMLv0 chat requests (without a request grammar or raw prompt)
   attach an always-on O(1) lazy frame guard (`TmlFrameGuard`) with zero
   common-path device masking; on a frame violation, Helios rolls back and either

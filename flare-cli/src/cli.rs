@@ -1693,12 +1693,12 @@ impl Run {
             scheduler_terminal_value: None,
             scheduler_terminal_age_price: None,
             scheduler_checkpoint_extra_work_fraction: None,
+            scheduler: SchedulerOptions::default(),
             bypass_performance_check: false,
             wake_on_request: false,
             no_wake_on_request: false,
             sleep_on_idle: None,
             sleep_on_idle_level: None,
-            scheduler: SchedulerOptions::default(),
             serving: ServingOptions {
                 deployment: None,
                 publisher_keys: Vec::new(),

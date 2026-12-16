@@ -435,9 +435,9 @@ fn tool(v: &Value, protocol: Protocol, namespace: Option<&str>) -> Result<Tool> 
         v
     };
     let strict = flag(definition, "strict", false)?;
-    if strict && (custom || protocol == Protocol::Messages) {
+    if strict && custom {
         return Err(unsupported(
-            "strict tool schemas are supported only on Chat Completions and Responses function tools",
+            "strict tool schemas are not supported on Responses custom tools",
         ));
     }
     let grammar = if custom && present(v, "format") && v["format"]["type"] != "text" {
@@ -1074,9 +1074,12 @@ pub(crate) fn attach_raw_strict_tool_parameters(
     if !tools.iter().any(|t| t.strict && t.declared_parameters) {
         return Ok(());
     }
-    if !matches!(protocol, Protocol::Chat | Protocol::Responses) {
+    if !matches!(
+        protocol,
+        Protocol::Chat | Protocol::Responses | Protocol::Messages
+    ) {
         return Err(unsupported(
-            "strict tool schemas are supported only on Chat Completions and Responses function tools",
+            "strict tool schemas are supported only on Chat Completions, Responses function tools, and Messages tools",
         ));
     }
     let raw = std::str::from_utf8(raw_bytes)
@@ -1142,8 +1145,8 @@ pub(crate) fn attach_raw_strict_tool_parameters(
                         .get("function")
                         .and_then(|v| crate::grammar::strict::raw_json_object_fields(v))
                         .ok_or("failed to scan strict chat tool function object")?,
-                    Protocol::Responses => entry,
-                    Protocol::Completions | Protocol::Messages => unreachable!(),
+                    Protocol::Responses | Protocol::Messages => entry,
+                    Protocol::Completions => unreachable!(),
                 };
                 let raw_name = definition
                     .get("name")
@@ -1152,8 +1155,13 @@ pub(crate) fn attach_raw_strict_tool_parameters(
                 if raw_name != tool.name {
                     return Err("strict tool name mismatch while scanning request JSON".into());
                 }
+                let schema_key = if protocol == Protocol::Messages {
+                    "input_schema"
+                } else {
+                    "parameters"
+                };
                 let params = definition
-                    .get("parameters")
+                    .get(schema_key)
                     .ok_or("missing strict tool parameters in raw request JSON")?;
                 tool.raw_parameters = Some((*params).to_owned());
             }
@@ -3124,5 +3132,234 @@ mod native_prompt_tests {
             );
             assert!(err.to_string().contains(expected), "{err}");
         }
+    }
+
+    #[test]
+    fn messages_strict_tools_and_responses_custom_grammars_compile_generation_grammars() {
+        const APPLY_PATCH_LARK: &str = "\
+start: begin_patch hunk+ end_patch
+begin_patch: \"*** Begin Patch\" LF
+end_patch: \"*** End Patch\" LF?
+hunk: add_hunk
+add_hunk: \"*** Add File: \" /(.+)/ LF (\"+\" /(.*)/ LF)+
+%import common.LF
+";
+        let (ds_frontend, ds_compiler, ds_config) = native(PromptEncoder::DeepseekV41);
+        let tml_frontend = tml_frontend(false);
+        let tml_eos = tml_frontend
+            .tokenizer()
+            .token_to_id("<|content_model_end_sampling|>")
+            .unwrap();
+        let mut tml_config =
+            crate::frontend::test_support::model_config(crate::model::testing::metadata());
+        tml_config.contract.vocabulary = tml_frontend.tokenizer().get_vocab_size(true);
+        tml_config.contract.input_vocabulary = tml_config.contract.vocabulary;
+        let contracts_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/support/contracts/inkling2_frontend.json");
+        let contracts: Value =
+            serde_json::from_slice(&std::fs::read(contracts_path).unwrap()).unwrap();
+        tml_config.contract.frontend = serde_json::from_value(contracts["text"].clone()).unwrap();
+        tml_config.eos_token_ids = vec![tml_eos];
+        let tml_compiler = GrammarCompiler::new(
+            tml_frontend.tokenizer(),
+            tml_config.contract.vocabulary,
+            &tml_config.eos_token_ids,
+            &crate::model::reasoning_delimiter_tokens(&tml_frontend, &tml_config.contract.frontend)
+                .unwrap(),
+        )
+        .unwrap();
+
+        // 1. Anthropic Messages strict: true + output_config.format + disable_parallel_tool_use.
+        let msg_body = json!({
+            "max_tokens": 128,
+            "messages": [{"role": "user", "content": "Look up Berlin."}],
+            "tools": [{
+                "name": "get_weather",
+                "description": "Weather lookup",
+                "strict": true,
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "city": {"type": "string"},
+                        "days": {"type": "integer", "minimum": 1, "maximum": 7}
+                    },
+                    "required": ["city", "days"],
+                    "additionalProperties": false
+                }
+            }],
+            "tool_choice": {"type": "any", "disable_parallel_tool_use": true},
+            "output_config": {
+                "format": {
+                    "type": "json_schema",
+                    "schema": {
+                        "type": "object",
+                        "properties": {"summary": {"type": "string"}},
+                        "required": ["summary"],
+                        "additionalProperties": false
+                    }
+                }
+            }
+        });
+        let msg_raw = serde_json::to_vec(&msg_body).unwrap();
+        for (frontend, compiler, config) in [
+            (&ds_frontend, &ds_compiler, &ds_config),
+            (&tml_frontend, &tml_compiler, &tml_config),
+        ] {
+            let mut decoded = decode(Protocol::Messages, msg_body.clone(), false).unwrap();
+            attach_raw_strict_tool_parameters(
+                Protocol::Messages,
+                &msg_raw,
+                &mut decoded.request.tools,
+            )
+            .unwrap();
+            crate::server::request::compile_strict_validators_requiring_raw(
+                compiler,
+                &decoded.request,
+            )
+            .unwrap();
+            let prepared = crate::server::request::prepare_validated_inference(
+                frontend,
+                None,
+                compiler,
+                config,
+                &decoded.request,
+                0,
+                false,
+                None,
+            )
+            .unwrap();
+            assert!(
+                prepared.prompt.grammar.is_some(),
+                "Messages strict tool must compile a generation grammar"
+            );
+        }
+
+        // 2. Responses custom tool Lark grammar (Codex apply_patch) on DSML and TMLv0.
+        let custom_tools = json!([
+            {
+                "type": "function",
+                "name": "exec_command",
+                "strict": false,
+                "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}}
+            },
+            {
+                "type": "custom",
+                "name": "apply_patch",
+                "description": "Apply a file patch.",
+                "format": {
+                    "type": "grammar",
+                    "syntax": "lark",
+                    "definition": APPLY_PATCH_LARK
+                }
+            }
+        ]);
+        // DSML compiles generation-time RequestGrammar when apply_patch is active (auto/required/named),
+        // and skips tool grammar when tool_choice is none or selects only the free tool.
+        for (tool_choice, expect_grammar) in [
+            (json!("auto"), true),
+            (json!("required"), true),
+            (json!({"type": "custom", "name": "apply_patch"}), true),
+            (json!({"type": "function", "name": "exec_command"}), false),
+            (json!("none"), false),
+        ] {
+            let decoded = decode(
+                Protocol::Responses,
+                json!({
+                    "input": "Edit notes.txt",
+                    "tools": custom_tools,
+                    "tool_choice": tool_choice
+                }),
+                false,
+            )
+            .unwrap();
+            let prepared = crate::server::request::prepare_inference(
+                &ds_frontend,
+                None,
+                &ds_compiler,
+                &ds_config,
+                &decoded.request,
+                0,
+                false,
+            )
+            .unwrap();
+            assert_eq!(
+                prepared.prompt.grammar.is_some(),
+                expect_grammar,
+                "DSML custom Lark tool_choice={tool_choice}"
+            );
+        }
+
+        // TMLv0 compiles generation-time grammar for custom regex tools, while keeping
+        // post-completion validation (no generation grammar) for standalone custom Lark tools.
+        let tml_lark = decode(
+            Protocol::Responses,
+            json!({"input": "Edit notes.txt", "tools": custom_tools}),
+            false,
+        )
+        .unwrap();
+        let tml_lark_prepared = crate::server::request::prepare_inference(
+            &tml_frontend,
+            None,
+            &tml_compiler,
+            &tml_config,
+            &tml_lark.request,
+            0,
+            false,
+        )
+        .unwrap();
+        assert!(tml_lark_prepared.prompt.grammar.is_none());
+
+        let tml_regex = decode(
+            Protocol::Responses,
+            json!({
+                "input": "Record ID-42",
+                "tools": [{
+                    "type": "custom",
+                    "name": "record_id",
+                    "format": {"type": "grammar", "syntax": "regex", "definition": "ID-[0-9]+"}
+                }]
+            }),
+            false,
+        )
+        .unwrap();
+        let tml_regex_prepared = crate::server::request::prepare_inference(
+            &tml_frontend,
+            None,
+            &tml_compiler,
+            &tml_config,
+            &tml_regex.request,
+            0,
+            false,
+        )
+        .unwrap();
+        assert!(tml_regex_prepared.prompt.grammar.is_some());
+
+        // Unsupported tool syntaxes (e.g. GemmaCall) keep post-validation fallback for standalone
+        // custom tool grammars without failing admission.
+        let mut gemma_config = ds_config.clone();
+        gemma_config.contract.frontend.tools = Some(crate::model::contract::ToolParser {
+            kind: crate::model::contract::ToolParserKind::GemmaCall,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
+        });
+        let gemma_lark = decode(
+            Protocol::Responses,
+            json!({"input": "Edit notes.txt", "tools": custom_tools}),
+            false,
+        )
+        .unwrap();
+        let gemma_prepared = crate::server::request::prepare_inference(
+            &ds_frontend,
+            None,
+            &ds_compiler,
+            &gemma_config,
+            &gemma_lark.request,
+            0,
+            false,
+        )
+        .unwrap();
+        assert!(gemma_prepared.prompt.grammar.is_none());
     }
 }

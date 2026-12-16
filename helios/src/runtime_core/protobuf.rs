@@ -355,6 +355,91 @@ fn normalize_execution(execution: &mut Option<wire::Execution>) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn validate_grammar_delivery(core: &Core, execution: &wire::Execution) -> Result<()> {
+    let Some(gd) = execution.grammar_delivery.as_ref() else {
+        if execution.graphs.iter().any(|graph| graph.grammar_delivery) {
+            return Err(invalid(
+                "graph declares grammar_delivery without Execution.grammar_delivery",
+            ));
+        }
+        return Ok(());
+    };
+    let req_cap = size(execution.max_active)?
+        .checked_next_power_of_two()
+        .ok_or_else(|| invalid("execution max_active overflow"))?;
+    let completion_cap =
+        crate::execution::resolve_completion_token_capacity(execution.completion_token_capacity);
+    let desc = crate::grammar_delivery::Descriptor {
+        mailbox_buffer: gd.mailbox_buffer.clone(),
+        row_mask_index_buffer: gd.row_mask_index_buffer.clone(),
+        masks_buffer: gd.masks_buffer.clone(),
+        ready_event: gd.ready_event.clone(),
+        max_packed_rows: gd.max_packed_rows as usize,
+        mask_words: gd.mask_words as usize,
+        commit_token_capacity: gd.commit_token_capacity as usize,
+        readiness_interval: gd.readiness_interval.map(|v| v as usize),
+    };
+    desc.validate(req_cap, completion_cap)
+        .map_err(|error| invalid(error.to_string()))?;
+    if !core.events.contains(&gd.ready_event) {
+        return Err(invalid(
+            "grammar delivery ready_event must be declared in core events",
+        ));
+    }
+    let mailbox_buf = execution
+        .buffers
+        .iter()
+        .find(|b| b.name == gd.mailbox_buffer)
+        .ok_or_else(|| invalid("grammar delivery mailbox_buffer is not registered"))?;
+    let mailbox_ref = mailbox_buf
+        .reference
+        .as_ref()
+        .ok_or_else(|| invalid("grammar delivery mailbox_buffer lacks allocation reference"))?;
+    let mailbox_alloc = core
+        .allocations
+        .iter()
+        .find(|a| a.name == mailbox_ref.allocation && matches!(a.memory, Memory::MappedHost))
+        .ok_or_else(|| {
+            invalid("grammar delivery mailbox_buffer must reside in a mapped host allocation")
+        })?;
+    let mailbox_required =
+        crate::grammar_delivery::mailbox_bytes(req_cap, desc.commit_token_capacity)
+            .ok_or_else(|| invalid("grammar delivery mailbox size overflow"))?;
+    if mailbox_buf.dtype != "int64"
+        || size(mailbox_buf.nbytes)? < mailbox_required
+        || size(mailbox_ref.offset)?
+            .checked_add(size(mailbox_buf.nbytes)?)
+            .is_none_or(|end| end > mailbox_alloc.nbytes)
+    {
+        return Err(invalid(
+            "grammar delivery mailbox_buffer must be int64 in mapped host storage covering request capacity",
+        ));
+    }
+    let rmi_buf = execution
+        .buffers
+        .iter()
+        .find(|b| b.name == gd.row_mask_index_buffer)
+        .ok_or_else(|| invalid("grammar delivery row_mask_index_buffer is not registered"))?;
+    if rmi_buf.dtype != "int32" || rmi_buf.shape != [gd.max_packed_rows as u64] {
+        return Err(invalid(
+            "grammar delivery row_mask_index_buffer must be int32[max_packed_rows]",
+        ));
+    }
+    let masks_buf = execution
+        .buffers
+        .iter()
+        .find(|b| b.name == gd.masks_buffer)
+        .ok_or_else(|| invalid("grammar delivery masks_buffer is not registered"))?;
+    if masks_buf.dtype != "int32"
+        || masks_buf.shape != [gd.max_packed_rows as u64, gd.mask_words as u64]
+    {
+        return Err(invalid(
+            "grammar delivery masks_buffer must be int32[max_packed_rows, mask_words]",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn validate_persistent_workers(core: &Core, execution: &wire::Execution) -> Result<()> {
     if execution.persistent_workers.len() > 1 {
         return Err(invalid(
@@ -1334,6 +1419,156 @@ mod tests {
             }), ..Default::default() };
             assert!(serving_contract(value, 4).unwrap_err().to_string().contains("re-export"));
         }
+    }
+
+    #[test]
+    fn grammar_delivery_protobuf_roundtrips_and_validates_memory_and_graph_contract() {
+        use super::super::format::{Allocation, Context, Core, Memory};
+        let gd = wire::GrammarDelivery {
+            mailbox_buffer: "grammar_mailbox".into(),
+            row_mask_index_buffer: "grammar_row_mask_index".into(),
+            masks_buffer: "grammar_masks".into(),
+            ready_event: "grammar_ready".into(),
+            max_packed_rows: 16,
+            mask_words: 8,
+            commit_token_capacity: 8,
+            readiness_interval: Some(0),
+        };
+        let exec = wire::Execution {
+            abi_version: 6,
+            max_active: 4,
+            grammar_delivery: Some(gd.clone()),
+            graphs: vec![wire::ExecutionGraph {
+                name: "spec".into(),
+                kind: "speculative".into(),
+                grammar_delivery: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let restored = wire::Execution::decode(exec.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(restored.grammar_delivery, Some(gd));
+        assert!(restored.graphs[0].grammar_delivery);
+
+        let mb_bytes = crate::grammar_delivery::mailbox_bytes(4, 8).unwrap();
+        let make = |mailbox_memory: Memory, with_gd: bool, graph_gd: bool| -> (Core, wire::Execution) {
+            let execution = wire::Execution {
+                abi_version: 6,
+                completion_token_capacity: 8,
+                max_active: 4,
+                input_frame_bytes: 16,
+                buffers: vec![
+                    wire::Buffer {
+                        name: "grammar_mailbox".into(),
+                        reference: Some(wire::Reference {
+                            allocation: "mb_alloc".into(),
+                            offset: 0,
+                        }),
+                        nbytes: mb_bytes as u64,
+                        dtype: "int64".into(),
+                        shape: vec![(mb_bytes / 8) as u64],
+                        strides: vec![1],
+                    },
+                    wire::Buffer {
+                        name: "grammar_row_mask_index".into(),
+                        reference: Some(wire::Reference {
+                            allocation: "dev_alloc".into(),
+                            offset: 0,
+                        }),
+                        nbytes: 16 * 4,
+                        dtype: "int32".into(),
+                        shape: vec![16],
+                        strides: vec![1],
+                    },
+                    wire::Buffer {
+                        name: "grammar_masks".into(),
+                        reference: Some(wire::Reference {
+                            allocation: "dev_alloc".into(),
+                            offset: 128,
+                        }),
+                        nbytes: 16 * 8 * 4,
+                        dtype: "int32".into(),
+                        shape: vec![16, 8],
+                        strides: vec![8, 1],
+                    },
+                ],
+                graphs: vec![wire::ExecutionGraph {
+                    name: "spec".into(),
+                    kind: "speculative".into(),
+                    sampling_mode: "general".into(),
+                    batch_capacity: 2,
+                    token_capacity: 8,
+                    packed_token_capacity: 16,
+                    draft_tokens: Some(7),
+                    verify_tokens: Some(8),
+                    draft_source: 1,
+                    grammar_delivery: graph_gd,
+                    ..Default::default()
+                }],
+                grammar_delivery: with_gd.then(|| wire::GrammarDelivery {
+                    mailbox_buffer: "grammar_mailbox".into(),
+                    row_mask_index_buffer: "grammar_row_mask_index".into(),
+                    masks_buffer: "grammar_masks".into(),
+                    ready_event: "grammar_ready".into(),
+                    max_packed_rows: 16,
+                    mask_words: 8,
+                    commit_token_capacity: 8,
+                    readiness_interval: None,
+                }),
+                ..Default::default()
+            };
+            let core = Core {
+                resources: std::collections::HashMap::new(),
+                architecture: [12, 0],
+                allocations: vec![
+                    Allocation {
+                        name: "mb_alloc".into(),
+                        nbytes: mb_bytes,
+                        alignment: 64,
+                        file: None,
+                        data_spans: vec![],
+                        sources: vec![],
+                        relocations: vec![],
+                        address: None,
+                        memory: mailbox_memory,
+                        sizing: None,
+                    },
+                    Allocation {
+                        name: "dev_alloc".into(),
+                        nbytes: 4096,
+                        alignment: 64,
+                        file: None,
+                        data_spans: vec![],
+                        sources: vec![],
+                        relocations: vec![],
+                        address: None,
+                        memory: Memory::Device,
+                        sizing: None,
+                    },
+                ],
+                modules: vec![],
+                functions: vec![],
+                graphs: vec![],
+                reservations: vec![],
+                execution: Some(execution.clone()),
+                context: Context {
+                    limits: vec![],
+                    cache: 0,
+                    flags: 0,
+                },
+                events: vec!["grammar_ready".into()],
+                external_extents: vec![],
+                strided_initializers: vec![],
+            };
+            (core, execution)
+        };
+
+        let (c_ok, e_ok) = make(Memory::MappedHost, true, true);
+        assert!(validate_grammar_delivery(&c_ok, &e_ok).is_ok());
+        let (c_dev, e_dev) = make(Memory::Device, true, true);
+        assert!(validate_grammar_delivery(&c_dev, &e_dev).is_err());
+        let (c_missing, e_missing) = make(Memory::MappedHost, false, true);
+        assert!(validate_grammar_delivery(&c_missing, &e_missing).is_err());
     }
 
     #[cfg(feature = "server")]
