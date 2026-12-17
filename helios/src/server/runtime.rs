@@ -2049,18 +2049,13 @@ impl ModelRuntime {
                 worker.close_store(&mut shutdown);
                 if shutdown.drained {
                     #[cfg(all(feature = "runtime-core", target_os = "linux"))]
-                    if error.is_none() && shutdown.error.is_none() {
-                        if let Some(cache) = worker.take_cost_cache() {
-                            match cache.save(&worker.scheduler) {
-                                Ok(n) if n > 0 && log_to_stderr => {
-                                    eprintln!("Scheduler graph costs saved: {n}")
-                                }
-                                Err(error) if log_to_stderr => {
-                                    eprintln!("warning: scheduler graph cost cache: {error}")
-                                }
-                                _ => {}
-                            }
-                        }
+                    if error.is_none()
+                        && shutdown.error.is_none()
+                        && let Some(cache) = worker.take_cost_cache()
+                        && let Err(error) = cache.save(&worker.scheduler)
+                        && log_to_stderr
+                    {
+                        eprintln!("warning: scheduler graph cost cache: {error}");
                     }
                     let _ = worker.scheduler.release_after_shutdown(&shutdown);
                     worker.update_metrics();
