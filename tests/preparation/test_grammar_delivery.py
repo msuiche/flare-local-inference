@@ -528,3 +528,81 @@ def test_cuda_grammar_delivery_triton_kernels_and_captured_chain_verification():
         )
         # Lane 1 (unconstrained) retains mass on 30, 31, 32, 33.
         assert probs_cpu[1, 0, 30] > 0.5 and probs_cpu[1, 1, 31] > 0.5
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
+    reason="set FLARE_RUN_CUDA_TESTS=1 to run live CUDA grammar delivery tests",
+)
+def test_cuda_compiled_grammar_wait_ordered_after_publish():
+    """torch.compile must preserve publish_grammar_proposals before PreparedGrammarWait."""
+    import torch
+
+    from ignition.components.grammar_delivery import (
+        GrammarDeliveryState,
+        PreparedGrammarWait,
+        apply_row_grammar_masks,
+        publish_grammar_proposals,
+        track_capture_grammar_delivery,
+    )
+    from ignition.components.sampling import DeviceRequestState
+
+    device = torch.device("cuda", 0)
+    capacity = 4
+    vocab = 128
+    req = DeviceRequestState.allocate(device, capacity=capacity, vocab_size=vocab)
+    frame = torch.zeros((1,), dtype=torch.int32, device=device)
+    gd = GrammarDeliveryState.attach(req, max_packed_rows=8, commit_token_capacity=8, frame=frame)
+    try:
+        wait_op = PreparedGrammarWait(gd)
+        slots = torch.tensor([0, 1], dtype=torch.int32, device=device)
+        gens = torch.tensor([1, 2], dtype=torch.int64, device=device)
+        row_offsets = torch.tensor([0, 2], dtype=torch.int32, device=device)
+        row_counts = torch.tensor([2, 2], dtype=torch.int32, device=device)
+        live = torch.tensor([2], dtype=torch.int32, device=device)
+        packed_rows = torch.tensor([4], dtype=torch.int32, device=device)
+        proposed = torch.tensor([[5], [6]], dtype=torch.int64, device=device)
+        seq = torch.tensor([7], dtype=torch.int64, device=device)
+        logits = torch.zeros((4, vocab), dtype=torch.float32, device=device)
+        gd.row_mask_index.fill_(-1)
+        gd.masks.fill_(-1)
+
+        def body(x):
+            publish_grammar_proposals(
+                slots,
+                gens,
+                row_offsets,
+                row_counts,
+                live,
+                packed_rows,
+                proposed,
+                req.generation,
+                req.status,
+                gd.last_commit_seq,
+                gd.last_emitted_count,
+                gd.last_emitted_tokens,
+                gd.mailbox.device_view,
+                seq,
+            )
+            scores = x + 1.0
+            wait_op(scores)
+            apply_row_grammar_masks(scores, gd.row_mask_index, gd.masks, packed_rows)
+            return scores
+
+        compiled = torch.compile(body, fullgraph=True)
+        gd.ready.record(torch.cuda.current_stream(device))
+        compiled(logits)
+        torch.cuda.synchronize(device)
+
+        with track_capture_grammar_delivery() as recorder:
+            out = compiled(logits)
+        torch.cuda.synchronize(device)
+        trace = recorder.freeze()
+        mb_ptr = int(gd.mailbox.device_view.data_ptr())
+        ev_handle = int(gd.ready.cuda_event)
+        assert mb_ptr in trace.published_mailboxes
+        assert ev_handle in trace.waited_events
+        assert (mb_ptr, ev_handle) in trace.published_before_wait
+        assert out.shape == logits.shape
+    finally:
+        gd.close()
