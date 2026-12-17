@@ -26,7 +26,7 @@ use crate::{
 pub use admission::{Admission, AdmissionGrammar};
 pub use capabilities::{CoreCapabilities, ImageOutputVariant, Modality};
 pub use contract::PreparedContract;
-pub use glp::{GlpFile, read_glp, fold_site_layer_for_direction};
+pub use glp::{FoldSite, GlpFile, HookPoint, MetaValue, fold_site_for_direction, read_glp};
 pub use inputs::{InputStep, pack_inputs};
 pub use packing::Inputs;
 
