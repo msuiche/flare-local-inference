@@ -376,6 +376,20 @@ resolve functions (verifying parameter sizes); set function attributes; build
 graph nodes, attributes, and edges; instantiate and upload graphs; and rebase
 and validate the execution manifest.
 
+Undefined CUDA `vprintf` symbols are a compatibility exception to external-call
+rejection and static call-tree accumulation. The analyzer retains caller stack
+metadata and analyzes defined functions named `vprintf` normally, but assigns no
+additional bytes to the driver-provided implementation. This permits existing
+cores with diagnostic printf calls to load. Reachable uses propagate through the
+call graph and across all registered kernels and shared GPU codec kernels,
+including callers below the largest analyzed requirement. If any uses this
+exception, automatic sizing preserves the core's recorded stack limit rather
+than lowering it; increases still obey the existing per-thread and aggregate
+memory budgets. Unreachable printf callers do not prevent lowering for other
+registered kernels. The exception does not inspect control flow or prove a
+portable stack bound for printf during either successful execution or failure
+diagnostics; qualification of that contribution is tracked in [TODO.txt](TODO.txt).
+
 **Green Contexts, persistent workers, and teardown.** See
 [persistent worker graphs](../helios/manifest.md#persistent-worker-graphs) and
 [asynchronous extent transfers](../helios/manifest.md#asynchronous-extent-transfers)

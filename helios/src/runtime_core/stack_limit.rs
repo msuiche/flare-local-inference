@@ -30,6 +30,11 @@
 //!   attributing indirect callers — because `nvlink` emits `.nv.prototype` for ordinary device
 //!   functions even with zero indirect calls — and failing closed at module scope otherwise).
 //!
+//! Undefined CUDA `vprintf` calls are excluded from external-call rejection and call-tree
+//! accumulation so diagnostic printf calls do not prevent loading existing cores. Caller
+//! metadata still contributes to the bound. Reachable uses of this exception suppress lowering
+//! below the recorded limit; they do not establish a portable driver bound or require a trap.
+//!
 //! Frame-only records (`EIATTR_FRAME_SIZE` without `EIATTR_MIN_STACK_SIZE` or
 //! `EIATTR_MAX_STACK_SIZE`) are treated as unbounded because a function's own frame excludes
 //! callees. Cores that do not record a `CU_LIMIT_STACK_SIZE` entry skip ELF analysis and leave
@@ -89,8 +94,12 @@ pub(super) enum StackNeed {
     /// No kernels were registered (or no `CU_LIMIT_STACK_SIZE` entry was recorded) and no shared
     /// GPU codec cubin was analyzed.
     Empty,
-    /// Every analyzed kernel has a statically bounded stack requirement; records the peak.
-    Bounded { bytes: u64, symbol: String },
+    /// Peak analyzed requirement, with any reachable CUDA printf compatibility exception.
+    Bounded {
+        bytes: u64,
+        symbol: String,
+        uses_vprintf: bool,
+    },
     /// At least one kernel's stack requirement cannot be statically bounded.
     Unbounded(String),
 }
@@ -179,7 +188,7 @@ pub(super) fn format_stack_limit_attribution(
              (kernel {} requires {} B, recorded {} B)",
             auto.max_symbol, auto.max_verified, auto.recorded
         ),
-        (None, StackNeed::Bounded { bytes, symbol }) => format!(
+        (None, StackNeed::Bounded { bytes, symbol, .. }) => format!(
             "CUDA stack limit {target_bytes} B for rank {rank} \
              (kernel {symbol} requires {bytes} B)"
         ),
@@ -227,9 +236,15 @@ pub(super) fn align_auto_stack_limit(max_verified: u64) -> Option<usize> {
     usize::try_from(aligned).ok()
 }
 
-/// Per-thread stack bytes of each kernel in one cubin, keyed by symbol; `None` marks a symbol
-/// whose call-tree stack requirement cannot be bounded statically.
-pub(super) type StackNeeds = HashMap<String, Option<u64>>;
+/// Analyzed per-thread stack bytes and reachable driver printf calls for one kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct KernelStackNeed {
+    bytes: u64,
+    uses_vprintf: bool,
+}
+
+/// Stack requirements keyed by symbol; `None` marks a call tree rejected by static analysis.
+pub(super) type StackNeeds = HashMap<String, Option<KernelStackNeed>>;
 
 const SHT_SYMTAB: u32 = 2;
 const SHT_NOBITS: u32 = 8;
@@ -487,8 +502,9 @@ pub(super) fn kernel_stack_needs(image: &[u8]) -> Result<StackNeeds, String> {
     }
 
     // Per-function .nv.info.<fn>: detect unbounded CRS stack sentinels and unresolved external
-    // calls (allowing CUDA's non-returning fatal trap `__assertfail`).
+    // calls, except CUDA's fatal `__assertfail` and the `vprintf` compatibility exception.
     let mut unbounded_fns: HashSet<&[u8]> = HashSet::new();
+    let mut vprintf_fns: HashSet<&[u8]> = HashSet::new();
     for info in sections
         .iter()
         .filter(|s| s.kind == SHT_CUDA_INFO && s.name.starts_with(b".nv.info."))
@@ -524,8 +540,12 @@ pub(super) fn kernel_stack_needs(image: &[u8]) -> Result<StackNeeds, String> {
                     for chunk in payload.chunks_exact(4) {
                         let ext_idx = u32_at(chunk, 0)?;
                         let (ext_name, _, ext_shndx) = symbol_entry(symtab.data, strtab, ext_idx)?;
-                        if ext_name != b"__assertfail" && ext_shndx == 0 {
-                            unbounded_fns.insert(fn_name);
+                        if ext_shndx == 0 {
+                            if ext_name == b"vprintf" {
+                                vprintf_fns.insert(fn_name);
+                            } else if ext_name != b"__assertfail" {
+                                unbounded_fns.insert(fn_name);
+                            }
                         }
                     }
                 }
@@ -579,7 +599,12 @@ pub(super) fn kernel_stack_needs(image: &[u8]) -> Result<StackNeeds, String> {
                     if (caller as usize) >= sym_count || (callee as usize) >= sym_count {
                         return Err("cubin .nv.callgraph symbol index is out of range".into());
                     }
-                    if symbol_name(symtab.data, strtab, callee)? == b"__assertfail" {
+                    let (callee_name, _, callee_shndx) = symbol_entry(symtab.data, strtab, callee)?;
+                    if callee_name == b"__assertfail" {
+                        continue;
+                    }
+                    if callee_shndx == 0 && callee_name == b"vprintf" {
+                        vprintf_fns.insert(symbol_name(symtab.data, strtab, caller)?);
                         continue;
                     }
                     edges.entry(caller).or_default().push(callee);
@@ -640,7 +665,10 @@ pub(super) fn kernel_stack_needs(image: &[u8]) -> Result<StackNeeds, String> {
                 .checked_add(local_bytes)
                 .ok_or("cubin kernel stack requirement overflows")?;
             if edges.get(&symbol).is_none_or(Vec::is_empty) {
-                Some(direct_bound)
+                Some(KernelStackNeed {
+                    bytes: direct_bound,
+                    uses_vprintf: vprintf_fns.contains(name),
+                })
             } else {
                 // Verify every reachable direct callee has a bounded frame, no cycle, and no
                 // unbounded metadata (CRS sentinel, unresolved externs, or CG_ICALL), accumulating
@@ -652,10 +680,14 @@ pub(super) fn kernel_stack_needs(image: &[u8]) -> Result<StackNeeds, String> {
                     &local,
                     &unbounded_fns,
                     &unbounded_syms,
+                    &vprintf_fns,
                     symtab.data,
                     strtab,
                 )?
-                .map(|dag_bytes| direct_bound.max(dag_bytes))
+                .map(|need| KernelStackNeed {
+                    bytes: direct_bound.max(need.bytes),
+                    ..need
+                })
             }
         } else {
             None
@@ -665,7 +697,10 @@ pub(super) fn kernel_stack_needs(image: &[u8]) -> Result<StackNeeds, String> {
             .entry(key)
             .and_modify(|existing| {
                 *existing = match (*existing, need) {
-                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (Some(a), Some(b)) => Some(KernelStackNeed {
+                        bytes: a.bytes.max(b.bytes),
+                        uses_vprintf: a.uses_vprintf || b.uses_vprintf,
+                    }),
                     _ => None,
                 };
             })
@@ -686,9 +721,10 @@ fn dag_max_stack(
     local: &HashMap<&[u8], u64>,
     unbounded_fns: &HashSet<&[u8]>,
     unbounded_syms: &HashSet<u32>,
+    vprintf_fns: &HashSet<&[u8]>,
     symtab: &[u8],
     strtab: &[u8],
-) -> Result<Option<u64>, String> {
+) -> Result<Option<KernelStackNeed>, String> {
     #[allow(clippy::too_many_arguments)]
     fn visit(
         node: u32,
@@ -697,11 +733,12 @@ fn dag_max_stack(
         local: &HashMap<&[u8], u64>,
         unbounded_fns: &HashSet<&[u8]>,
         unbounded_syms: &HashSet<u32>,
+        vprintf_fns: &HashSet<&[u8]>,
         symtab: &[u8],
         strtab: &[u8],
         visiting: &mut HashSet<u32>,
-        memo: &mut HashMap<u32, Option<u64>>,
-    ) -> Result<Option<u64>, String> {
+        memo: &mut HashMap<u32, Option<KernelStackNeed>>,
+    ) -> Result<Option<KernelStackNeed>, String> {
         if visiting.contains(&node) {
             return Ok(None);
         }
@@ -726,6 +763,7 @@ fn dag_max_stack(
             .ok_or("cubin kernel stack requirement overflows")?;
         visiting.insert(node);
         let mut max_child = 0u64;
+        let mut uses_vprintf = vprintf_fns.contains(name);
         if let Some(callees) = edges.get(&node) {
             for &callee in callees {
                 let Some(child) = visit(
@@ -735,6 +773,7 @@ fn dag_max_stack(
                     local,
                     unbounded_fns,
                     unbounded_syms,
+                    vprintf_fns,
                     symtab,
                     strtab,
                     visiting,
@@ -745,15 +784,20 @@ fn dag_max_stack(
                     memo.insert(node, None);
                     return Ok(None);
                 };
-                max_child = max_child.max(child);
+                max_child = max_child.max(child.bytes);
+                uses_vprintf |= child.uses_vprintf;
             }
         }
         visiting.remove(&node);
         let total = own
             .checked_add(max_child)
             .ok_or("cubin call-tree stack requirement overflows")?;
-        memo.insert(node, Some(total));
-        Ok(Some(total))
+        let need = KernelStackNeed {
+            bytes: total,
+            uses_vprintf,
+        };
+        memo.insert(node, Some(need));
+        Ok(Some(need))
     }
 
     let mut visiting = HashSet::new();
@@ -765,6 +809,7 @@ fn dag_max_stack(
         local,
         unbounded_fns,
         unbounded_syms,
+        vprintf_fns,
         symtab,
         strtab,
         &mut visiting,
@@ -809,6 +854,7 @@ pub(super) fn registered_stack_need<'a>(
     registered: impl IntoIterator<Item = (&'a str, Result<&'a StackNeeds, &'a String>)>,
 ) -> StackNeed {
     let mut largest: Option<(u64, String)> = None;
+    let mut uses_vprintf = false;
     for (symbol, needs) in registered {
         let needs = match needs {
             Ok(needs) => needs,
@@ -817,9 +863,10 @@ pub(super) fn registered_stack_need<'a>(
             }
         };
         match needs.get(symbol) {
-            Some(Some(bytes)) => {
-                if largest.as_ref().is_none_or(|(prev, _)| *bytes > *prev) {
-                    largest = Some((*bytes, symbol.to_owned()));
+            Some(Some(need)) => {
+                uses_vprintf |= need.uses_vprintf;
+                if largest.as_ref().is_none_or(|(prev, _)| need.bytes > *prev) {
+                    largest = Some((need.bytes, symbol.to_owned()));
                 }
             }
             Some(None) => {
@@ -835,7 +882,11 @@ pub(super) fn registered_stack_need<'a>(
         }
     }
     match largest {
-        Some((bytes, symbol)) => StackNeed::Bounded { bytes, symbol },
+        Some((bytes, symbol)) => StackNeed::Bounded {
+            bytes,
+            symbol,
+            uses_vprintf,
+        },
         None => StackNeed::Empty,
     }
 }
@@ -846,10 +897,12 @@ pub(super) fn registered_stack_need<'a>(
 ///
 /// Returns:
 /// - `Ok(None)` when `recorded_limits` has no `CU_LIMIT_STACK_SIZE` entry, when `need` is
-///   [`StackNeed::Empty`], or when the aligned target already equals the recorded limit.
-/// - `Ok(Some(AutoStackLimit))` when every kernel is statically bounded and
+///   [`StackNeed::Empty`], when the aligned target already equals the recorded limit, or when
+///   reachable undefined `vprintf` calls prevent lowering below the recorded limit.
+/// - `Ok(Some(AutoStackLimit))` when every kernel is accepted by the analyzer and
 ///   `target = align_up(max(32, max_verified), 32)` differs from the recorded limit — lowering
-///   `CU_LIMIT_STACK_SIZE` when `target < recorded` to reclaim per-thread local-memory
+///   `CU_LIMIT_STACK_SIZE` when `target < recorded` and no kernel uses the `vprintf` exception
+///   to reclaim per-thread local-memory
 ///   reservation, or raising it when `target > recorded` (within [`MAX_STACK_LIMIT`] and
 ///   `memory_budget`) so kernels exceeding the recorded limit receive sufficient stack space.
 /// - `Err(...)` when any kernel or module is [`StackNeed::Unbounded`], when the aligned stack
@@ -864,7 +917,7 @@ pub(super) fn automatic_stack_limit(
     let Some(recorded) = recorded_stack_limit(recorded_limits) else {
         return Ok(None);
     };
-    let (max_verified, max_symbol) = match need {
+    let (max_verified, max_symbol, uses_vprintf) = match need {
         StackNeed::Empty => return Ok(None),
         StackNeed::Unbounded(error) => {
             return Err(format!(
@@ -874,7 +927,11 @@ pub(super) fn automatic_stack_limit(
             )
             .into());
         }
-        StackNeed::Bounded { bytes, symbol } => (*bytes, symbol),
+        StackNeed::Bounded {
+            bytes,
+            symbol,
+            uses_vprintf,
+        } => (*bytes, symbol, *uses_vprintf),
     };
     let target = align_auto_stack_limit(max_verified).ok_or_else(|| {
         format!(
@@ -892,6 +949,9 @@ pub(super) fn automatic_stack_limit(
     }
     match target.cmp(&recorded) {
         Ordering::Equal => return Ok(None),
+        // The driver-provided printf contribution is not statically bounded. Preserve the
+        // core's recorded limit instead of treating the analyzed caller bound as sufficient.
+        Ordering::Less if uses_vprintf => return Ok(None),
         Ordering::Less => {}
         Ordering::Greater => {
             if let Some(budget) = memory_budget {
@@ -962,12 +1022,20 @@ pub(super) fn analyze_core_stack_need_from_images(
         };
         stack_needs.insert(module_name, parsed);
     }
+    let mut uses_vprintf = false;
     let mut peak = match registered_stack_need(core.functions.iter().map(|function| {
         let entry = stack_needs[function.module.as_str()].as_ref();
         (function.symbol.as_str(), entry)
     })) {
         StackNeed::Empty => None,
-        StackNeed::Bounded { bytes, symbol } => Some((bytes, symbol)),
+        StackNeed::Bounded {
+            bytes,
+            symbol,
+            uses_vprintf: core_uses_vprintf,
+        } => {
+            uses_vprintf |= core_uses_vprintf;
+            Some((bytes, symbol))
+        }
         unbounded @ StackNeed::Unbounded(_) => return unbounded,
     };
 
@@ -994,7 +1062,9 @@ pub(super) fn analyze_core_stack_need_from_images(
             StackNeed::Bounded {
                 bytes: codec_bytes,
                 symbol: codec_symbol,
+                uses_vprintf: codec_uses_vprintf,
             } => {
+                uses_vprintf |= codec_uses_vprintf;
                 if peak.as_ref().is_none_or(|(bytes, _)| codec_bytes > *bytes) {
                     peak = Some((codec_bytes, codec_symbol));
                 }
@@ -1003,7 +1073,11 @@ pub(super) fn analyze_core_stack_need_from_images(
     }
 
     match peak {
-        Some((bytes, symbol)) => StackNeed::Bounded { bytes, symbol },
+        Some((bytes, symbol)) => StackNeed::Bounded {
+            bytes,
+            symbol,
+            uses_vprintf,
+        },
         None => StackNeed::Empty,
     }
 }
@@ -1041,7 +1115,7 @@ pub(super) fn format_kernel_stack_summary<'a>(
                 applied_max = Some((auto.max_verified, auto.max_symbol.as_str()));
             }
         }
-        if let StackNeed::Bounded { bytes, symbol } = kernel_stack
+        if let StackNeed::Bounded { bytes, symbol, .. } = kernel_stack
             && verified_max.is_none_or(|(prev, _)| *bytes > prev)
         {
             verified_max = Some((*bytes, symbol.as_str()));
@@ -1282,10 +1356,11 @@ mod tests {
             &[("small_kernel", 16)],
         );
         let needs = kernel_stack_needs(&image).unwrap();
-        assert_eq!(needs["layer_kernel"], Some(192));
-        assert_eq!(needs["small_kernel"], Some(64));
+        assert_eq!(needs["layer_kernel"].map(|need| need.bytes), Some(192));
+        assert_eq!(needs["small_kernel"].map(|need| need.bytes), Some(64));
         assert_eq!(
-            needs["helper"], None,
+            needs["helper"].map(|need| need.bytes),
+            None,
             "frame-only record without min/max stack must fail closed"
         );
     }
@@ -1305,8 +1380,11 @@ mod tests {
             &[],
         );
         let icall_needs = kernel_stack_needs(&icall).unwrap();
-        assert_eq!(icall_needs["icall_k"], None);
-        assert_eq!(icall_needs["bounded_sibling"], Some(48));
+        assert_eq!(icall_needs["icall_k"].map(|need| need.bytes), None);
+        assert_eq!(
+            icall_needs["bounded_sibling"].map(|need| need.bytes),
+            Some(48)
+        );
 
         // Direct CG_ICALL_EDGE (0xffff_fffc) entry marks ONLY its caller unbounded.
         let icall_edge = cubin(
@@ -1319,8 +1397,11 @@ mod tests {
             &[],
         );
         let edge_needs = kernel_stack_needs(&icall_edge).unwrap();
-        assert_eq!(edge_needs["edge_k"], None);
-        assert_eq!(edge_needs["bounded_sibling"], Some(64));
+        assert_eq!(edge_needs["edge_k"].map(|need| need.bytes), None);
+        assert_eq!(
+            edge_needs["bounded_sibling"].map(|need| need.bytes),
+            Some(64)
+        );
 
         // Transitive CG_ICALL through a directly-called helper marks the reaching kernel unbounded
         // while keeping an unrelated bounded kernel + direct helper in the same cubin (even with
@@ -1360,10 +1441,13 @@ mod tests {
             raw_callgraph: None,
         });
         let trans_needs = kernel_stack_needs(&transitive_icall).unwrap();
-        assert_eq!(trans_needs["bounded_leaf"], Some(32));
-        assert_eq!(trans_needs["bounded_caller"], Some(96));
-        assert_eq!(trans_needs["reaches_icall"], None);
-        assert_eq!(trans_needs["helper_icall"], None);
+        assert_eq!(trans_needs["bounded_leaf"].map(|need| need.bytes), Some(32));
+        assert_eq!(
+            trans_needs["bounded_caller"].map(|need| need.bytes),
+            Some(96)
+        );
+        assert_eq!(trans_needs["reaches_icall"].map(|need| need.bytes), None);
+        assert_eq!(trans_needs["helper_icall"].map(|need| need.bytes), None);
         // Registering only the bounded siblings succeeds; registering reaches_icall fails closed.
         let ok_need = registered_stack_need([
             ("bounded_leaf", Ok(&trans_needs)),
@@ -1372,6 +1456,7 @@ mod tests {
         assert_eq!(
             ok_need,
             StackNeed::Bounded {
+                uses_vprintf: false,
                 bytes: 96,
                 symbol: "bounded_caller".to_owned(),
             }
@@ -1460,7 +1545,7 @@ mod tests {
             &[],
         );
         assert_eq!(
-            kernel_stack_needs(&unknown_sub_empty).unwrap()["innocent_k"],
+            kernel_stack_needs(&unknown_sub_empty).unwrap()["innocent_k"].map(|need| need.bytes),
             Some(32)
         );
 
@@ -1525,7 +1610,7 @@ mod tests {
             raw_callgraph: None,
         });
         assert_eq!(
-            kernel_stack_needs(&fn_info_isolation).unwrap()["k"],
+            kernel_stack_needs(&fn_info_isolation).unwrap()["k"].map(|need| need.bytes),
             Some(48)
         );
 
@@ -1548,7 +1633,7 @@ mod tests {
             .expect("marker in .nv.info.k");
         fn_info_valid_non_sval[pos..pos + 8].copy_from_slice(&[2, 0x04, 0, 0, 3, 0x05, 0, 0]);
         assert_eq!(
-            kernel_stack_needs(&fn_info_valid_non_sval).unwrap()["k"],
+            kernel_stack_needs(&fn_info_valid_non_sval).unwrap()["k"].map(|need| need.bytes),
             Some(48)
         );
         fn_info_valid_non_sval[pos] = 9;
@@ -1577,7 +1662,10 @@ mod tests {
             &[],
             &[],
         );
-        assert_eq!(kernel_stack_needs(&min_sentinel).unwrap()["k"], None);
+        assert_eq!(
+            kernel_stack_needs(&min_sentinel).unwrap()["k"].map(|need| need.bytes),
+            None
+        );
         let max_sentinel = cubin(
             &["k"],
             &[
@@ -1587,7 +1675,10 @@ mod tests {
             &[],
             &[],
         );
-        assert_eq!(kernel_stack_needs(&max_sentinel).unwrap()["k"], None);
+        assert_eq!(
+            kernel_stack_needs(&max_sentinel).unwrap()["k"].map(|need| need.bytes),
+            None
+        );
         let crs_sentinel = build_cubin(&TestCubin {
             symbols: &[("k", (STB_GLOBAL << 4) | STT_FUNC, 1)],
             records: &[(EIATTR_MIN_STACK_SIZE, 1, 32)],
@@ -1600,7 +1691,10 @@ mod tests {
             include_prototype: false,
             raw_callgraph: None,
         });
-        assert_eq!(kernel_stack_needs(&crs_sentinel).unwrap()["k"], None);
+        assert_eq!(
+            kernel_stack_needs(&crs_sentinel).unwrap()["k"].map(|need| need.bytes),
+            None
+        );
 
         // EIATTR_EXTERNS allows `__assertfail` (undef) but fails closed on unknown externs.
         let ext_assert = build_cubin(&TestCubin {
@@ -1615,7 +1709,10 @@ mod tests {
             include_prototype: false,
             raw_callgraph: None,
         });
-        assert_eq!(kernel_stack_needs(&ext_assert).unwrap()["k"], Some(48));
+        assert_eq!(
+            kernel_stack_needs(&ext_assert).unwrap()["k"].map(|need| need.bytes),
+            Some(48)
+        );
 
         let ext_unknown = build_cubin(&TestCubin {
             symbols: &[
@@ -1629,7 +1726,10 @@ mod tests {
             include_prototype: false,
             raw_callgraph: None,
         });
-        assert_eq!(kernel_stack_needs(&ext_unknown).unwrap()["k"], None);
+        assert_eq!(
+            kernel_stack_needs(&ext_unknown).unwrap()["k"].map(|need| need.bytes),
+            None
+        );
 
         // Unbounded metadata on a directly-called helper must propagate to the entry kernel.
         let callee_unknown_ext = build_cubin(&TestCubin {
@@ -1650,7 +1750,7 @@ mod tests {
             raw_callgraph: None,
         });
         assert_eq!(
-            kernel_stack_needs(&callee_unknown_ext).unwrap()["entry_k"],
+            kernel_stack_needs(&callee_unknown_ext).unwrap()["entry_k"].map(|need| need.bytes),
             None
         );
 
@@ -1674,7 +1774,7 @@ mod tests {
             raw_callgraph: None,
         });
         assert_eq!(
-            kernel_stack_needs(&callee_unbounded_crs).unwrap()["entry_k"],
+            kernel_stack_needs(&callee_unbounded_crs).unwrap()["entry_k"].map(|need| need.bytes),
             None
         );
 
@@ -1703,7 +1803,7 @@ mod tests {
             raw_callgraph: None,
         });
         assert_eq!(
-            kernel_stack_needs(&callee_bounded_ctrl).unwrap()["entry_k"],
+            kernel_stack_needs(&callee_bounded_ctrl).unwrap()["entry_k"].map(|need| need.bytes),
             Some(80)
         );
         // Also verify STB_WEAK function symbols are discovered by global_kernel_symbols.
@@ -1722,7 +1822,10 @@ mod tests {
             &[],
             &[],
         );
-        assert_eq!(kernel_stack_needs(&dup_max).unwrap()["dup"], Some(192));
+        assert_eq!(
+            kernel_stack_needs(&dup_max).unwrap()["dup"].map(|need| need.bytes),
+            Some(192)
+        );
 
         let dup_unbounded = cubin(
             &["dup", "dup"],
@@ -1733,7 +1836,218 @@ mod tests {
             &[],
             &[],
         );
-        assert_eq!(kernel_stack_needs(&dup_unbounded).unwrap()["dup"], None);
+        assert_eq!(
+            kernel_stack_needs(&dup_unbounded).unwrap()["dup"].map(|need| need.bytes),
+            None
+        );
+    }
+
+    #[test]
+    fn cuda_vprintf_exclusion_preserves_transitive_caller_stack_and_unknown_extern_rejection() {
+        // CUDA emits external references in function info, direct-call edges, or both.
+        for (externs, direct) in [(true, false), (false, true), (true, true)] {
+            for (external, expected) in [("vprintf", Some(112)), ("unknown_external", None)] {
+                let mut calls = vec![(0, CG_DIRECT_SENTINEL), (1, 2)];
+                if direct {
+                    calls.push((2, 3));
+                }
+                let external_index = 3u32.to_le_bytes();
+                let helper_info = [(EIATTR_EXTERNS, external_index.as_slice())];
+                let image = build_cubin(&TestCubin {
+                    symbols: &[
+                        ("entry", (STB_GLOBAL << 4) | STT_FUNC, 1),
+                        ("helper", (STB_GLOBAL << 4) | STT_FUNC, 1),
+                        (external, (STB_GLOBAL << 4) | STT_FUNC, 0),
+                    ],
+                    records: &[
+                        (EIATTR_MIN_STACK_SIZE, 1, 32),
+                        (EIATTR_FRAME_SIZE, 1, 32),
+                        (EIATTR_MIN_STACK_SIZE, 2, 80),
+                        (EIATTR_FRAME_SIZE, 2, 80),
+                    ],
+                    calls: &calls,
+                    locals: &[],
+                    fn_infos: &[("helper", if externs { &helper_info } else { &[] })],
+                    include_prototype: false,
+                    raw_callgraph: None,
+                });
+                let needs = kernel_stack_needs(&image).unwrap();
+                assert_eq!(
+                    needs["entry"],
+                    expected.map(|bytes| KernelStackNeed {
+                        bytes,
+                        uses_vprintf: true
+                    }),
+                    "{external}, externs={externs}, direct={direct}"
+                );
+                if external == "vprintf" {
+                    for symbol in ["entry", "helper"] {
+                        let need = registered_stack_need([(symbol, Ok(&needs))]);
+                        assert_eq!(
+                            automatic_stack_limit(&[[STACK_LIMIT_ID, 1024]], 0, &need, None)
+                                .unwrap(),
+                            None
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn defined_vprintf_is_analyzed_and_recursive_or_unbounded_callers_still_reject() {
+        for defined in [false, true] {
+            for (minimum, recursive) in [
+                (Some(80), false),
+                (None, false),
+                (Some(u32::MAX), false),
+                (Some(80), true),
+            ] {
+                let mut records = vec![(EIATTR_MIN_STACK_SIZE, 1, 32), (EIATTR_FRAME_SIZE, 1, 32)];
+                if let Some(minimum) = minimum {
+                    records.push((EIATTR_FRAME_SIZE, 2, 80));
+                    records.push((EIATTR_MIN_STACK_SIZE, 2, minimum));
+                }
+                let mut calls = vec![(0, CG_DIRECT_SENTINEL), (1, 2)];
+                if recursive {
+                    calls.push((2, 2));
+                }
+                if !defined {
+                    calls.push((2, 3));
+                }
+                let image = build_cubin(&TestCubin {
+                    symbols: &[
+                        ("entry", (STB_GLOBAL << 4) | STT_FUNC, 1),
+                        (
+                            if defined { "vprintf" } else { "helper" },
+                            (STB_GLOBAL << 4) | STT_FUNC,
+                            1,
+                        ),
+                        (
+                            if defined { "unused" } else { "vprintf" },
+                            (STB_GLOBAL << 4) | STT_FUNC,
+                            0,
+                        ),
+                    ],
+                    records: &records,
+                    calls: &calls,
+                    locals: &[],
+                    fn_infos: &[],
+                    include_prototype: false,
+                    raw_callgraph: None,
+                });
+                let expected = (minimum == Some(80) && !recursive).then_some(112);
+                assert_eq!(
+                    kernel_stack_needs(&image).unwrap()["entry"],
+                    expected.map(|bytes| KernelStackNeed {
+                        bytes,
+                        uses_vprintf: !defined
+                    }),
+                    "defined={defined}, minimum={minimum:?}, recursive={recursive}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn vprintf_reachability_preserves_recorded_stack_only_for_registered_callers() {
+        let image = build_cubin(&TestCubin {
+            symbols: &[
+                ("entry", (STB_GLOBAL << 4) | STT_FUNC, 1),
+                ("large_clean_helper", (STB_GLOBAL << 4) | STT_FUNC, 1),
+                ("small_printf_helper", (STB_GLOBAL << 4) | STT_FUNC, 1),
+                ("vprintf", (STB_GLOBAL << 4) | STT_FUNC, 0),
+            ],
+            records: &[
+                (EIATTR_MIN_STACK_SIZE, 1, 32),
+                (EIATTR_FRAME_SIZE, 1, 32),
+                (EIATTR_MIN_STACK_SIZE, 2, 256),
+                (EIATTR_FRAME_SIZE, 2, 256),
+                (EIATTR_MIN_STACK_SIZE, 3, 64),
+                (EIATTR_FRAME_SIZE, 3, 64),
+            ],
+            calls: &[(0, CG_DIRECT_SENTINEL), (1, 2), (1, 3), (3, 4)],
+            locals: &[],
+            fn_infos: &[],
+            include_prototype: false,
+            raw_callgraph: None,
+        });
+        let needs = kernel_stack_needs(&image).unwrap();
+        // The larger child must not hide printf in the smaller child.
+        assert_eq!(
+            needs["entry"],
+            Some(KernelStackNeed {
+                bytes: 288,
+                uses_vprintf: true
+            })
+        );
+        let recorded = [[STACK_LIMIT_ID, 1024]];
+        let clean = registered_stack_need([("large_clean_helper", Ok(&needs))]);
+        assert_eq!(
+            automatic_stack_limit(&recorded, 0, &clean, None)
+                .unwrap()
+                .unwrap()
+                .target,
+            256
+        );
+        for symbols in [
+            ["large_clean_helper", "small_printf_helper"],
+            ["small_printf_helper", "large_clean_helper"],
+        ] {
+            let mixed = registered_stack_need(symbols.map(|symbol| (symbol, Ok(&needs))));
+            assert_eq!(
+                mixed,
+                StackNeed::Bounded {
+                    bytes: 256,
+                    symbol: "large_clean_helper".into(),
+                    uses_vprintf: true,
+                }
+            );
+            assert_eq!(
+                automatic_stack_limit(&recorded, 0, &mixed, None).unwrap(),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn vprintf_preserves_recorded_stack_and_retains_raise_limits() {
+        let recorded = [[STACK_LIMIT_ID, 1024]];
+        let need = |bytes| StackNeed::Bounded {
+            bytes,
+            symbol: "printf_caller".into(),
+            uses_vprintf: true,
+        };
+        for bytes in [0, 32, 64, 128, 240, 256, 1024] {
+            let need = need(bytes);
+            assert_eq!(
+                automatic_stack_limit(&recorded, 0, &need, None).unwrap(),
+                None
+            );
+            assert_eq!(automatic_stack_limit(&[], 0, &need, None).unwrap(), None);
+            let summary = format_kernel_stack_summary(1, 1, Some(1024), [(None, &need)]);
+            assert!(summary.contains("stack 1024 B ("), "{summary}");
+        }
+        let budget = StackMemoryBudget::from_device_metrics(1, 1024, 16 << 30).unwrap();
+        assert_eq!(
+            automatic_stack_limit(&recorded, 0, &need(1500), Some(budget))
+                .unwrap()
+                .unwrap()
+                .target,
+            1504
+        );
+        let zero_budget = StackMemoryBudget::from_device_metrics(1, 1024, 0).unwrap();
+        assert!(automatic_stack_limit(&recorded, 0, &need(1500), Some(zero_budget)).is_err());
+        assert!(
+            automatic_stack_limit(
+                &recorded,
+                0,
+                &need(MAX_STACK_LIMIT as u64 + 1),
+                Some(budget)
+            )
+            .is_err()
+        );
+        assert!(automatic_stack_limit(&recorded, 0, &need(u64::MAX), Some(budget)).is_err());
     }
 
     #[test]
@@ -1770,12 +2084,12 @@ mod tests {
             &[],
         );
         let needs = kernel_stack_needs(&image).unwrap();
-        assert_eq!(needs["rec_a"], None);
-        assert_eq!(needs["rec_b"], None);
-        assert_eq!(needs["self_rec"], None);
-        assert_eq!(needs["calls_cycle"], None);
-        assert_eq!(needs["clean_leaf"], Some(40));
-        assert_eq!(needs["clean_caller"], Some(112));
+        assert_eq!(needs["rec_a"].map(|need| need.bytes), None);
+        assert_eq!(needs["rec_b"].map(|need| need.bytes), None);
+        assert_eq!(needs["self_rec"].map(|need| need.bytes), None);
+        assert_eq!(needs["calls_cycle"].map(|need| need.bytes), None);
+        assert_eq!(needs["clean_leaf"].map(|need| need.bytes), Some(40));
+        assert_eq!(needs["clean_caller"].map(|need| need.bytes), Some(112));
 
         // Registering only bounded siblings computes their exact peak and lowers cleanly.
         let bounded_need =
@@ -1783,6 +2097,7 @@ mod tests {
         assert_eq!(
             bounded_need,
             StackNeed::Bounded {
+                uses_vprintf: false,
                 bytes: 112,
                 symbol: "clean_caller".to_owned(),
             }
@@ -1806,7 +2121,10 @@ mod tests {
             &[(0, 0xffff_ffff), (1, 2), (1, 3), (2, 4), (3, 4)],
             &[],
         );
-        assert_eq!(kernel_stack_needs(&diamond).unwrap()["a"], Some(128));
+        assert_eq!(
+            kernel_stack_needs(&diamond).unwrap()["a"].map(|need| need.bytes),
+            Some(128)
+        );
     }
 
     #[test]
@@ -1845,6 +2163,7 @@ mod tests {
             assert_eq!(
                 need,
                 StackNeed::Bounded {
+                    uses_vprintf: false,
                     bytes: u64::from(raw_need),
                     symbol: "mxfp4_moe".to_owned(),
                 }
@@ -1885,6 +2204,7 @@ mod tests {
         assert_eq!(
             need,
             StackNeed::Bounded {
+                uses_vprintf: false,
                 bytes: 184,
                 symbol: "trellismx_p8_decode".to_owned(),
             }
@@ -1981,6 +2301,7 @@ mod tests {
         assert_eq!(
             registered_stack_need([("first_k", tied.as_ref()), ("second_k", tied.as_ref())]),
             StackNeed::Bounded {
+                uses_vprintf: false,
                 bytes: 64,
                 symbol: "first_k".to_owned(),
             }
@@ -1994,6 +2315,7 @@ mod tests {
         );
 
         let bounded = StackNeed::Bounded {
+            uses_vprintf: false,
             bytes: 32,
             symbol: "k".to_owned(),
         };
@@ -2038,6 +2360,7 @@ mod tests {
         );
 
         let need_184 = StackNeed::Bounded {
+            uses_vprintf: false,
             bytes: 184,
             symbol: "trellismx_p8_decode".to_owned(),
         };
@@ -2082,6 +2405,7 @@ mod tests {
         );
 
         let need_0 = StackNeed::Bounded {
+            uses_vprintf: false,
             bytes: 0,
             symbol: "k".to_owned(),
         };
@@ -2090,6 +2414,7 @@ mod tests {
             None
         );
         let need_1024 = StackNeed::Bounded {
+            uses_vprintf: false,
             bytes: 1024,
             symbol: "k".to_owned(),
         };
@@ -2099,6 +2424,7 @@ mod tests {
         );
         // Safe auto-raise within aggregate budget (1504 B x 288,768 = 414 MiB <= 512 MiB).
         let need_1500 = StackNeed::Bounded {
+            uses_vprintf: false,
             bytes: 1500,
             symbol: "heavy_kernel".to_owned(),
         };
@@ -2123,6 +2449,7 @@ mod tests {
             available_vram_bytes: 2048 * 1024 * AUTO_RAISE_VRAM_DIVISOR,
         };
         let need_2048 = StackNeed::Bounded {
+            uses_vprintf: false,
             bytes: 2048,
             symbol: "boundary_kernel".to_owned(),
         };
@@ -2134,6 +2461,7 @@ mod tests {
             2048
         );
         let need_2049 = StackNeed::Bounded {
+            uses_vprintf: false,
             bytes: 2049,
             symbol: "over_budget_kernel".to_owned(),
         };
@@ -2154,6 +2482,7 @@ mod tests {
         // Outlier 1 MiB/thread kernel on RTX PRO 6000 (282 GiB aggregate > 2 GiB cap) is rejected
         // by aggregate VRAM cap even though 1 MiB <= MAX_STACK_LIMIT.
         let need_max = StackNeed::Bounded {
+            uses_vprintf: false,
             bytes: MAX_STACK_LIMIT as u64,
             symbol: "max_kernel".to_owned(),
         };
@@ -2210,6 +2539,7 @@ mod tests {
 
         // Above 1 MiB fails closed with a clear diagnostic naming the rank and kernel.
         let need_too_large = StackNeed::Bounded {
+            uses_vprintf: false,
             bytes: (MAX_STACK_LIMIT + 1) as u64,
             symbol: "huge_kernel".to_owned(),
         };
@@ -2226,6 +2556,7 @@ mod tests {
 
         // Overflowing alignment fails closed cleanly.
         let need_overflow = StackNeed::Bounded {
+            uses_vprintf: false,
             bytes: u64::MAX,
             symbol: "overflow_kernel".to_owned(),
         };
@@ -2245,6 +2576,7 @@ mod tests {
     #[test]
     fn format_stack_limit_apply_error_attributes_rank_kernel_and_target_bytes() {
         let need_1500 = StackNeed::Bounded {
+            uses_vprintf: false,
             bytes: 1500,
             symbol: "heavy_kernel".to_owned(),
         };
@@ -2400,6 +2732,7 @@ mod tests {
         assert_eq!(
             analyze_core_stack_need_from_images(&core, &images, true, Some(&codec_smaller)),
             StackNeed::Bounded {
+                uses_vprintf: false,
                 bytes: 184,
                 symbol: "trellismx_p8_decode".to_owned(),
             }
@@ -2407,9 +2740,55 @@ mod tests {
         assert_eq!(
             analyze_core_stack_need_from_images(&core, &images, true, Some(&codec_equal)),
             StackNeed::Bounded {
+                uses_vprintf: false,
                 bytes: 184,
                 symbol: "trellismx_p8_decode".to_owned(),
             }
+        );
+
+        // A smaller printf caller still preserves the recorded limit, regardless of whether
+        // it belongs to the core or shared codec.
+        let printf_cubin = |symbol, bytes| {
+            build_cubin(&TestCubin {
+                symbols: &[
+                    (symbol, (STB_GLOBAL << 4) | STT_FUNC, 1),
+                    ("vprintf", (STB_GLOBAL << 4) | STT_FUNC, 0),
+                ],
+                records: &[(EIATTR_MIN_STACK_SIZE, 1, bytes)],
+                calls: &[(0, CG_DIRECT_SENTINEL), (1, 2)],
+                locals: &[],
+                fn_infos: &[],
+                include_prototype: false,
+                raw_callgraph: None,
+            })
+        };
+        let codec_printf = printf_cubin("kv_encode", 64);
+        let core_printf = printf_cubin("trellismx_p8_decode", 32);
+        let printf_images = HashMap::from([("main_mod", core_printf.as_slice())]);
+        for (images, codec, bytes, symbol) in [
+            (&images, &codec_printf, 184, "trellismx_p8_decode"),
+            (&printf_images, &codec_bounded, 256, "kv_encode"),
+        ] {
+            let need = analyze_core_stack_need_from_images(&core, images, true, Some(codec));
+            assert_eq!(
+                need,
+                StackNeed::Bounded {
+                    bytes,
+                    symbol: symbol.into(),
+                    uses_vprintf: true
+                }
+            );
+            assert_eq!(
+                automatic_stack_limit(&core.context.limits, 0, &need, None).unwrap(),
+                None
+            );
+        }
+        // A supplied codec also participates when it shares the base context without a partition.
+        let shared =
+            analyze_core_stack_need_from_images(&core, &images, false, Some(&codec_printf));
+        assert_eq!(
+            automatic_stack_limit(&core.context.limits, 0, &shared, None).unwrap(),
+            None
         );
 
         // Reserving a GPU codec partition without supplying its cubin fails closed.
@@ -2503,6 +2882,7 @@ mod tests {
         assert_eq!(
             codec_only,
             StackNeed::Bounded {
+                uses_vprintf: false,
                 bytes: 256,
                 symbol: "kv_encode".to_owned(),
             }
@@ -2530,22 +2910,27 @@ mod tests {
     #[test]
     fn format_kernel_stack_summary_covers_lowered_raised_partial_recorded_and_default_cases() {
         let need_184 = StackNeed::Bounded {
+            uses_vprintf: false,
             bytes: 184,
             symbol: "trellismx_p8_decode".to_owned(),
         };
         let need_16 = StackNeed::Bounded {
+            uses_vprintf: false,
             bytes: 16,
             symbol: "rmsnorm".to_owned(),
         };
         let need_32 = StackNeed::Bounded {
+            uses_vprintf: false,
             bytes: 32,
             symbol: "floor_kernel".to_owned(),
         };
         let need_184_alt = StackNeed::Bounded {
+            uses_vprintf: false,
             bytes: 184,
             symbol: "second_p8_kernel".to_owned(),
         };
         let need_1500 = StackNeed::Bounded {
+            uses_vprintf: false,
             bytes: 1500,
             symbol: "heavy_kernel".to_owned(),
         };
@@ -2677,6 +3062,7 @@ mod tests {
         std::fs::write(
             &cu,
             r#"
+#include <stdio.h>
 typedef int (*fn_t)(int);
 __device__ __noinline__ int helper(int x) {
     volatile int buf[16];
@@ -2717,6 +3103,26 @@ extern "C" __global__ void calls_icall(int *out, fn_t fp, int x) { *out = fp(x);
 extern "C" __global__ void calls_transitive_icall(int *out, fn_t fp, int x) {
     *out = helper_icall(fp, x);
 }
+__device__ __noinline__ int printf_helper(int x) {
+    volatile int buf[16];
+    buf[x & 15] = x;
+    printf("value %d\n", buf[x & 15]);
+    return buf[x & 15];
+}
+extern "C" __global__ void calls_printf(int *out, int x) {
+    printf("value %d\n", x);
+    *out = x;
+}
+extern "C" __global__ void calls_printf_helper(int *out, int x) {
+    *out = printf_helper(x);
+}
+extern "C" __global__ void calls_printf_then_trap(int *out, int x) {
+    if (x < 0) {
+        printf("invalid value %d\n", x);
+        asm volatile("trap;");
+    }
+    *out = x;
+}
 "#,
         )
         .unwrap();
@@ -2735,16 +3141,16 @@ extern "C" __global__ void calls_transitive_icall(int *out, fn_t fp, int x) {
         assert!(status.success(), "nvcc -cubin failed");
 
         let whole_needs = kernel_stack_needs(&std::fs::read(&whole_cubin).unwrap()).unwrap();
-        assert_eq!(whole_needs["leaf_zero"], Some(0));
+        assert_eq!(whole_needs["leaf_zero"].map(|need| need.bytes), Some(0));
         assert!(
-            whole_needs["leaf_local"].unwrap() >= 128,
+            whole_needs["leaf_local"].map(|need| need.bytes).unwrap() >= 128,
             "leaf_local stack should cover its 128 B array: {:?}",
-            whole_needs["leaf_local"]
+            whole_needs["leaf_local"].map(|need| need.bytes)
         );
         assert!(
-            whole_needs["calls_helper"].unwrap() >= 64,
+            whole_needs["calls_helper"].map(|need| need.bytes).unwrap() >= 64,
             "calls_helper stack should cover callee frame: {:?}",
-            whole_needs["calls_helper"]
+            whole_needs["calls_helper"].map(|need| need.bytes)
         );
 
         let status = Command::new("nvcc")
@@ -2775,20 +3181,44 @@ extern "C" __global__ void calls_transitive_icall(int *out, fn_t fp, int x) {
         // bounded siblings stay bounded while recursive and direct/transitive indirect-call
         // kernels fail closed with accurate per-kernel attribution.
         let rdc_needs = kernel_stack_needs(&std::fs::read(&rdc_cubin).unwrap()).unwrap();
-        assert_eq!(rdc_needs["leaf_zero"], Some(0));
+        // Acceptance covers both ordinary printf and diagnostic printf-then-trap. It verifies
+        // compiler metadata handling, not the driver implementation's runtime stack use.
+        for needs in [&whole_needs, &rdc_needs] {
+            for name in [
+                "calls_printf",
+                "calls_printf_helper",
+                "calls_printf_then_trap",
+            ] {
+                assert!(
+                    needs[name].unwrap().uses_vprintf,
+                    "{name}: {:?}",
+                    needs[name]
+                );
+                let need = registered_stack_need([(name, Ok(needs))]);
+                assert_eq!(
+                    automatic_stack_limit(&[[STACK_LIMIT_ID, 1024]], 0, &need, None).unwrap(),
+                    None
+                );
+            }
+            assert!(needs["calls_printf_helper"].map(|need| need.bytes).unwrap() >= 64);
+        }
+        assert_eq!(rdc_needs["leaf_zero"].map(|need| need.bytes), Some(0));
         assert!(
-            rdc_needs["leaf_local"].unwrap() >= 128,
+            rdc_needs["leaf_local"].map(|need| need.bytes).unwrap() >= 128,
             "leaf_local in RDC cubin should remain bounded: {:?}",
-            rdc_needs["leaf_local"]
+            rdc_needs["leaf_local"].map(|need| need.bytes)
         );
         assert!(
-            rdc_needs["calls_helper"].unwrap() >= 64,
+            rdc_needs["calls_helper"].map(|need| need.bytes).unwrap() >= 64,
             "calls_helper in RDC cubin should remain bounded: {:?}",
-            rdc_needs["calls_helper"]
+            rdc_needs["calls_helper"].map(|need| need.bytes)
         );
-        assert_eq!(rdc_needs["calls_rec"], None);
-        assert_eq!(rdc_needs["calls_icall"], None);
-        assert_eq!(rdc_needs["calls_transitive_icall"], None);
+        assert_eq!(rdc_needs["calls_rec"].map(|need| need.bytes), None);
+        assert_eq!(rdc_needs["calls_icall"].map(|need| need.bytes), None);
+        assert_eq!(
+            rdc_needs["calls_transitive_icall"].map(|need| need.bytes),
+            None
+        );
 
         let bounded_rdc = registered_stack_need([
             ("leaf_zero", Ok(&rdc_needs)),

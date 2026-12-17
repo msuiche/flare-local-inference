@@ -1,3 +1,10 @@
+[ ] Establish CUDA's stack-accounting contract for driver-provided `vprintf`
+    beyond caller ELF metadata, including printf followed by a trap and printf
+    returning to computation. Qualify primary and Green Context execution on
+    supported Windows/Linux drivers and architectures before treating its
+    exclusion in runtime_core/stack_limit.rs as a proven portable bound or
+    allowing automatic sizing to lower a printf-bearing core's recorded limit.
+
 [ ] Extend Execution.grammar_delivery to multi-rank single-host TP and
     multi-host RoCE topologies (removing the single-rank load-time rejection in
     helios/src/runtime_core/model.rs and verifying multi-GPU mask delivery and
