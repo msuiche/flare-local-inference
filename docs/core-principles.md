@@ -77,6 +77,21 @@ Every mechanism, cache, synchronization primitive, and optimization must justify
 - **Protect the synchronous serving loop:** Never defer synchronous CPU work out of admission onto the scheduler's step-completion, boundary-publication, or retirement loop where concurrent active requests wait for the next GPU graph submission.
 - **Fix root causes at the owning layer:** Eliminate unnecessary allocations, seeds, or copies at the producer or admission boundary rather than layering complex post-hoc filters, pruners, or workarounds downstream.
 
+## 9. Zero-argument serving as the default contract
+
+`flare run <CORE>` requires zero optional command-line flags in the vast majority of single-host and paired multi-host deployments. Hardware placement, Hub tensor-parallel planning, KV cache sizing and online extension, auxiliary embedding storage tiering, idle sleep wake-on-request, host prefix caching (once qualified), and RoCE fabric topology derive deterministically from the signed core manifest, probed machine and fabric capabilities, and persisted host or Orbit configuration through one pure, hardware-independent serving policy engine (`helios/src/runtime_core/policy.rs`), paired with multi-deployment manifest capability and memory-feasibility selection in `helios/src/runtime_core/deployment_select.rs`.
+
+Command-line flags on `flare run` express explicit operator intent that cannot be inferred from the core or host (such as binding a non-default listener address, capping VRAM on a shared GPU, choosing an alternate scheduler policy preset, or granting unattended first-use publisher consent). Mechanism tuning knobs, experimental feature switches, and internal rank-spawning parameters do not belong in the public `flare run` interface.
+
+### The flag admission gate
+
+Before adding a CLI flag to `flare run` or retaining an existing one in the public surface, answer four questions in order:
+
+1. **Can the signed core manifest, probed hardware/fabric topology, or measured runtime telemetry derive this setting?** If yes, encode the rule in the pure serving policy engine instead of requiring a flag.
+2. **Is this a persistent host, model, or cluster property rather than a per-invocation override?** If yes, place it in `~/.config/flare/config.toml` (synchronized across native Flare and Ignition) or `orbit.toml` so operators configure it once.
+3. **Does the flag express operator intent or internal mechanism?** Operator intent (`--host`, `--port`, `--scheduler-policy`, `--memory-limit`, `--kv-cache-limit`) belongs on `flare run`. Raw scheduler utility weights, verification alpha curves, and ungraduated experiments are tuned in code and `scripts/scheduling_sim/`, never exposed as visible or hidden CLI tuning switches on the serving binary.
+4. **Does omitting the flag preserve safety, trust, and explicit failure semantics?** Zero-flag defaults never bypass Ed25519 signature verification, publisher consent, revocation checks, PCIe/RoCE safety checks, or `--memory-limit` ceilings, and never silently migrate onto another GPU when a compatible lower-ordinal GPU is occupied.
+
 ## Architectural anti-patterns
 
 | Shortcut | Why it violates core principles | Compliant design |
@@ -89,3 +104,4 @@ Every mechanism, cache, synchronization primitive, and optimization must justify
 | Add interior-mutable lazy caches, secondary index maps, or duplicate Python graph walkers for negligible served payoff | Adds concurrency hazards, soundness gaps, index-drift surface, and maintenance cost without material end-to-end serving gain | Keep single-source-of-truth analysis in the owning layer, fix waste at the producer, and require material served-workload payoff proportional to added complexity |
 | Add a runtime fallback (eager execution, Python callback, or GPU allocation) | Violates bounded admission, latency predictability, and Python-free serving | Prepare required variants ahead of time and reject unsupported capacities at admission |
 | Add an environment-variable switch for an experimental behavior | Hides configuration from plans, reports, and reproducibility | Pass settings through recipe declarations, configuration files, or explicit CLI flags |
+| Require routine tuning flags or add mechanism/research CLI switches to `flare run` | Breaks zero-argument serving, splits policy across crates, and exposes uncalibrated internals as permanent CLI surface | Derive placement, tiering, memory, and topology in the pure policy engine (`helios/src/runtime_core/policy.rs`) alongside manifest feasibility selection (`helios/src/runtime_core/deployment_select.rs`), place persistent host choices in `config.toml` or `orbit.toml`, and tune algorithms in code and `scripts/scheduling_sim/` |

@@ -37,8 +37,26 @@ pub fn download(
     startup: &flare_helios::startup::StartupProgress,
 ) -> Result<flare_helios::core::cache::Entry> {
     let mut resolved = flare::options::HubOptions::from(options);
-    if resolved.revision.is_none() && repository(source)?.1.is_none() {
-        resolved.revision = Some(crate::hardware::detect_isolated(gpu_count.max(1))?);
+    let given_revision = repository(source)?.1;
+    if resolved.revision.is_none() && given_revision.is_none() {
+        if gpu_count == 0 {
+            let plan = crate::hardware::detect_hub_plan_isolated(None)?;
+            resolved.revision = Some(plan.platform);
+            if resolved.tensor_parallel.is_empty() && plan.compatible_gpu_count > 0 {
+                resolved.auto_gpu_count = Some(plan.compatible_gpu_count);
+            }
+        } else {
+            resolved.revision = Some(crate::hardware::detect_isolated(gpu_count)?);
+        }
+    } else if gpu_count == 0 && resolved.tensor_parallel.is_empty() {
+        let target_rev = resolved.revision.as_deref().or(given_revision);
+        if let Some(rev) = target_rev
+            && flare_helios::core::naming::PLATFORMS.contains(&rev)
+            && let Ok(plan) = crate::hardware::detect_hub_plan_isolated(Some(rev))
+            && plan.compatible_gpu_count > 0
+        {
+            resolved.auto_gpu_count = Some(plan.compatible_gpu_count);
+        }
     }
     let cache = flare::cache_support::model_root(options.core_cache.as_deref())
         .map_err(|error| error.to_string())?;

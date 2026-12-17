@@ -1892,6 +1892,22 @@ fn catalog_with_library(
         .collect()
 }
 
+fn apply_settings_to_server_config(settings: &Settings, config: &mut serde_json::Value) {
+    config["thinking_token_budget"] = serde_json::json!(settings.thinking_token_budget);
+    if let Some(fraction) = settings.scheduler_checkpoint_extra_work_fraction {
+        config["scheduler_checkpoint_extra_work_fraction"] = fraction.into();
+    }
+    if let Some(idle) = settings.sleep_on_idle {
+        config["sleep_on_idle_seconds"] = idle.as_secs().into();
+        config["sleep_on_idle_level"] = settings.sleep_on_idle_level.to_string().into();
+        config["sleep_on_idle_from_config"] = true.into();
+    }
+    if settings.sleep_on_idle.is_some() || settings.wake_on_request {
+        config["wake_on_request"] = settings.wake_on_request.into();
+        config["wake_on_request_from_config"] = true.into();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2981,17 +2997,7 @@ impl Worker {
         };
         let phase = progress.phase("Load tokenizer", None);
         let mut config = owner.server_config().clone();
-        config["thinking_token_budget"] = serde_json::json!(self.settings.thinking_token_budget);
-        if let Some(fraction) = self.settings.scheduler_checkpoint_extra_work_fraction {
-            config["scheduler_checkpoint_extra_work_fraction"] = fraction.into();
-        }
-        if let Some(idle) = self.settings.sleep_on_idle {
-            config["sleep_on_idle_seconds"] = idle.as_secs().into();
-            config["sleep_on_idle_level"] = self.settings.sleep_on_idle_level.to_string().into();
-        }
-        if self.settings.wake_on_request {
-            config["wake_on_request"] = true.into();
-        }
+        apply_settings_to_server_config(&self.settings, &mut config);
         let mut loaded = match LoadedSession::new(owner, config) {
             Ok(loaded) => loaded,
             Err(error) => {
@@ -3597,7 +3603,7 @@ mod runtime_settings_tests {
         assert_eq!(desired.gpu, 0);
         desired.gpu = 1;
         assert!(!desired.verify_weights);assert!(!desired.prefix_cache_disk_enabled);
-        assert_eq!(desired.kv_cache_limit, "context");
+        assert_eq!(desired.kv_cache_limit, "auto");
         desired.kv_cache_limit = "memory".into();
         desired.host="0.0.0.0".into();desired.port=9001;desired.memory_limit="0.8".into();
         let operation=app.submit(Command::SetRuntimeSettings(desired.clone())).unwrap();
@@ -3967,5 +3973,84 @@ mod download_root_workflow_tests {
         assert!(!fallback_called);
         assert!(unavailable.devices.is_empty());
         assert_eq!(unavailable.host_ram, Some(expected_ram));
+    }
+
+    #[test]
+    fn desktop_server_config_preserves_explicit_wake_on_request_opt_out_with_sleep_on_idle() {
+        use crate::configuration::Configuration;
+        use flare_helios::runtime_core::policy::{SettingSource, resolve_sleep_wake};
+
+        let resolve_from_config = |config: &serde_json::Value, is_diffusion: bool| {
+            let sleep = config
+                .get("sleep_on_idle_seconds")
+                .and_then(|v| v.as_u64())
+                .map(Duration::from_secs);
+            let sleep_src = if sleep.is_none() {
+                SettingSource::Default
+            } else if config
+                .get("sleep_on_idle_from_config")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                SettingSource::Config
+            } else {
+                SettingSource::Cli
+            };
+            let wake = config.get("wake_on_request").and_then(|v| v.as_bool());
+            let wake_src = if wake.is_none() {
+                SettingSource::Default
+            } else if config
+                .get("wake_on_request_from_config")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                SettingSource::Config
+            } else {
+                SettingSource::Cli
+            };
+            resolve_sleep_wake(sleep, sleep_src, wake, wake_src, is_diffusion).unwrap()
+        };
+
+        // Explicit opt-out: `[server] sleep_on_idle = "5m"` + `wake_on_request = false`.
+        let opt_out_cfg =
+            Configuration::parse("[server]\nsleep_on_idle = '5m'\nwake_on_request = false\n")
+                .unwrap();
+        let opt_out_settings =
+            Settings::resolve(opt_out_cfg, Path::new("user"), Path::new("config.toml")).unwrap();
+        let mut opt_out_json = serde_json::json!({});
+        apply_settings_to_server_config(&opt_out_settings, &mut opt_out_json);
+        assert_eq!(opt_out_json["sleep_on_idle_seconds"], 300);
+        assert_eq!(opt_out_json["wake_on_request"], false);
+        assert_eq!(opt_out_json["wake_on_request_from_config"], true);
+        let plan = resolve_from_config(&opt_out_json, false);
+        assert_eq!(plan.sleep_on_idle, Some(Duration::from_secs(300)));
+        assert!(!plan.wake_on_request);
+
+        // Omitted `wake_on_request` alongside `sleep_on_idle = "5m"` enables wake on text cores
+        // and warns/ignores on diffusion cores without failing startup.
+        let coupled_cfg = Configuration::parse("[server]\nsleep_on_idle = '5m'\n").unwrap();
+        let coupled_settings =
+            Settings::resolve(coupled_cfg, Path::new("user"), Path::new("config.toml")).unwrap();
+        let mut coupled_json = serde_json::json!({});
+        apply_settings_to_server_config(&coupled_settings, &mut coupled_json);
+        let text_plan = resolve_from_config(&coupled_json, false);
+        assert_eq!(text_plan.sleep_on_idle, Some(Duration::from_secs(300)));
+        assert!(text_plan.wake_on_request);
+        let diff_plan = resolve_from_config(&coupled_json, true);
+        assert_eq!(diff_plan.sleep_on_idle, None);
+        assert!(!diff_plan.wake_on_request);
+        assert!(diff_plan.warning.is_some());
+
+        // Empty config leaves both keys unset.
+        let empty_settings = Settings::resolve(
+            Configuration::parse("").unwrap(),
+            Path::new("user"),
+            Path::new("config.toml"),
+        )
+        .unwrap();
+        let mut empty_json = serde_json::json!({});
+        apply_settings_to_server_config(&empty_settings, &mut empty_json);
+        assert!(empty_json.get("sleep_on_idle_seconds").is_none());
+        assert!(empty_json.get("wake_on_request").is_none());
     }
 }

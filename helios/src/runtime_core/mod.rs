@@ -24,7 +24,7 @@ pub use deployment_select::{
     SelectedDeployment, select_cluster_deployment,
 };
 mod device_memory;
-pub use device_memory::DeviceCapability;
+pub use device_memory::{DeviceCapability, NvmlDeviceIdentity, nvml_indices_match_cuda_order};
 pub mod driver;
 mod engram;
 #[cfg(test)]
@@ -55,7 +55,7 @@ mod payload;
 mod peer_access;
 mod persistent_worker;
 pub use persistent_worker::WorkerState;
-pub mod plan;
+pub mod policy;
 pub mod preparation;
 mod protection;
 mod protobuf;

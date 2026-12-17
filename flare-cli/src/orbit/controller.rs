@@ -976,6 +976,17 @@ impl Controller {
                 Some(&pool_ctx),
             )?
         };
+        let (roce_ring, roce_chain, roce_proxy) = if resolved.needs.multi_host
+            && !roce_ring
+            && !roce_chain
+            && !roce_proxy
+            && !options.run_args.roce_hairpin
+            && resolved.needs.requires_closed_ring_proxy
+        {
+            (true, false, true)
+        } else {
+            (roce_ring, roce_chain, roce_proxy)
+        };
         validate_roce_group(
             resolved.needs.multi_host,
             resolved.ranks.len(),
@@ -3573,10 +3584,11 @@ fn apply_spec_trust_options(args: &mut crate::cli::Run, spec: &GroupSpec) {
 fn group_serving(spec: Option<&GroupSpec>, overrides: &[String]) -> Vec<String> {
     let mut serving = spec.map_or_else(Vec::new, |s| s.serving.clone());
     serving.extend_from_slice(overrides);
+    let (cleaned, _) = flare_helios::runtime_core::policy::strip_retired_cli_flags(&serving);
+    serving = cleaned;
     strip_shape_flags(&mut serving);
     deduplicate_tensor_parallel(&mut serving);
     deduplicate_option(&mut serving, "--deployment");
-    deduplicate_option_pair(&mut serving, "--mtp-verification-token-budget", "--mtp-max-verification-token-budget");
     serving
 }
 
@@ -3844,11 +3856,12 @@ fn select_repository_node<'a>(
 /// digests.
 fn normalize_spec_for_matching(spec: &GroupSpec) -> GroupSpec {
     let serving = group_serving(Some(spec), &[]);
+    let (rank_zero, _) = flare_helios::runtime_core::policy::strip_retired_cli_flags(&spec.rank_zero);
     GroupSpec {
         name: spec.name.clone(),
         core: spec.core.clone(),
         serving,
-        rank_zero: spec.rank_zero.clone(),
+        rank_zero,
         nodes: spec.nodes.clone(),
         gpus: spec.gpus.clone(),
         roce_ring: spec.roce_ring,
@@ -3958,45 +3971,6 @@ fn deduplicate_option(args: &mut Vec<String>, flag: &str) -> Option<String> {
     }
     *args = cleaned;
     last
-}
-
-/// Retain only the final occurrence across two mutually exclusive value-taking flags so a CLI
-/// override cleanly replaces a saved group option before clap re-parses the merged argv.
-fn deduplicate_option_pair(args: &mut Vec<String>, first: &str, second: &str) {
-    let first_prefix = format!("{first}=");
-    let second_prefix = format!("{second}=");
-    let mut last: Option<(&str, String)> = None;
-    let mut cleaned = Vec::with_capacity(args.len());
-    let mut index = 0;
-    while index < args.len() {
-        let arg = &args[index];
-        if arg == first || arg == second {
-            let chosen = if arg == first { first } else { second };
-            if let Some(value) = args.get(index + 1) {
-                last = Some((chosen, value.clone()));
-                index += 2;
-                continue;
-            }
-            index += 1;
-            continue;
-        }
-        if let Some(value) = arg.strip_prefix(&first_prefix) {
-            last = Some((first, value.to_owned()));
-            index += 1;
-            continue;
-        }
-        if let Some(value) = arg.strip_prefix(&second_prefix) {
-            last = Some((second, value.to_owned()));
-            index += 1;
-            continue;
-        }
-        cleaned.push(arg.clone());
-        index += 1;
-    }
-    if let Some((flag, value)) = last {
-        cleaned.extend([flag.to_owned(), value]);
-    }
-    *args = cleaned;
 }
 
 /// Retain only the final `--tensor-parallel` occurrence in `args` and return its value.
@@ -9451,8 +9425,8 @@ mod tests {
             "32".into(),
         ];
 
-        // CLI restarts the saved group, overriding `--deployment` and verification budget mode,
-        // while inheriting the saved memory/pool/KV/concurrency/prefix-cache/Engram flags.
+        // CLI restarts the saved group, overriding `--deployment`, while inheriting the saved
+        // memory/pool/KV/concurrency/prefix-cache/Engram flags and dropping retired saved flags.
         let (orbit_run, cli_serving) = parse_orbit_run(
             &[
                 "flare",
@@ -9462,19 +9436,16 @@ mod tests {
                 "saved-group",
                 "--deployment",
                 "dep-override",
-                "--mtp-max-verification-token-budget",
-                "64",
             ],
             "[memory]\nreserve = '20 GiB'\n",
         );
-        let mut serving = saved_serving;
-        serving.extend(cli_serving);
-        deduplicate_option(&mut serving, "--deployment");
-        deduplicate_option_pair(
-            &mut serving,
-            "--mtp-verification-token-budget",
-            "--mtp-max-verification-token-budget",
-        );
+        let spec = GroupSpec {
+            name: "saved-group".into(),
+            core: "model.safetensors".into(),
+            serving: saved_serving,
+            ..Default::default()
+        };
+        let serving = group_serving(Some(&spec), &cli_serving);
         let launch_serving = apply_config_memory_limit(serving.clone(), orbit_run.config_memory_limit);
         let mut run_args = orbit_run.run_args();
         run_args.serving.publisher_keys = vec![PathBuf::from("/tmp/pub.json")];
@@ -9499,7 +9470,7 @@ mod tests {
             Some(flare_helios::engram::Storage::Ram)
         );
         assert_eq!(opts.mtp_verification_token_budget, None);
-        assert_eq!(opts.mtp_max_verification_token_budget, Some(64));
+        assert_eq!(opts.mtp_max_verification_token_budget, None);
         assert_eq!(run_args.deployment.as_deref(), Some("dep-override"));
         assert_eq!(
             run_args.serving.publisher_keys,

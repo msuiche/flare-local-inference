@@ -47,11 +47,12 @@ them with your core and hosts. If you need to create a core, follow
 Run a core published on Hugging Face, such as Qwen3.8 Flash Next:
 
 ```sh
-flare run local-inference-lab/Qwen3.8-Flash-Next-FLARE --gpus 0 \
-  --host 127.0.0.1 --port 8000 --served-model-name model
+flare run local-inference-lab/Qwen3.8-Flash-Next-FLARE
 ```
 
-Flare downloads the core if needed and detects the GPU's hardware revision.
+Flare downloads the core if needed, detects compatible GPUs and their hardware
+revision, selects the best fitting deployment, sizes KV and embedding storage
+automatically, and starts the HTTP server on `http://127.0.0.1:8000`.
 The [Qwen package](https://huggingface.co/local-inference-lab/Qwen3.8-Flash-Next-FLARE)
 provides single-GPU variants for DGX/RTX Spark (`gb10`) and RTX PRO 6000 Blackwell
 (`gb202`). If a revision contains several primary core files, add
@@ -62,15 +63,19 @@ See [published cores](docs/cli-design.md#downloading-published-cores).
 Alternatively, run a manually prepared or downloaded core in a terminal:
 
 ```sh
-flare run /data/models/model.safetensors --gpus 0 \
-  --publisher-keys /data/models/publisher.json \
-  --host 127.0.0.1 --port 8000 --served-model-name model
+flare run /data/models/model.safetensors
 ```
 
-For a deployment prepared for two GPUs in the same machine, use `--gpus 0,1`.
-A core can contain multiple prepared deployments. `--tensor-parallel N` selects
-the prepared rank count; the selected GPU count must match the deployment's
-local rank count. These flags do not repartition weights or create a deployment.
+If the local core's signing key is not embedded or already imported into
+`trust.toml`, pass `--publisher-keys /data/models/publisher.json` once to
+verify and import the publisher profile.
+
+On multi-GPU hosts, Flare automatically skips incompatible display GPUs and
+selects the widest feasible resident deployment across compatible GPUs
+(preferring NVLink peer-to-peer subsets), failing explicitly if a compatible
+lower-ordinal GPU is occupied. Pass `--gpus 0,1` or `--tensor-parallel N` to
+override GPU placement or rank count explicitly. These flags do not repartition
+weights or create a deployment.
 
 When several deployments share a TP size, Flare selects a compatible one using
 GPU capabilities, available device and host memory, and serving settings. To

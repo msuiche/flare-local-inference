@@ -21,34 +21,41 @@ DEFAULT_PATH = Path("~/.config/flare/config.toml")
 
 _SECTIONS = {
     "publishing": {"signing_key": str, "namespace": str, "official_source": str},
-    "server": {"host": str, "port": int, "api_key": str, "advertise": bool, "thinking_token_budget": int,
+    "server": {"host": str, "port": int, "api_key": str, "api_key_file": str, "advertise": bool,
+               "scheduler_policy": str, "thinking_token_budget": int,
                "scheduler_checkpoint_extra_work_fraction": (int, float),
                "sleep_on_idle": str, "sleep_on_idle_level": str, "wake_on_request": bool},
-    "defaults": {"model": str, "max_concurrency": int},
-    "memory": {"reserve": str, "pool_vram": str, "pool_ram": str, "kv_cache_extend": str},
+    "defaults": {"model": str, "max_concurrency": int, "embedding_table_storage": str},
+    "memory": {"reserve": str, "limit": str, "kv_cache_limit": str,
+               "pool_vram": str, "pool_ram": str, "kv_cache_extend": str},
     "preparation": {"compile_workers": int, "autotune_effort": str, "checkpoint_token_file": str, "checkout": str},
     "prefix_cache": {"memory": str, "disk_limit": str, "drain_on_shutdown": str, "max_age": str,
-                     "compression": str, "background_batch_bytes": str},
+                     "compression": str, "background_batch_bytes": str,
+                     "pool": str, "pool_ca": str},
     "paths": {"hub_cache": str, "kernel_cache": str, "core_cache": str, "export_staging": str,
               "prefix_cache": str, "video_dir": str, "audio_voices_dir": str, "cuda": str},
     "roce": {"devices": list, "traffic_class": int},
 }
 # A host opens at most this many RoCE devices (`roce_fabric::MAX_DEVICES` in Helios).
 _MAX_ROCE_DEVICES = 4
-_MODEL_KEYS = {"max_concurrency": int}
+_MODEL_KEYS = {"max_concurrency": int, "served_model_name": str, "embedding_table_storage": str}
 # Empty prefix-cache values leave the decision to Flare, which derives them from the host.
 _BUILT_IN = {
-    "server.host": "127.0.0.1", "server.port": 8000, "server.api_key": "",
+    "server.host": "127.0.0.1", "server.port": 8000, "server.api_key": "", "server.api_key_file": "",
     "server.advertise": True,
+    "server.scheduler_policy": "balanced",
     "server.thinking_token_budget": None,
     "server.scheduler_checkpoint_extra_work_fraction": 0.05,
     "server.sleep_on_idle": "off",
     "server.sleep_on_idle_level": "auto",
     "server.wake_on_request": False,
+    "defaults.embedding_table_storage": "auto",
     "memory.reserve": "0",
+    "memory.limit": "",
+    "memory.kv_cache_limit": "auto",
     "memory.pool_vram": "",
     "memory.pool_ram": "",
-    "memory.kv_cache_extend": "",
+    "memory.kv_cache_extend": "auto",
     "preparation.compile_workers": 0,
     "preparation.autotune_effort": "default",
     "preparation.checkpoint_token_file": "~/.config/flare/agent.token",
@@ -56,6 +63,7 @@ _BUILT_IN = {
     "prefix_cache.memory": "", "prefix_cache.disk_limit": "", "prefix_cache.drain_on_shutdown": "", "prefix_cache.max_age": "off",
     "prefix_cache.compression": "off",
     "prefix_cache.background_batch_bytes": "",
+    "prefix_cache.pool": "", "prefix_cache.pool_ca": "",
     "paths.hub_cache": "~/.cache/huggingface/hub", "paths.kernel_cache": "~/.cache/flare/kernels",
     "paths.core_cache": "~/.cache/flare/cores",
     "paths.export_staging": "",
@@ -104,6 +112,49 @@ def _validate_pool_memory_limit(text: str, what: str) -> None:
         raise UsageError(message) from error
     if not (math.isfinite(fraction) and 0.0 <= fraction <= 1.0):
         raise UsageError(message)
+
+
+def _validate_memory_limit(text: str, what: str) -> None:
+    """Validate `[memory] limit` matching `MemoryLimit`."""
+    value = text.strip()
+    if not value:
+        return
+    message = (
+        f"{what} {text!r} must be a positive size (30G), a reserve (-30G), "
+        "or a fraction greater than zero and at most one (0.8)"
+    )
+    reserve = value.startswith("-")
+    number = value[1:] if reserve else value
+    if any(ch.isascii() and ch.isalpha() for ch in number):
+        try:
+            nbytes = parse_size(number, what)
+        except (UsageError, OverflowError) as error:
+            raise UsageError(message) from error
+        if nbytes >= (1 << 64) or (nbytes == 0 and not reserve):
+            raise UsageError(message)
+        return
+    if reserve or not number or not all(ch.isascii() and (ch.isdigit() or ch == ".") for ch in number):
+        raise UsageError(message)
+    try:
+        fraction = float(number)
+    except ValueError as error:
+        raise UsageError(message) from error
+    if not (math.isfinite(fraction) and 0.0 < fraction <= 1.0):
+        raise UsageError(message)
+
+
+def _validate_kv_cache_limit(text: str, what: str) -> None:
+    """Validate `[memory] kv_cache_limit` matching `KvCacheLimit`."""
+    value = text.strip()
+    if not value or value in ("auto", "memory", "context", "concurrency"):
+        return
+    if value.isascii() and value.isdigit():
+        count = int(value)
+        if 1 <= count < (1 << 64):
+            return
+    raise UsageError(
+        f"{what} {text!r} must be auto, memory, context, concurrency, or a positive token count"
+    )
 
 
 def _validate_kv_cache_extend(text: str, what: str) -> None:
@@ -169,7 +220,27 @@ class Configuration:
             else:
                 raise UsageError(f"{resolved}: unknown section [{section}]")
         configuration = cls(resolved, values, True)
+        server_tbl = values.get("server", {})
+        if isinstance(server_tbl, dict):
+            if str(server_tbl.get("api_key", "")).strip() and str(server_tbl.get("api_key_file", "")).strip():
+                raise UsageError(f"{resolved}: api_key and api_key_file in [server] are mutually exclusive")
+        memory_tbl = values.get("memory", {})
+        if isinstance(memory_tbl, dict):
+            if str(memory_tbl.get("reserve", "")).strip() and str(memory_tbl.get("limit", "")).strip():
+                raise UsageError(f"{resolved}: limit and reserve in [memory] are mutually exclusive")
+        prefix_tbl = values.get("prefix_cache", {})
+        if isinstance(prefix_tbl, dict):
+            pool_val = str(prefix_tbl.get("pool", "")).strip()
+            pool_ca_val = str(prefix_tbl.get("pool_ca", "")).strip()
+            if pool_ca_val and not pool_val.startswith("tls:"):
+                raise UsageError(f"{resolved}: pool_ca in [prefix_cache] requires a tls: pool address")
         parse_size(configuration.get("memory.reserve").value)
+        mem_limit = configuration.get("memory.limit").value
+        if mem_limit.strip():
+            _validate_memory_limit(mem_limit, "memory limit")
+        kv_limit = configuration.get("memory.kv_cache_limit").value
+        if kv_limit.strip():
+            _validate_kv_cache_limit(kv_limit, "memory kv_cache_limit")
         for key in ("memory.pool_vram", "memory.pool_ram"):
             value = configuration.get(key).value
             if value.strip():
@@ -205,6 +276,12 @@ class Configuration:
             if type(value) not in (expected if isinstance(expected, tuple) else (expected,)):
                 name = "a number" if isinstance(expected, tuple) else expected.__name__
                 raise UsageError(f"{path}: {key} in [{section}] must be {name}")
+            if key == "scheduler_policy" and value.strip() not in ("", "balanced", "throughput", "interactive"):
+                raise UsageError(f"{path}: scheduler_policy in [{section}] must be balanced, throughput, or interactive")
+            if key == "embedding_table_storage" and value.strip().lower() not in ("", "auto", "disk", "ram", "hybrid"):
+                raise UsageError(f"{path}: embedding_table_storage in [{section}] must be auto, disk, ram, or hybrid")
+            if key == "served_model_name" and not value.strip():
+                raise UsageError(f"{path}: served_model_name in [{section}] must not be empty")
             if key == "scheduler_checkpoint_extra_work_fraction" and not (0 <= value <= 1 and math.isfinite(value)):
                 raise UsageError(f"{path}: {key} in [{section}] must be finite and between zero and one")
             if key == "sleep_on_idle":

@@ -78,12 +78,14 @@ impl LoadOptions {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn embedding_resident_scales(&self, has_scale_planes: bool, integrated: bool) -> bool {
         has_scale_planes
             && self.embedding_table_storage.unwrap_or_default().uses_disk_cache()
             && self.embedding_table_resident_scales.unwrap_or(!integrated)
     }
 
+    #[cfg(test)]
     pub(super) fn embedding_prefetch(&self, cache_bytes: u64) -> bool {
         cache_bytes != 0
             && self.embedding_table_storage.unwrap_or_default().uses_disk_cache()
@@ -170,7 +172,7 @@ impl LoadOptions {
                 "prefix cache offload is not supported for models without a KV cache",
             ));
         }
-        if zero_kv && self.kv_cache_limit != super::KvCacheLimit::Memory {
+        if zero_kv && self.kv_cache_limit != super::KvCacheLimit::Auto {
             return Err(invalid(
                 "KV cache limits are not supported for models without a KV cache",
             ));

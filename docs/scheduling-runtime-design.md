@@ -654,8 +654,11 @@ Coefficients express throughput/cadence preferences, not hard latency guarantees
 fairness, output-token value, and terminal terms) and
 `DiffusionPolicyConfig::throughput()` (zeroing `delivery_fairness` and
 `step_age_price`); `--scheduler-policy interactive` keeps `balanced`
-coefficients with `ttft_target_ms = 50`. All policy fields can be overridden
-via `--scheduler-*` and `--mtp-adaptive-verification-alpha`
+coefficients with `ttft_target_ms = 50`. The CLI selects among these three named
+presets through `--scheduler-policy` (`balanced`, `throughput`, `interactive`)
+while `[server] scheduler_checkpoint_extra_work_fraction` remains configurable
+in `config.toml`; individual internal utility coefficients are configured only
+in Helios server configuration JSON and the scheduling simulator
 ([CLI design](cli-design.md)). On Linux, authenticated single-device and
 local-TP deployments persist measured graph duration priors (including separate
 shallow/deep speculative context bins and prefill/mixed context slopes) under

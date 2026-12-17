@@ -344,20 +344,28 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
             missing = fields - set(py_config._SECTIONS[section])
             assert not missing, f"missing keys in [{section}]: {sorted(missing)}"
 
-    # Exercise `Configuration.load` against a TOML file populating every Rust field.
+    # Exercise `Configuration.load` against TOML files covering every Rust field,
+    # splitting mutually exclusive pairs into separate loads.
     sample_values: dict[tuple[str, str], str] = {
         ("server", "host"): '"127.0.0.1"',
         ("server", "port"): "9001",
         ("server", "api_key"): '"secret"',
+        ("server", "api_key_file"): '"/tmp/flare-api.key"',
         ("server", "advertise"): "false",
         ("server", "thinking_token_budget"): "1024",
+        ("server", "scheduler_policy"): '"throughput"',
         ("server", "scheduler_checkpoint_extra_work_fraction"): "0.1",
         ("server", "sleep_on_idle"): '"5m"',
         ("server", "sleep_on_idle_level"): '"auto"',
         ("server", "wake_on_request"): "true",
         ("defaults", "max_concurrency"): "4",
+        ("defaults", "embedding_table_storage"): '"auto"',
         ("models", "max_concurrency"): "2",
+        ("models", "served_model_name"): '"demo-served"',
+        ("models", "embedding_table_storage"): '"hybrid"',
         ("memory", "reserve"): '"4G"',
+        ("memory", "limit"): '"48G"',
+        ("memory", "kv_cache_limit"): '"auto"',
         ("memory", "pool_vram"): '"12G"',
         ("memory", "pool_ram"): '"-16G"',
         ("memory", "kv_cache_extend"): '"auto"',
@@ -367,6 +375,8 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
         ("prefix_cache", "drain_on_shutdown"): '"30s"',
         ("prefix_cache", "max_age"): '"2h"',
         ("prefix_cache", "compression"): '"cpu"',
+        ("prefix_cache", "pool"): '"tls:127.0.0.1:9443"',
+        ("prefix_cache", "pool_ca"): '"/tmp/ca.pem"',
         ("paths", "core_cache"): '"/tmp/cores"',
         ("paths", "prefix_cache"): '"/tmp/prefix"',
         ("paths", "hub_cache"): '"/tmp/hub"',
@@ -382,17 +392,43 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
         f"missing={sorted(rust_pairs - set(sample_values))}, extra={sorted(set(sample_values) - rust_pairs)}"
     )
 
+    exclusive_overlay = {("server", "api_key_file"), ("memory", "limit")}
     lines: list[str] = []
     for section, fields in rust_sections.items():
         header = '[models."demo"]' if section == "models" else f"[{section}]"
         lines.append(header)
         for field in sorted(fields):
+            if (section, field) in exclusive_overlay:
+                continue
             lines.append(f"{field} = {sample_values[(section, field)]}")
         lines.append("")
     loaded = load(tmp_path, "\n".join(lines))
     assert loaded.get("memory.pool_vram") == Setting("12G", "[memory]")
     assert loaded.get("memory.pool_ram") == Setting("-16G", "[memory]")
     assert loaded.get("memory.kv_cache_extend") == Setting("auto", "[memory]")
+    assert loaded.get("memory.kv_cache_limit") == Setting("auto", "[memory]")
+    assert loaded.get("server.scheduler_policy") == Setting("throughput", "[server]")
+    assert loaded.get("defaults.embedding_table_storage") == Setting("auto", "[defaults]")
+    assert loaded.get("prefix_cache.pool") == Setting("tls:127.0.0.1:9443", "[prefix_cache]")
+    assert loaded.get("prefix_cache.pool_ca") == Setting("/tmp/ca.pem", "[prefix_cache]")
+
+    overlay = load(
+        tmp_path,
+        '[server]\napi_key_file = "/tmp/flare-api.key"\n[memory]\nlimit = "48G"\n',
+    )
+    assert overlay.get("server.api_key_file") == Setting("/tmp/flare-api.key", "[server]")
+    assert overlay.get("memory.limit") == Setting("48G", "[memory]")
+
+    empty_limit = load(tmp_path, '[memory]\nlimit = ""\nreserve = "0"\n')
+    assert empty_limit.get("memory.limit") == Setting("", "[memory]")
+    assert empty_limit.reserve_bytes == 0
+
+    with pytest.raises(UsageError, match="api_key and api_key_file"):
+        load(tmp_path, '[server]\napi_key = "a"\napi_key_file = "/tmp/b"\n')
+    with pytest.raises(UsageError, match="limit and reserve"):
+        load(tmp_path, '[memory]\nlimit = "48G"\nreserve = "8G"\n')
+    with pytest.raises(UsageError, match="pool_ca in \\[prefix_cache\\] requires"):
+        load(tmp_path, '[prefix_cache]\npool = "unix:/tmp/selene.sock"\npool_ca = "/tmp/ca.pem"\n')
 
     for section, section_aliases in rust_aliases.items():
         for alias in section_aliases:

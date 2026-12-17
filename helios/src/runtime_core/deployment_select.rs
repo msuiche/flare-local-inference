@@ -35,7 +35,7 @@ use super::{
     memory::{
         EngramHostPlan, HEADROOM_BYTES, KvPlaneBounds, MemorySnapshot, MinCacheRequirement,
         PrefixCachePlan, async_transfer_device_reserve_from_specs, integrated_offload_host_budget,
-        limited_budget, max_sequence_pages, min_cache_requirement, plan_engram_host_memory,
+        limited_budget, max_sequence_pages, min_cache_requirement,
         plan_prefix_cache_overhead, pre_context_overhead_bytes, size_device_pool_step,
     },
     protobuf::wire as rwire,
@@ -691,7 +691,7 @@ impl DeploymentCapabilities {
                     self.deployment_id
                 ));
             }
-            if options.kv_cache_limit != super::KvCacheLimit::Memory {
+            if options.kv_cache_limit != super::KvCacheLimit::Auto {
                 return Err(format!(
                     "{}: does not support --kv-cache-limit without a KV cache",
                     self.deployment_id
@@ -813,14 +813,20 @@ impl DeploymentCapabilities {
                     .ok_or_else(|| invalid("embedding prefetch queue exceeds the memory budget"))
             },
         )?;
-        plan_engram_host_memory(
+        // When `--embedding-table-storage` is `auto` (`None`), feasibility checks only mandatory
+        // staging overhead because automatic tiering gracefully degrades down to uncached disk
+        // when host or unified memory is tight.
+        let auto_budget = options.embedding_table_storage.is_none().then_some(0);
+        super::memory::plan_engram_host_memory_with_budget(
             self.engram.has_tables,
             self.engram.has_scale_planes,
             weight_bytes,
             scale_bytes,
+            0,
             staging_bytes,
             prefetch_queue_bytes,
             integrated,
+            auto_budget,
             options,
         )
     }
@@ -984,7 +990,7 @@ impl DeploymentCapabilities {
                 .saturating_add(total_fixed_mapped_host_bytes.div_ceil(512))
         };
         let min_pools = Self::min_device_pool_bytes(rank)?;
-        let cache = self.min_cache_requirement(rank, options, preferred_tokens)?;
+        let cache = self.min_cache_requirement(rank, integrated, options, preferred_tokens)?;
         let min_cache = cache.total_bytes()?;
         let async_budget = if integrated {
             async_transfer_device_reserve_from_specs(
@@ -1055,6 +1061,7 @@ impl DeploymentCapabilities {
     fn min_cache_requirement(
         &self,
         rank: &RankMemoryProfile,
+        integrated: bool,
         options: &LoadOptions,
         preferred_tokens: Option<u64>,
     ) -> Result<MinCacheRequirement> {
@@ -1073,6 +1080,7 @@ impl DeploymentCapabilities {
         };
         min_cache_requirement(
             options.kv_cache_limit,
+            integrated,
             self.max_sequence_tokens,
             active,
             rows_per_request,
@@ -1619,13 +1627,14 @@ fn check_deployment_feasibility(
         };
         let ceiling_pages = match options.kv_cache_limit {
             KvCacheLimit::Memory => None,
+            KvCacheLimit::Auto if !any_integrated => None,
             KvCacheLimit::Tokens(tokens) => Some(tokens.get() / logical_page_tokens),
             KvCacheLimit::Context => Some(
                 cap.max_sequence_tokens
                     .div_ceil(logical_page_tokens)
                     .saturating_add(draft_page_offset.saturating_mul(active)),
             ),
-            KvCacheLimit::Concurrency => Some(
+            KvCacheLimit::Concurrency | KvCacheLimit::Auto => Some(
                 cap.max_sequence_tokens
                     .div_ceil(logical_page_tokens)
                     .saturating_mul(active)
@@ -1867,7 +1876,7 @@ fn check_deployment_feasibility(
         if dev.integrated {
             continue;
         }
-        let cache = match cap.min_cache_requirement(rank, options, preferred_tokens) {
+        let cache = match cap.min_cache_requirement(rank, false, options, preferred_tokens) {
             Ok(cache) => cache,
             Err(err) => {
                 return Ok(Feasibility::Infeasible {
@@ -2099,6 +2108,7 @@ fn check_deployment_feasibility(
 fn select_from_matching<'a>(
     mut matching: Vec<&'a DeploymentCapabilities>,
     target_arch: Option<[i32; 2]>,
+    allow_multi_tp: bool,
     options: &LoadOptions,
     target_label: &str,
     mut check: impl FnMut(&DeploymentCapabilities, &LoadOptions, Option<u64>) -> Result<Option<String>>,
@@ -2118,7 +2128,7 @@ fn select_from_matching<'a>(
     // caller did not specify one and provided no device count to resolve it.
     let distinct_tps: std::collections::BTreeSet<u32> =
         matching.iter().map(|c| c.tensor_parallel).collect();
-    if distinct_tps.len() > 1 {
+    if !allow_multi_tp && distinct_tps.len() > 1 {
         let available: Vec<u32> = distinct_tps.into_iter().collect();
         return Err(invalid(format!(
             "core holds deployments for multiple tensor-parallel sizes {available:?}; select one with --tensor-parallel or --gpus"
@@ -2199,8 +2209,16 @@ fn select_from_matching<'a>(
         )));
     }
 
-    // Within the same cache and concurrency fit, prefer the most resident deployment.
-    feasible.sort_by_key(|&(reduced, misses_target, cap)| (reduced, misses_target, cap.structural_rank()));
+    // Within the same cache and concurrency fit, prefer resident deployments before offloaded
+    // deployments, then the widest feasible tensor-parallel size.
+    feasible.sort_by_key(|&(reduced, misses_target, cap)| {
+        (
+            reduced,
+            misses_target,
+            cap.structural_rank(),
+            std::cmp::Reverse(cap.tensor_parallel),
+        )
+    });
     let chosen = feasible[0].2;
     let mut summary = format!("{} ({})", chosen.deployment_id, chosen.mode_label());
     if !mem_rejections.is_empty() {
@@ -2227,23 +2245,29 @@ pub fn select_deployment(
         return Err(invalid("core holds no prepared deployment"));
     }
 
-    let effective_tp = requested_tp.or_else(|| {
-        if !selection.devices.is_empty() && requested_rank.is_none() {
-            let distinct_tps: std::collections::BTreeSet<u32> =
-                candidates.iter().map(|c| c.tensor_parallel).collect();
-            if distinct_tps.len() == 1 {
-                distinct_tps.into_iter().next()
-            } else {
-                Some(selection.devices.len() as u32)
-            }
-        } else {
-            None
-        }
-    });
+    let allow_multi_tp =
+        requested_tp.is_none() && requested_rank.is_none() && !selection.devices.is_empty();
 
     let matching: Vec<&DeploymentCapabilities> = candidates
         .iter()
-        .filter(|c| effective_tp.is_none_or(|tp| c.tensor_parallel == tp))
+        .filter(|c| {
+            if let Some(tp) = requested_tp {
+                c.tensor_parallel == tp
+            } else if allow_multi_tp {
+                let compatible_count = selection
+                    .devices
+                    .iter()
+                    .filter(|d| d.architecture == c.architecture)
+                    .count();
+                if compatible_count > 0 {
+                    c.tensor_parallel as usize <= compatible_count
+                } else {
+                    c.tensor_parallel as usize <= selection.devices.len()
+                }
+            } else {
+                true
+            }
+        })
         .filter(|c| {
             requested_rank.is_none_or(|rank| c.ranks.iter().any(|r| r.rank == rank))
         })
@@ -2251,26 +2275,52 @@ pub fn select_deployment(
 
     if matching.is_empty() {
         let available: Vec<u32> = candidates.iter().map(|c| c.tensor_parallel).collect();
-        return Err(invalid(match effective_tp {
+        return Err(invalid(match requested_tp {
             Some(tp) => format!(
                 "core has no tensor-parallel size {tp} deployment (available: {available:?})"
             ),
-            None => format!("core has no matching deployment (available TP sizes: {available:?})"),
+            None => format!(
+                "core has no matching deployment for {} GPU(s) (available TP sizes: {available:?})",
+                selection.devices.len()
+            ),
         }));
     }
 
     let host_ram = selection
         .host_ram
         .unwrap_or_else(|| super::memory::host_ram_bytes().unwrap_or_default());
+    let target_arch = selection
+        .devices
+        .iter()
+        .find(|d| matching.iter().any(|c| c.architecture == d.architecture))
+        .or_else(|| selection.devices.first())
+        .map(|d| d.architecture);
     select_from_matching(
         matching,
-        selection.devices.first().map(|d| d.architecture),
+        target_arch,
+        allow_multi_tp,
         &selection.options,
         "target GPU memory",
         |cand, trial, preferred_tokens| {
+            let compatible_devices: Vec<DeviceCapability>;
+            let devices = if allow_multi_tp {
+                compatible_devices = selection
+                    .devices
+                    .iter()
+                    .copied()
+                    .filter(|d| d.architecture == cand.architecture)
+                    .collect();
+                if compatible_devices.is_empty() {
+                    selection.devices.as_slice()
+                } else {
+                    compatible_devices.as_slice()
+                }
+            } else {
+                selection.devices.as_slice()
+            };
             match check_deployment_feasibility(
                 cand,
-                &selection.devices,
+                devices,
                 host_ram,
                 requested_rank,
                 trial,
@@ -2319,6 +2369,7 @@ pub fn select_cluster_deployment(
     select_from_matching(
         matching,
         ranks.iter().find_map(|r| r.device.map(|d| d.architecture)),
+        false,
         options,
         "cluster GPU memory",
         |cand, trial, preferred_tokens| {
@@ -3563,7 +3614,7 @@ mod tests {
             kv_cache_limit: (48 * PAGE_TOKENS).to_string().parse().unwrap(),
             ..Default::default()
         };
-        assert!(sharded_cap.min_cache_requirement(&sharded_cap.ranks[0], &token_limit, None).is_err());
+        assert!(sharded_cap.min_cache_requirement(&sharded_cap.ranks[0], false, &token_limit, None).is_err());
         let cap = DeploymentCapabilities::from_bodies(0, "gb202", &deployment, &[rank_body])
             .unwrap();
         assert_eq!(cap.spec_draft_page_offset, 2);
@@ -3687,13 +3738,13 @@ mod tests {
                 mtp_draft_tokens,
                 ..Default::default()
             };
-            let req = cap.min_cache_requirement(&cap.ranks[0], &options, None).unwrap();
+            let req = cap.min_cache_requirement(&cap.ranks[0], false, &options, None).unwrap();
             assert_eq!(req.minimum_pages, expected_min_pages, "mode={mode:?} mtp={mtp_draft_tokens:?}");
             assert_eq!(req.kv_bytes, expected_kv_bytes, "mode={mode:?} mtp={mtp_draft_tokens:?}");
             let exact_cache = req.total_bytes().unwrap();
 
             let contract = make_contract(mtp_draft_tokens != Some(0));
-            let ceiling = page_ceiling(mode, CONTEXT, ACTIVE, &contract).unwrap();
+            let ceiling = page_ceiling(mode, false, CONTEXT, ACTIVE, &contract).unwrap();
             assert!(
                 capacities(
                     std::slice::from_ref(&core),
@@ -4052,14 +4103,18 @@ mod tests {
                 .unwrap(),
             Feasibility::Feasible
         );
-        // Discrete disk default keeps scales (~59.6 GiB) + 4 GiB row cache in host RAM -> fails on 32 GiB RAM, passes on 128 GiB RAM.
+        // Explicit discrete disk mode keeps scales (~59.6 GiB) + 4 GiB row cache in host RAM -> fails on 32 GiB RAM, passes on 128 GiB RAM.
+        let disk_opts = LoadOptions {
+            embedding_table_storage: Some(crate::engram::Storage::Disk),
+            ..Default::default()
+        };
         assert!(matches!(
             discrete_engram
                 .check_feasibility(
                     &[discrete_gpu(94, 96)],
                     ram(32 * GIB, 32 * GIB),
                     None,
-                    &LoadOptions::default(),
+                    &disk_opts,
                 )
                 .unwrap(),
             Feasibility::Infeasible {
@@ -4072,6 +4127,18 @@ mod tests {
                 .check_feasibility(
                     &[discrete_gpu(94, 96)],
                     ram(128 * GIB, 128 * GIB),
+                    None,
+                    &disk_opts,
+                )
+                .unwrap(),
+            Feasibility::Feasible
+        );
+        // Automatic embedding storage (`LoadOptions::default()`) gracefully degrades on 32 GiB RAM.
+        assert_eq!(
+            discrete_engram
+                .check_feasibility(
+                    &[discrete_gpu(94, 96)],
+                    ram(32 * GIB, 32 * GIB),
                     None,
                     &LoadOptions::default(),
                 )

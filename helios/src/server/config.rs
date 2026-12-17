@@ -549,11 +549,14 @@ impl Bootstrap {
                 }
             }
         }
-        let sleep_on_idle = object
+        let sleep_from_config = object
+            .get("sleep_on_idle_from_config")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let raw_sleep_on_idle = object
             .get("sleep_on_idle_seconds")
             .filter(|value| !value.is_null())
             .map(|value| {
-                reject_for_diffusion(model.contract.is_diffusion_only(), "sleep_on_idle_seconds")?;
                 value
                     .as_u64()
                     .filter(|&secs| secs > 0)
@@ -580,16 +583,22 @@ impl Bootstrap {
                 );
             }
         };
-        let wake_on_request = match object.get("wake_on_request").filter(|v| !v.is_null()) {
-            None => false,
-            Some(Value::Bool(b)) => {
-                if *b {
-                    reject_for_diffusion(model.contract.is_diffusion_only(), "wake_on_request")?;
-                }
-                *b
-            }
+        let wake_from_config = object
+            .get("wake_on_request_from_config")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let raw_wake_on_request = match object.get("wake_on_request").filter(|v| !v.is_null()) {
+            None => None,
+            Some(Value::Bool(b)) => Some(*b),
             Some(_) => return Err("server configuration wake_on_request must be a boolean".into()),
         };
+        let (sleep_on_idle, wake_on_request) = resolve_server_sleep_wake(
+            raw_sleep_on_idle,
+            sleep_from_config,
+            raw_wake_on_request,
+            wake_from_config,
+            model.contract.is_diffusion_only(),
+        )?;
         let server = ServerConfig {
             log_to_stderr: true,
             scheduling_policy,
@@ -674,6 +683,71 @@ fn reject_for_diffusion(is_diffusion_only: bool, name: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn resolve_server_sleep_wake(
+    raw_sleep_on_idle: Option<std::time::Duration>,
+    sleep_from_config: bool,
+    raw_wake_on_request: Option<bool>,
+    wake_from_config: bool,
+    is_diffusion_only: bool,
+) -> Result<(Option<std::time::Duration>, bool)> {
+    #[cfg(feature = "runtime-core")]
+    {
+        use crate::runtime_core::policy::{SettingSource, resolve_sleep_wake};
+        let sleep_src = if raw_sleep_on_idle.is_none() {
+            SettingSource::Default
+        } else if sleep_from_config {
+            SettingSource::Config
+        } else {
+            SettingSource::Cli
+        };
+        let wake_src = if raw_wake_on_request.is_none() {
+            SettingSource::Default
+        } else if wake_from_config {
+            SettingSource::Config
+        } else {
+            SettingSource::Cli
+        };
+        let plan = resolve_sleep_wake(
+            raw_sleep_on_idle,
+            sleep_src,
+            raw_wake_on_request,
+            wake_src,
+            is_diffusion_only,
+        )
+        .map_err(crate::Error::from)?;
+        if let Some(warning) = plan.warning {
+            eprintln!("warning: {warning}");
+        }
+        Ok((plan.sleep_on_idle, plan.wake_on_request))
+    }
+    #[cfg(not(feature = "runtime-core"))]
+    {
+        if is_diffusion_only {
+            if raw_sleep_on_idle.is_some() && !sleep_from_config {
+                reject_for_diffusion(true, "sleep_on_idle_seconds")?;
+            }
+            if raw_wake_on_request == Some(true) && !wake_from_config {
+                reject_for_diffusion(true, "wake_on_request")?;
+            }
+            if raw_sleep_on_idle.is_some() {
+                eprintln!(
+                    "warning: ignoring [server] sleep_on_idle from host configuration for diffusion-only runtime"
+                );
+                return Ok((None, false));
+            }
+            if raw_wake_on_request == Some(true) {
+                eprintln!(
+                    "warning: ignoring [server] wake_on_request from host configuration for diffusion-only runtime"
+                );
+                return Ok((None, false));
+            }
+            return Ok((None, false));
+        }
+        let wake = raw_wake_on_request.unwrap_or(raw_sleep_on_idle.is_some());
+        Ok((raw_sleep_on_idle, wake))
+    }
 }
 
 impl ServerConfig {
@@ -1866,6 +1940,33 @@ mod tests {
             err.message.to_string().contains("patch width (768) differs from image processor (3072)"),
             "{}",
             err.message
+        );
+    }
+
+    #[test]
+    fn diffusion_sleep_and_wake_skip_config_sources_and_reject_cli_sources() {
+        let idle = Some(std::time::Duration::from_secs(300));
+        // Config-sourced sleep/wake (including implied wake) warn and skip on diffusion cores.
+        assert_eq!(
+            resolve_server_sleep_wake(idle, true, Some(true), true, true).unwrap(),
+            (None, false)
+        );
+        assert_eq!(
+            resolve_server_sleep_wake(None, false, Some(true), true, true).unwrap(),
+            (None, false)
+        );
+        // Explicit CLI sleep or wake still fails closed on diffusion cores.
+        assert!(resolve_server_sleep_wake(idle, false, None, false, true).is_err());
+        assert!(resolve_server_sleep_wake(None, false, Some(true), false, true).is_err());
+        assert!(resolve_server_sleep_wake(idle, true, Some(true), false, true).is_err());
+        // Non-diffusion cores keep implied wake unless explicitly disabled.
+        assert_eq!(
+            resolve_server_sleep_wake(idle, false, None, false, false).unwrap(),
+            (idle, true)
+        );
+        assert_eq!(
+            resolve_server_sleep_wake(idle, false, Some(false), false, false).unwrap(),
+            (idle, false)
         );
     }
 }

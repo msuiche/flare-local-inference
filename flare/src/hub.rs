@@ -326,9 +326,32 @@ fn download_for_model_at(
     let select_default = select_default && options.rank.is_none();
     check_cancel(counters.as_ref())?;
     let (id, given_revision) = repository(source)?;
+    let detected_plan =
+        if options.revision.is_none()
+            && given_revision.is_none()
+            && gpu_count == 0
+            && options.auto_gpu_count.is_none()
+        {
+            crate::hardware::detect_hub_plan(None).ok()
+        } else {
+            None
+        };
+    let mut effective_options = options.clone();
+    if gpu_count == 0 && effective_options.auto_gpu_count.is_none() {
+        effective_options.auto_gpu_count = detected_plan
+            .as_ref()
+            .map(|plan| plan.compatible_gpu_count)
+            .filter(|&count| count > 0);
+    }
+    let options = &effective_options;
+    let local_gpu_count = effective_local_gpu_count(gpu_count, options);
+    let fallback_max_tp = fallback_max_tp(local_gpu_count, &options.tensor_parallel);
     let revision = match options.revision.as_deref().or(given_revision) {
         Some(revision) => revision.to_owned(),
-        None => crate::hardware::detect(gpu_count.max(1))?.to_owned(),
+        None => match detected_plan.as_ref() {
+            Some(plan) => plan.platform.to_owned(),
+            None => crate::hardware::detect(local_gpu_count)?.to_owned(),
+        },
     };
     validate_relative(&revision)?;
     if let Some(filename) = &options.filename {
@@ -337,7 +360,7 @@ fn download_for_model_at(
     let model_root = crate::cache_support::model_root(options.core_cache.as_deref())
         .map_err(|error| error.to_string())?;
     log::info!("Prepared-model cache: {}", model_root.display());
-    if options.offline {
+    let load_verified_offline_entry = || -> Result<flare_helios::core::cache::Entry> {
         let (entry, expected_envelope) =
             offline_entry_with_expected(&model_root, id, &revision, options, gpu_count)?;
         let primary = entry_primary(&entry)?;
@@ -361,17 +384,13 @@ fn download_for_model_at(
                 )
                 .into());
             }
-            let sizes =
-                crate::cache_support::requested_tensor_parallel(&options.tensor_parallel, gpu_count)
-                    .map_err(|error| error.to_string())?;
-            let source = crate::cache_support::select_bound_core_source_with_rank(
+            let source = select_core_source_for_options(
                 metadata,
-                expected_envelope,
+                Some(expected_envelope),
                 &resolved.profiles,
-                &sizes,
-                options.rank,
-            )
-            .map_err(|error| error.to_string())?;
+                options,
+                gpu_count,
+            )?;
             let store = flare_helios::core::cache::Root::open(&model_root)?;
             store.check_ready_installed(&entry, &source)?;
             if select_default {
@@ -394,7 +413,10 @@ fn download_for_model_at(
         if select_default {
             flare_helios::core::cache::Root::open(&model_root)?.publish_entry(&entry)?;
         }
-        return Ok(entry);
+        Ok(entry)
+    };
+    if options.offline {
+        return load_verified_offline_entry();
     }
     // Prepared core payloads are fetched into the durable transport shared by
     // every acquisition under `--cache-dir`, or under the prepared-model cache
@@ -425,12 +447,34 @@ fn download_for_model_at(
         let target = update_commit.map(|commit| {
             Repo::with_revision(id.to_owned(), RepoType::Model, commit.to_owned())
         });
-        let (pinned, filename) = resolve_primary_target(
+        let (pinned, filename) = match resolve_primary_target(
             &api,
             target.as_ref().unwrap_or(&repo),
             options.filename.as_deref(),
+            fallback_max_tp,
             Some(&report.progress),
-        )?;
+        ) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                if update_commit.is_none()
+                    && flare_helios::runtime_core::policy::classify_hub_refresh_failure(
+                        classify_refresh_error(error.as_ref()),
+                    )
+                        == flare_helios::runtime_core::policy::HubRefreshDisposition::ServeCachedWithWarning
+                {
+                    if let Ok(entry) = load_verified_offline_entry() {
+                        log::warn!(
+                            "Cannot reach Hugging Face for {id}@{revision} ({error}); serving cached local version"
+                        );
+                        eprintln!(
+                            "warning: cannot reach Hugging Face for {id}@{revision}; serving cached local version"
+                        );
+                        return Ok(entry);
+                    }
+                }
+                return Err(error);
+            }
+        };
         if update_commit.is_some_and(|commit| commit != pinned.revision()) {
             return Err("Hugging Face did not resolve the requested update commit".into());
         }
@@ -2287,7 +2331,7 @@ impl RevisionClient {
             request.call()?.body_mut().with_config().limit(2 * 1024 * 1024).read_to_string()
         };
         let body = match get(revision) {
-            Err(ureq::Error::StatusCode(404)) if tp1_revision_alias(revision) => {
+            Err(ureq::Error::StatusCode(404)) if tp_revision_alias(revision) => {
                 get(&format!("{revision}-tp1"))?
             }
             result => result?,
@@ -2434,8 +2478,34 @@ fn refresh_model_at(
     let revision = requested.revision.as_deref().unwrap();
     log::info!("Checking model origin: {}@{revision}", origin.repository);
     let repo = Repo::with_revision(origin.repository.clone(), RepoType::Model, revision.into());
-    let info = resolve_revision(&api, &repo, None)
-        .map_err(|error| format!("cannot check {}@{revision} for updates: {error}; the local version is unchanged (use --offline to skip the check)", origin.repository))?;
+    let fallback_max_tp = fallback_max_tp(
+        effective_local_gpu_count(gpu_count, &requested),
+        &requested.tensor_parallel,
+    );
+    let info = match resolve_revision(&api, &repo, fallback_max_tp, None) {
+        Ok(info) => info,
+        Err(error) => {
+            let kind = classify_refresh_error(error.as_ref());
+            if flare_helios::runtime_core::policy::classify_hub_refresh_failure(kind)
+                == flare_helios::runtime_core::policy::HubRefreshDisposition::ServeCachedWithWarning
+            {
+                log::warn!(
+                    "Cannot reach Hugging Face for {}@{revision} ({error}); serving cached local version",
+                    origin.repository
+                );
+                eprintln!(
+                    "warning: cannot reach Hugging Face for {}@{revision}; serving cached local version",
+                    origin.repository
+                );
+                return Ok(entry);
+            }
+            return Err(format!(
+                "cannot check {}@{revision} for updates: {error}; the local version is unchanged (use --offline to skip the check)",
+                origin.repository
+            )
+            .into());
+        }
+    };
     if info.sha == origin.commit
         && revision == origin.revision
         && requested.filename == origin.filename
@@ -2484,17 +2554,60 @@ fn authenticated_source(
         return Ok((verified.envelope_digest(), vec![ranks]));
     }
     let metadata = reader::Metadata::open(primary)?;
-    let sizes =
-        crate::cache_support::requested_tensor_parallel(&options.tensor_parallel, gpu_count)
-            .map_err(|error| error.to_string())?;
-    let source = crate::cache_support::select_core_source_with_rank(
-        metadata,
-        publishers,
-        &sizes,
-        options.rank,
-    )
-    .map_err(|error| error.to_string())?;
+    let source = select_core_source_for_options(metadata, None, publishers, options, gpu_count)?;
     source_envelope_and_sizes(&source)
+}
+
+fn select_core_source_for_options(
+    metadata: flare_helios::core::reader::Metadata,
+    expected_envelope: Option<[u8; 32]>,
+    publishers: &[flare_helios::runtime_core::Publisher],
+    options: &HubOptions,
+    gpu_count: usize,
+) -> Result<flare_helios::core::cache::CoreSource<'static>> {
+    if gpu_count == 0
+        && options.tensor_parallel.is_empty()
+        && let Some(auto_gpu_count) = options.auto_gpu_count.filter(|&n| n > 0)
+    {
+        match expected_envelope {
+            Some(expected) => crate::cache_support::select_bound_core_source_for_host(
+                metadata,
+                expected,
+                publishers,
+                &[],
+                auto_gpu_count,
+                options.rank,
+            ),
+            None => crate::cache_support::select_core_source_for_host(
+                metadata,
+                publishers,
+                &[],
+                auto_gpu_count,
+                options.rank,
+            ),
+        }
+        .map_err(|error| error.to_string().into())
+    } else {
+        let sizes =
+            crate::cache_support::requested_tensor_parallel(&options.tensor_parallel, gpu_count)
+                .map_err(|error| error.to_string())?;
+        match expected_envelope {
+            Some(expected) => crate::cache_support::select_bound_core_source_with_rank(
+                metadata,
+                expected,
+                publishers,
+                &sizes,
+                options.rank,
+            ),
+            None => crate::cache_support::select_core_source_with_rank(
+                metadata,
+                publishers,
+                &sizes,
+                options.rank,
+            ),
+        }
+        .map_err(|error| error.to_string().into())
+    }
 }
 
 fn source_envelope_and_sizes(
@@ -2780,13 +2893,7 @@ fn verify_offline_entry(
         }
     } else {
         let metadata = reader::Metadata::open(&primary)?;
-        let source = crate::cache_support::select_core_source_with_rank(
-            metadata,
-            publishers,
-            &sizes,
-            options.rank,
-        )
-        .map_err(|error| error.to_string())?;
+        let source = select_core_source_for_options(metadata, None, publishers, options, gpu_count)?;
         let model_root = crate::cache_support::model_root(options.core_cache.as_deref())
             .map_err(|error| error.to_string())?;
         cache::Root::open(&model_root)?.check_ready_installed(entry, &source)?;
@@ -3111,12 +3218,12 @@ fn warm_entry_for_commit(
             }) {
                 continue;
             }
-            let Ok(source) = crate::cache_support::select_bound_core_source_with_rank(
+            let Ok(source) = select_core_source_for_options(
                 metadata,
-                expected_envelope,
+                Some(expected_envelope),
                 &publishers,
-                &sizes,
-                options.rank,
+                options,
+                gpu_count,
             ) else {
                 continue;
             };
@@ -3204,17 +3311,11 @@ fn plan_payload_acquisition<'a>(
     let (resolved, cleanup) = resolve_transport(primary, &[], model_root)?;
     let result = (|| {
         let metadata = reader::Metadata::open(&resolved)?;
-        let source = crate::cache_support::select_core_source_with_rank(
-            metadata,
-            publishers,
-            &sizes,
-            options.rank,
-        )
-        .map_err(|error| error.to_string())?;
+        let source = select_core_source_for_options(metadata, None, publishers, options, gpu_count)?;
         let model_key = acquisition_model_key(&source, repository)?;
         let store = cache::Root::open(model_root)?;
         let (platform, signed_sizes) = signed_hardware(&source)?;
-        let lookup_sizes = if sizes.is_empty() {
+        let lookup_sizes = if options.tensor_parallel.is_empty() {
             signed_sizes.as_slice()
         } else {
             sizes.as_slice()
@@ -3595,8 +3696,46 @@ fn fetch_primary(
     fetch_primary_with_progress(api, transport, repo, requested, None, None)
 }
 
-fn tp1_revision_alias(revision: &str) -> bool {
-    revision.starts_with("gb") && flare_helios::core::naming::PLATFORMS.contains(&revision)
+fn classify_refresh_error(
+    error: &(dyn std::error::Error + 'static),
+) -> flare_helios::runtime_core::policy::HubRefreshFailureKind {
+    use flare_helios::runtime_core::policy::HubRefreshFailureKind;
+    let classify_ureq = |req_err: &ureq::Error| match req_err {
+        ureq::Error::Timeout(_)
+        | ureq::Error::Io(_)
+        | ureq::Error::HostNotFound
+        | ureq::Error::ConnectionFailed => HubRefreshFailureKind::NetworkUnreachable,
+        ureq::Error::StatusCode(code) => HubRefreshFailureKind::HttpStatus(*code),
+        _ => HubRefreshFailureKind::Other,
+    };
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(err) = current {
+        if let Some(ApiError::RequestError(req_err)) = err.downcast_ref::<ApiError>() {
+            return classify_ureq(req_err.as_ref());
+        }
+        if let Some(req_err) = err.downcast_ref::<ureq::Error>() {
+            return classify_ureq(req_err);
+        }
+        current = err.source();
+    }
+    HubRefreshFailureKind::Other
+}
+
+fn tp_revision_alias(revision: &str) -> bool {
+    flare_helios::core::naming::PLATFORMS.contains(&revision)
+}
+
+fn effective_local_gpu_count(gpu_count: usize, options: &HubOptions) -> usize {
+    gpu_count
+        .max(options.auto_gpu_count.unwrap_or(0))
+        .max(1)
+}
+
+fn fallback_max_tp(local_gpu_count: usize, tensor_parallel: &[u32]) -> usize {
+    if let Some(requested_max) = tensor_parallel.iter().copied().max() {
+        return (requested_max as usize).max(1);
+    }
+    local_gpu_count.max(1)
 }
 
 fn validate_commit(commit: &str) -> Result<()> {
@@ -3609,6 +3748,7 @@ fn validate_commit(commit: &str) -> Result<()> {
 fn resolve_revision(
     api: &Api,
     repo: &Repo,
+    fallback_max_tp: usize,
     progress: Option<&flare_helios::core::progress::AcquisitionProgress>,
 ) -> Result<RepoInfo> {
     check_cancel(progress)?;
@@ -3616,13 +3756,38 @@ fn resolve_revision(
     let info = match with_transient_retry(|| api.repo(repo.clone()).info()) {
         Err(ApiError::RequestError(error))
             if matches!(error.as_ref(), ureq::Error::StatusCode(404))
-                && tp1_revision_alias(revision) =>
+                && tp_revision_alias(revision) =>
         {
-            check_cancel(progress)?;
-            let alias = format!("{revision}-tp1");
-            log::info!("Hugging Face revision {revision} returned 404, trying {alias}");
-            let repo = Repo::with_revision(repo.url(), RepoType::Model, alias);
-            with_transient_retry(|| api.repo(repo.clone()).info())?
+            let mut last_err: Option<ApiError> = None;
+            let mut found = None;
+            for alias in flare_helios::runtime_core::policy::hub_revision_fallbacks(
+                revision,
+                fallback_max_tp,
+            ) {
+                check_cancel(progress)?;
+                log::info!("Hugging Face revision {revision} returned 404, trying {alias}");
+                let candidate = Repo::with_revision(repo.url(), RepoType::Model, alias);
+                match with_transient_retry(|| api.repo(candidate.clone()).info()) {
+                    Ok(info) => {
+                        found = Some(info);
+                        break;
+                    }
+                    Err(err @ ApiError::RequestError(_))
+                        if matches!(
+                            &err,
+                            ApiError::RequestError(inner)
+                                if matches!(inner.as_ref(), ureq::Error::StatusCode(404))
+                        ) =>
+                    {
+                        last_err = Some(err);
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            match found {
+                Some(info) => info,
+                None => return Err(last_err.map(Into::into).unwrap_or_else(|| error.into())),
+            }
         }
         result => result?,
     };
@@ -3657,9 +3822,10 @@ fn resolve_primary_target(
     api: &Api,
     repo: &Repo,
     requested: Option<&str>,
+    fallback_max_tp: usize,
     progress: Option<&flare_helios::core::progress::AcquisitionProgress>,
 ) -> Result<(Repo, String)> {
-    let info = resolve_revision(api, repo, progress).map_err(|source| {
+    let info = resolve_revision(api, repo, fallback_max_tp, progress).map_err(|source| {
         if matches!(
             source.downcast_ref::<ApiError>(),
             Some(ApiError::RequestError(error))
@@ -3712,7 +3878,7 @@ fn fetch_primary_with_progress(
     token: Option<&str>,
     progress: Option<&flare_helios::core::progress::AcquisitionProgress>,
 ) -> Result<(PathBuf, Repo)> {
-    let (pinned, filename) = resolve_primary_target(api, repo, requested, progress)?;
+    let (pinned, filename) = resolve_primary_target(api, repo, requested, 1, progress)?;
     let path = fetch_resolved_primary(api, transport, repo, &pinned, &filename, token, progress)?;
     Ok((path, pinned))
 }
@@ -4093,16 +4259,7 @@ fn dependency_files(
         }
         return Ok(flare_helios::runtime_core::core_companions(primary)?);
     };
-    let sizes =
-        crate::cache_support::requested_tensor_parallel(&options.tensor_parallel, gpu_count)
-            .map_err(|error| error.to_string())?;
-    let source = crate::cache_support::select_core_source_with_rank(
-        metadata,
-        publishers,
-        &sizes,
-        options.rank,
-    )
-    .map_err(|error| error.to_string())?;
+    let source = select_core_source_for_options(metadata, None, publishers, options, gpu_count)?;
     let placed: std::collections::BTreeMap<Vec<u8>, String> = source
         .metadata()
         .locations
@@ -6670,6 +6827,261 @@ pub(crate) mod tests {
             .to_string()
             .contains("pinned")
         );
+    }
+
+    #[test]
+    fn model_refresh_falls_back_to_cached_entry_when_unreachable_but_fails_on_http_404() {
+        let temp = tempfile::tempdir().unwrap();
+        let (store, entry, publisher, mut options) = origin_fixture(temp.path());
+        let model = entry.model().to_owned();
+        let version = entry.id().to_owned();
+        options.offline = false;
+
+        // Port 1 on loopback is never allocated as an ephemeral port and fails fast with ECONNREFUSED.
+        let unreachable = "http://127.0.0.1:1";
+        let cached = refresh_model_at(
+            unreachable,
+            &store,
+            store.entry(&model, &version).unwrap(),
+            false,
+            &options,
+            1,
+            &[],
+            None,
+            std::slice::from_ref(&publisher),
+        )
+        .unwrap();
+        assert_eq!(cached.id(), version);
+
+        // HTTP 404 from a reachable Hub must fail closed instead of silently serving the cached copy.
+        let routes = HubRoutes(Default::default()).document(
+            "/api/models/publisher/prepared/revision/gb10",
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+        ).document(
+            "/api/models/publisher/prepared/revision/gb10-tp1",
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+        );
+        let (endpoint, worker, _) = mock_hub_counted(routes);
+        let err = refresh_model_at(
+            &endpoint,
+            &store,
+            entry,
+            false,
+            &options,
+            1,
+            &[],
+            None,
+            &[publisher],
+        )
+        .err()
+        .expect("HTTP 404 must not fall back to cached entry")
+        .to_string();
+        worker.join().unwrap();
+        assert!(err.contains("cannot check"), "{err}");
+    }
+
+    #[test]
+    fn auto_gpu_count_selects_widest_fitting_deployment_and_tp_revision_fallback() {
+        let (_scratch, primary, publishers) = selected_tp_core();
+        let source_root = primary.parent().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let model_root = temp.path().join("models");
+        // 4 compatible local GPUs on a core exporting [1, 2] should pick widest fitting TP=2
+        // and fall back from `gb202` (404) -> `gb202-tp4` (404) -> `gb202-tp3` (404) -> `gb202-tp2` (200).
+        let options = HubOptions {
+            revision: Some("gb202".into()),
+            core_cache: Some(model_root),
+            auto_gpu_count: Some(4),
+            ..Default::default()
+        };
+        let mut routes = core_routes(source_root, "sel/auto", "gb202-tp2");
+        for missing in ["gb202", "gb202-tp4", "gb202-tp3"] {
+            routes = routes.document(
+                format!("/api/models/sel/auto/revision/{missing}"),
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_vec(),
+            );
+        }
+        let (endpoint, worker, log) = mock_hub_counted(routes);
+        let entry = download_with_token_at(
+            &endpoint,
+            "sel/auto",
+            &options,
+            0,
+            None,
+            &[],
+            None,
+            &publishers,
+            None,
+        )
+        .unwrap();
+        worker.join().unwrap();
+        let requested = log.lock().unwrap();
+        assert_eq!(requested.documents.get("/api/models/sel/auto/revision/gb202"), Some(&1));
+        assert_eq!(requested.documents.get("/api/models/sel/auto/revision/gb202-tp4"), Some(&1));
+        assert_eq!(requested.documents.get("/api/models/sel/auto/revision/gb202-tp3"), Some(&1));
+        assert_eq!(requested.documents.get("/api/models/sel/auto/revision/gb202-tp2"), Some(&1));
+        let origin = entry_origin(
+            &flare_helios::core::cache::Root::open(options.core_cache.as_deref().unwrap()).unwrap(),
+            &entry,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(origin.sizes, vec![2]);
+
+        // Repeat acquisition with the same `auto_gpu_count` must hit `warm_entry_for_commit`
+        // without re-downloading primary or companion files.
+        let mut warm_routes = core_routes(source_root, "sel/auto", "gb202-tp2");
+        for missing in ["gb202", "gb202-tp4", "gb202-tp3"] {
+            warm_routes = warm_routes.document(
+                format!("/api/models/sel/auto/revision/{missing}"),
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_vec(),
+            );
+        }
+        let (warm_endpoint, warm_worker, warm_log) = mock_hub_counted(warm_routes);
+        let warm_entry = download_with_token_at(
+            &warm_endpoint,
+            "sel/auto",
+            &options,
+            0,
+            None,
+            &[],
+            None,
+            &publishers,
+            None,
+        )
+        .unwrap();
+        warm_worker.join().unwrap();
+        assert_eq!(warm_entry.id(), entry.id());
+        let warm_seen = warm_log.lock().unwrap();
+        assert!(
+            warm_seen.files.is_empty(),
+            "warm multi-TP auto_gpu_count hit should not re-download core files: {:?}",
+            warm_seen.files
+        );
+    }
+
+    #[test]
+    fn repeat_zero_arg_refresh_succeeds_for_cached_tp_fallback_core() {
+        let (_scratch, primary, publishers) = selected_tp_core();
+        let source_root = primary.parent().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let model_root = temp.path().join("models");
+        let download_opts = HubOptions {
+            revision: Some("gb202".into()),
+            core_cache: Some(model_root.clone()),
+            auto_gpu_count: Some(4),
+            ..Default::default()
+        };
+        let mut initial_routes = core_routes(source_root, "sel/repeat", "gb202-tp2");
+        for missing in ["gb202", "gb202-tp4", "gb202-tp3"] {
+            initial_routes = initial_routes.document(
+                format!("/api/models/sel/repeat/revision/{missing}"),
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_vec(),
+            );
+        }
+        let (endpoint, worker, _) = mock_hub_counted(initial_routes);
+        let entry = download_with_token_at(
+            &endpoint,
+            "sel/repeat",
+            &download_opts,
+            0,
+            None,
+            &[],
+            None,
+            &publishers,
+            None,
+        )
+        .unwrap();
+        worker.join().unwrap();
+
+        // Repeat zero-arg `flare run` hits the cached entry with `gpu_count = 0` and
+        // `auto_gpu_count = None`; refresh must derive fallback_max_tp from `origin.sizes` ([2])
+        // so it checks `gb202` (404) -> `gb202-tp2` (200) instead of failing on `gb202-tp1`.
+        let store = flare_helios::core::cache::Root::open(&model_root).unwrap();
+        let refresh_opts = HubOptions {
+            core_cache: Some(model_root),
+            ..Default::default()
+        };
+        let mut refresh_routes = core_routes(source_root, "sel/repeat", "gb202-tp2");
+        for missing in ["gb202", "gb202-tp1"] {
+            refresh_routes = refresh_routes.document(
+                format!("/api/models/sel/repeat/revision/{missing}"),
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_vec(),
+            );
+        }
+        let (refresh_endpoint, refresh_worker, refresh_log) = mock_hub_counted(refresh_routes);
+        let entry_id = entry.id().to_owned();
+        let refreshed = refresh_model_at(
+            &refresh_endpoint,
+            &store,
+            entry,
+            false,
+            &refresh_opts,
+            0,
+            &[],
+            None,
+            &publishers,
+        )
+        .unwrap();
+        refresh_worker.join().unwrap();
+        assert_eq!(refreshed.id(), entry_id);
+        let seen = refresh_log.lock().unwrap();
+        assert_eq!(seen.documents.get("/api/models/sel/repeat/revision/gb202"), Some(&1));
+        assert_eq!(seen.documents.get("/api/models/sel/repeat/revision/gb202-tp2"), Some(&1));
+        assert_eq!(seen.documents.get("/api/models/sel/repeat/revision/gb202-tp1"), None);
+    }
+
+    #[test]
+    fn explicit_tensor_parallel_without_gpus_uses_tp_revision_fallback() {
+        let (_scratch, primary, publishers) = selected_tp_core();
+        let source_root = primary.parent().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let model_root = temp.path().join("models");
+        let options = HubOptions {
+            revision: Some("gb202".into()),
+            core_cache: Some(model_root),
+            tensor_parallel: vec![2],
+            auto_gpu_count: None,
+            ..Default::default()
+        };
+        let routes = core_routes(source_root, "sel/explicit-tp", "gb202-tp2").document(
+            "/api/models/sel/explicit-tp/revision/gb202",
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+        );
+        let (endpoint, worker, log) = mock_hub_counted(routes);
+        let entry = download_with_token_at(
+            &endpoint,
+            "sel/explicit-tp",
+            &options,
+            0,
+            None,
+            &[],
+            None,
+            &publishers,
+            None,
+        )
+        .unwrap();
+        worker.join().unwrap();
+        let requested = log.lock().unwrap();
+        assert_eq!(
+            requested.documents.get("/api/models/sel/explicit-tp/revision/gb202"),
+            Some(&1)
+        );
+        assert_eq!(
+            requested.documents.get("/api/models/sel/explicit-tp/revision/gb202-tp2"),
+            Some(&1)
+        );
+        let origin = entry_origin(
+            &flare_helios::core::cache::Root::open(options.core_cache.as_deref().unwrap()).unwrap(),
+            &entry,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(origin.sizes, vec![2]);
     }
 
     #[test]

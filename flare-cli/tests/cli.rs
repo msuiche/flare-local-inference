@@ -118,8 +118,8 @@ fn help_exits_successfully_before_accessing_files() {
         assert!(help.contains("Usage: flare"), "{arguments:?}: {help}");
         if arguments.contains(&"run") {
             assert!(help.contains("--embedding-table-storage"), "{help}");
-            assert!(help.contains("--no-mtp-adaptive-verification"), "{help}");
-            assert!(help.contains("--mtp-adaptive-verification-alpha"), "{help}");
+            assert!(!help.contains("--no-mtp-adaptive-verification"), "{help}");
+            assert!(!help.contains("--mtp-adaptive-verification-alpha"), "{help}");
             assert!(help.contains("--prefix-cache-pool-ca"), "{help}");
             let words = help.split_whitespace().collect::<Vec<_>>().join(" ");
             assert!(words.contains("ranks in one process send records through a capture buffer"), "{help}");
@@ -133,9 +133,9 @@ fn help_exits_successfully_before_accessing_files() {
             assert!(!words.contains("[default: 8000]"), "{help}");
             assert!(help.contains("--served-model-name"), "{help}");
             assert!(help.contains("--no-advertise"), "{help}");
-            assert!(help.contains("--scheduler-terminal-value"), "{help}");
-            assert!(help.contains("--scheduler-terminal-age-price"), "{help}");
-            assert!(help.contains("127.0.0.1"), "{help}");
+            assert!(!help.contains("--scheduler-terminal-value"), "{help}");
+            assert!(!help.contains("--scheduler-terminal-age-price"), "{help}");
+            assert!(!help.contains("--plan-memory"), "{help}");
             assert!(!help.contains("--bind"), "{help}");
         }
     }
@@ -464,7 +464,7 @@ fn usage_errors_identify_the_problem_before_accessing_files() {
                 "--embedding-table-storage",
                 "bad",
             ],
-            "possible values: disk, ram, hybrid",
+            "possible values: auto, disk, ram, hybrid",
         ),
         (
             vec!["run", "/nonexistent/model", "--max-concurrency", "0"],

@@ -346,12 +346,62 @@ pub(crate) struct GroupsStoragePlan {
     pub(crate) cache_bytes: u64,
 }
 
+fn logical_table_promo_bytes(
+    groups: &[(Index, Vec<usize>)],
+    slots: &[(usize, usize)],
+    resident_scales: bool,
+) -> Result<u64> {
+    let mut slot_promo = 0u64;
+    for &(group_idx, table_idx) in slots {
+        let table = &groups[group_idx].0.tables[table_idx];
+        let weight_bytes = table.planes.weights.resident_bytes()? as u64;
+        let scale_bytes = match &table.planes.scales {
+            Some(plane) if !resident_scales => plane.resident_bytes()? as u64,
+            _ => 0,
+        };
+        let table_promo = weight_bytes
+            .checked_add(scale_bytes)
+            .ok_or("resident embedding tables exceed the memory budget")?;
+        slot_promo = slot_promo
+            .checked_add(table_promo)
+            .ok_or("resident embedding tables exceed the memory budget")?;
+    }
+    Ok(slot_promo)
+}
+
+/// Return the smallest atomic logical-table `(layer, event)` promotion cost across `groups`
+/// under `resident_scales` (matching [`plan_groups_storage`]).
+pub(crate) fn smallest_logical_table_promo_bytes(
+    groups: &[(Index, Vec<usize>)],
+    resident_scales: bool,
+) -> Result<u64> {
+    let mut logical_tables: std::collections::BTreeMap<(u32, &str), Vec<(usize, usize)>> =
+        std::collections::BTreeMap::new();
+    for (group_idx, (index, _)) in groups.iter().enumerate() {
+        for (table_idx, table) in index.tables.iter().enumerate() {
+            logical_tables
+                .entry((table.layer, table.event.as_str()))
+                .or_default()
+                .push((group_idx, table_idx));
+        }
+    }
+    let mut smallest: Option<u64> = None;
+    for slots in logical_tables.values() {
+        let promo = logical_table_promo_bytes(groups, slots, resident_scales)?;
+        if promo > 0 {
+            smallest = Some(smallest.map_or(promo, |cur| cur.min(promo)));
+        }
+    }
+    Ok(smallest.unwrap_or(0))
+}
+
 pub(crate) fn plan_groups_storage(
     groups: &[(Index, Vec<usize>)],
     group_tokens: &[usize],
     storage: Storage,
     cache_bytes: u64,
     resident_scales: bool,
+    max_disk_row_cache_bytes: Option<u64>,
 ) -> Result<GroupsStoragePlan> {
     if groups.len() != group_tokens.len() {
         return Err("embedding group token capacity count mismatch".into());
@@ -465,21 +515,7 @@ pub(crate) fn plan_groups_storage(
             }
         }
         for slots in logical_tables.values() {
-            let mut slot_promo = 0u64;
-            for &(group_idx, table_idx) in slots {
-                let table = &groups[group_idx].0.tables[table_idx];
-                let weight_bytes = table.planes.weights.resident_bytes()? as u64;
-                let scale_bytes = match &table.planes.scales {
-                    Some(plane) if !resident_scales => plane.resident_bytes()? as u64,
-                    _ => 0,
-                };
-                let table_promo = weight_bytes
-                    .checked_add(scale_bytes)
-                    .ok_or("resident embedding tables exceed the memory budget")?;
-                slot_promo = slot_promo
-                    .checked_add(table_promo)
-                    .ok_or("resident embedding tables exceed the memory budget")?;
-            }
+            let slot_promo = logical_table_promo_bytes(groups, slots, resident_scales)?;
             if slot_promo > 0 && remaining >= slot_promo {
                 for &(group_idx, table_idx) in slots {
                     group_plans[group_idx][table_idx].resident = true;
@@ -488,6 +524,9 @@ pub(crate) fn plan_groups_storage(
                 remaining -= slot_promo;
             }
         }
+    }
+    if let Some(cap) = max_disk_row_cache_bytes {
+        remaining = remaining.min(cap);
     }
 
     // Distribute leftover budget proportionally across unpromoted disk tables. When at least one
@@ -600,8 +639,14 @@ pub(crate) fn plan_table_storage(
         },
         vec![0usize],
     )];
-    let mut planned =
-        plan_groups_storage(&groups, &[max_tokens], storage, cache_bytes, resident_scales)?;
+    let mut planned = plan_groups_storage(
+        &groups,
+        &[max_tokens],
+        storage,
+        cache_bytes,
+        resident_scales,
+        None,
+    )?;
     Ok(planned.group_plans.pop().unwrap_or_default())
 }
 

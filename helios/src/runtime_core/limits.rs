@@ -10,7 +10,10 @@ use std::{fmt, num::NonZeroU64, str::FromStr};
 /// The history capacity to retain in the shared physical page pool.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum KvCacheLimit {
+    /// Automatic policy: `memory` on discrete GPUs, `concurrency` ceiling with the
+    /// `8,192`-token/request floor on unified-memory GPUs, and a no-op on `zero_kv` cores.
     #[default]
+    Auto,
     Memory,
     Context,
     Concurrency,
@@ -22,6 +25,7 @@ impl FromStr for KvCacheLimit {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
+            "auto" => Ok(Self::Auto),
             "memory" => Ok(Self::Memory),
             "context" => Ok(Self::Context),
             "concurrency" => Ok(Self::Concurrency),
@@ -30,7 +34,7 @@ impl FromStr for KvCacheLimit {
                 .map(Self::Tokens)
                 .map_err(|_| "KV token count must be a positive 64-bit integer".into()),
             _ => Err(
-                "KV cache limit must be memory, context, concurrency, or a positive token count"
+                "KV cache limit must be auto, memory, context, concurrency, or a positive token count"
                     .into(),
             ),
         }
@@ -40,6 +44,7 @@ impl FromStr for KvCacheLimit {
 impl fmt::Display for KvCacheLimit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::Auto => "auto",
             Self::Memory => "memory",
             Self::Context => "context",
             Self::Concurrency => "concurrency",
@@ -52,13 +57,11 @@ impl fmt::Display for KvCacheLimit {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum KvCacheExtend {
     /// Keep all online KV pages in device memory (VRAM).
-    #[default]
     Off,
-    /// Automatically extend online KV into host-backed CUDA VMM RAM on discrete GPUs
-    /// that support it, leaving integrated and unsupported devices single-tier VRAM.
-    /// On cores with `Capacity::DEVICE_POOL`, reserves a device L0 working floor
-    /// before sizing device pools when host-backed extension is eligible, and backs
-    /// additional KV pages in free host RAM.
+    /// Guarded automatic extension into host-backed CUDA VMM RAM on discrete GPUs when
+    /// device VRAM KV falls below the KV floor (`max(128K, 1 * max_sequence_tokens + draft)`),
+    /// leaving VRAM-sufficient, integrated, and unsupported devices untouched.
+    #[default]
     Auto,
     /// Explicitly extend online KV into available host-backed CUDA VMM RAM; fails
     /// startup when host-backed VMM is unavailable or on integrated devices.

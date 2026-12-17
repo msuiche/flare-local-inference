@@ -41,8 +41,8 @@ impl Default for RuntimeSettings {
             memory_limit: String::new(),
             pool_vram: String::new(),
             pool_ram: String::new(),
-            kv_cache_limit: "context".into(),
-            kv_cache_extend: "off".into(),
+            kv_cache_limit: "auto".into(),
+            kv_cache_extend: "auto".into(),
             host: "127.0.0.1".into(),
             port: 8000,
             max_concurrency: None,
@@ -210,7 +210,7 @@ impl RuntimeIdentity {
             max_concurrency: options.max_concurrency,
             mtp_draft_tokens: options.mtp_draft_tokens,
             adaptive_verification: options.adaptive_verification,
-            embedding_table_storage: Some(options.embedding_table_storage.unwrap_or_default()),
+            embedding_table_storage: options.embedding_table_storage,
             embedding_table_cache_bytes: options.embedding_table_cache_bytes,
             prefix_cache: options.prefix_cache.clone(),
             prefix_cache_background_batch_bytes: options
@@ -236,7 +236,7 @@ mod tests {
         assert!(runtime.validate().is_err());
     }
     #[test]
-    fn desktop_defaults_apply_one_context_and_disable_disk_and_weight_verification() {
+    fn desktop_defaults_apply_auto_kv_and_disable_disk_and_weight_verification() {
         let runtime = RuntimeSettings::default();
         let options = runtime
             .apply(LoadOptions::default(), PathBuf::from("cache/prefix-cache"))
@@ -244,7 +244,9 @@ mod tests {
         assert!(!runtime.verify_weights);
         assert_eq!(options.prefix_cache.disk, None);
         assert_eq!(options.prefix_cache.disk_limit, None);
-        assert_eq!(options.kv_cache_limit, KvCacheLimit::Context);
+        assert_eq!(options.kv_cache_limit, KvCacheLimit::Auto);
+        assert_eq!(options.kv_cache_extend, KvCacheExtend::Auto);
+        assert_eq!(options.embedding_table_storage, None);
         assert_eq!(options.memory_limit, None);
     }
     #[test]

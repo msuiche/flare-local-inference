@@ -319,7 +319,29 @@ impl Orbit {
     pub fn load(path: &Path) -> Result<Self, Failure> {
         match fs::read_to_string(path) {
             Ok(text) => {
-                toml::from_str(&text).map_err(|e| format!("invalid {}: {e}", path.display()).into())
+                let mut orbit: Self = toml::from_str(&text)
+                    .map_err(|e| format!("invalid {}: {e}", path.display()))?;
+                for group in &mut orbit.group {
+                    let (serving, dropped_serving) =
+                        flare_helios::runtime_core::policy::strip_retired_cli_flags(&group.serving);
+                    let (rank_zero, dropped_rank_zero) =
+                        flare_helios::runtime_core::policy::strip_retired_cli_flags(
+                            &group.rank_zero,
+                        );
+                    let mut dropped = dropped_serving;
+                    dropped.extend(dropped_rank_zero);
+                    if !dropped.is_empty() {
+                        eprintln!(
+                            "warning: saved orbit group {:?} in {} contained retired CLI flags that were ignored: {}",
+                            group.name,
+                            path.display(),
+                            dropped.join(", ")
+                        );
+                        group.serving = serving;
+                        group.rank_zero = rank_zero;
+                    }
+                }
+                Ok(orbit)
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(format!("cannot read {}: {error}", path.display()).into()),
@@ -625,5 +647,32 @@ mod tests {
             Err(err) => err.to_string(),
         };
         assert!(err.contains("interrupted"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn orbit_load_strips_retired_cli_flags_from_saved_groups_preserving_live_options() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("orbit.toml");
+        fs::write(
+            &path,
+            r#"
+[[group]]
+name = "legacy-service"
+core = "/models/demo.safetensors"
+serving = ["--max-concurrency", "8", "--mtp-verification-token-budget", "32", "--mtp-adaptive-verification-alpha=0.8", "--kv-cache-limit", "concurrency"]
+rank_zero = ["--port", "8080", "--scheduler-terminal-value", "256", "--scheduler-prefill-tail-merge=true", "--host", "0.0.0.0"]
+"#,
+        )
+        .unwrap();
+        let loaded = Orbit::load(&path).unwrap();
+        let group = loaded.group("legacy-service").unwrap();
+        assert_eq!(
+            group.serving,
+            vec!["--max-concurrency", "8", "--kv-cache-limit", "concurrency"]
+        );
+        assert_eq!(
+            group.rank_zero,
+            vec!["--port", "8080", "--host", "0.0.0.0"]
+        );
     }
 }

@@ -16,4 +16,9 @@ pub struct HubOptions {
     pub core_cache: Option<PathBuf>,
     #[serde(skip)]
     pub hub_cache: Option<PathBuf>,
+    /// Compatible local GPU count detected when neither `--gpus` nor `--tensor-parallel` was given.
+    /// Kept distinct from an explicit GPU count so multi-deployment acquisition selects the widest
+    /// fitting deployment without breaking explicit `--gpus` exact-TP validation.
+    #[serde(skip)]
+    pub auto_gpu_count: Option<usize>,
 }

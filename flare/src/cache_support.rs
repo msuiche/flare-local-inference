@@ -167,6 +167,7 @@ fn select_verified_deployments(
     metadata: &flare_helios::core::reader::Metadata,
     publishers: &[flare_helios::runtime_core::Publisher],
     sizes: &[u32],
+    fallback_gpu_count: Option<usize>,
     rank: Option<u32>,
     bound_envelope: Option<[u8; 32]>,
 ) -> Result<
@@ -204,16 +205,32 @@ fn select_verified_deployments(
         found.entry(tp).or_default().push(index);
     }
     let selected_indices: Vec<usize> = if sizes.is_empty() {
-        match found.len() {
-            0 => return Err("core holds no prepared deployment".into()),
-            1 => (0..count).collect(),
-            _ => {
-                available.sort_unstable();
-                available.dedup();
-                return Err(format!(
-                    "core holds {count} deployments; select a tensor-parallel size with --tensor-parallel or --gpus (available: {available:?})"
-                )
-                .into());
+        if let Some(gpu_count) = fallback_gpu_count.filter(|&n| n > 0) {
+            let chosen = flare_helios::runtime_core::policy::select_hub_tp_sizes(
+                &available,
+                gpu_count,
+                &[],
+            )
+            .map_err(Failure::from)?;
+            let mut indices = Vec::new();
+            for size in chosen {
+                if let Some(matching) = found.get(&size) {
+                    indices.extend_from_slice(matching);
+                }
+            }
+            indices
+        } else {
+            match found.len() {
+                0 => return Err("core holds no prepared deployment".into()),
+                1 => (0..count).collect(),
+                _ => {
+                    available.sort_unstable();
+                    available.dedup();
+                    return Err(format!(
+                        "core holds {count} deployments; select a tensor-parallel size with --tensor-parallel or --gpus (available: {available:?})"
+                    )
+                    .into());
+                }
             }
         }
     } else {
@@ -289,7 +306,27 @@ pub fn select_deployments_with_rank(
     sizes: &[u32],
     rank: Option<u32>,
 ) -> Result<Vec<flare_helios::core::protection::Selection>, Failure> {
-    Ok(select_verified_deployments(metadata, publishers, sizes, rank, None)?.0)
+    Ok(select_verified_deployments(metadata, publishers, sizes, None, rank, None)?.0)
+}
+
+/// Resolve signed deployments using explicit `--tensor-parallel` sizes when given, or the widest
+/// fitting TP `<= fallback_gpu_count` via the shared policy engine.
+pub fn select_deployments_for_host(
+    metadata: &flare_helios::core::reader::Metadata,
+    publishers: &[flare_helios::runtime_core::Publisher],
+    explicit_sizes: &[u32],
+    fallback_gpu_count: usize,
+    rank: Option<u32>,
+) -> Result<Vec<flare_helios::core::protection::Selection>, Failure> {
+    Ok(select_verified_deployments(
+        metadata,
+        publishers,
+        explicit_sizes,
+        Some(fallback_gpu_count),
+        rank,
+        None,
+    )?
+    .0)
 }
 
 /// Authenticate the requested deployments once and pair them with their opened primary.
@@ -309,7 +346,27 @@ pub fn select_core_source_with_rank(
     sizes: &[u32],
     rank: Option<u32>,
 ) -> Result<flare_helios::core::cache::CoreSource<'static>, Failure> {
-    let (_, verified) = select_verified_deployments(&metadata, publishers, sizes, rank, None)?;
+    let (_, verified) = select_verified_deployments(&metadata, publishers, sizes, None, rank, None)?;
+    flare_helios::core::cache::CoreSource::from_verified(metadata, verified)
+        .map_err(|error| error.to_string().into())
+}
+
+/// Authenticate deployments for a host using explicit `--tensor-parallel` or widest fitting TP.
+pub fn select_core_source_for_host(
+    metadata: flare_helios::core::reader::Metadata,
+    publishers: &[flare_helios::runtime_core::Publisher],
+    explicit_sizes: &[u32],
+    fallback_gpu_count: usize,
+    rank: Option<u32>,
+) -> Result<flare_helios::core::cache::CoreSource<'static>, Failure> {
+    let (_, verified) = select_verified_deployments(
+        &metadata,
+        publishers,
+        explicit_sizes,
+        Some(fallback_gpu_count),
+        rank,
+        None,
+    )?;
     flare_helios::core::cache::CoreSource::from_verified(metadata, verified)
         .map_err(|error| error.to_string().into())
 }
@@ -335,7 +392,28 @@ pub fn select_bound_core_source_with_rank(
     rank: Option<u32>,
 ) -> Result<flare_helios::core::cache::CoreSource<'static>, Failure> {
     let (_, verified) =
-        select_verified_deployments(&metadata, publishers, sizes, rank, Some(expected_envelope))?;
+        select_verified_deployments(&metadata, publishers, sizes, None, rank, Some(expected_envelope))?;
+    flare_helios::core::cache::CoreSource::from_verified(metadata, verified)
+        .map_err(|error| error.to_string().into())
+}
+
+/// Authenticate a bound installed primary using explicit sizes or widest fitting TP `<= fallback_gpu_count`.
+pub fn select_bound_core_source_for_host(
+    metadata: flare_helios::core::reader::Metadata,
+    expected_envelope: [u8; 32],
+    publishers: &[flare_helios::runtime_core::Publisher],
+    explicit_sizes: &[u32],
+    fallback_gpu_count: usize,
+    rank: Option<u32>,
+) -> Result<flare_helios::core::cache::CoreSource<'static>, Failure> {
+    let (_, verified) = select_verified_deployments(
+        &metadata,
+        publishers,
+        explicit_sizes,
+        Some(fallback_gpu_count),
+        rank,
+        Some(expected_envelope),
+    )?;
     flare_helios::core::cache::CoreSource::from_verified(metadata, verified)
         .map_err(|error| error.to_string().into())
 }
@@ -555,6 +633,7 @@ mod tests {
             &metadata,
             std::slice::from_ref(&publisher),
             &[2],
+            None,
             Some(1),
             None,
         )
@@ -568,6 +647,7 @@ mod tests {
             &metadata,
             std::slice::from_ref(&publisher),
             &[2],
+            None,
             Some(2),
             None,
         )

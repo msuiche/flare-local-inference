@@ -29,6 +29,9 @@ pub struct Settings {
     pub advertise: bool,
     pub max_concurrency: Option<usize>,
     pub memory_reserve: Option<u64>,
+    pub memory_limit: Option<MemoryLimit>,
+    pub kv_cache_limit: Option<flare_helios::runtime_core::KvCacheLimit>,
+    pub default_embedding_table_storage: Option<Option<flare_helios::engram::Storage>>,
     pub hub: HubOptions,
     pub trust_store: Option<PathBuf>,
     pub publisher_keys: Vec<PathBuf>,
@@ -183,7 +186,11 @@ impl Settings {
         let configuration = Configuration::load(selected, path.is_some())?;
         Self::resolve(configuration, &home, selected)
     }
-    fn resolve(configuration: Configuration, home: &Path, selected: &Path) -> Result<Self> {
+    pub(crate) fn resolve(
+        configuration: Configuration,
+        home: &Path,
+        selected: &Path,
+    ) -> Result<Self> {
         let port = configuration.server.port.map(|v| v.get()).unwrap_or(8000);
         let model_directory = configuration
             .core_cache(home)
@@ -204,6 +211,10 @@ impl Settings {
             ..HubOptions::default()
         };
         let memory_reserve = size(configuration.memory.reserve.as_deref(), "memory.reserve")?;
+        let memory_limit = configuration.memory_limit()?;
+        let kv_cache_limit = configuration.kv_cache_limit()?;
+        let default_embedding_table_storage = configuration.default_embedding_table_storage()?;
+        let prefix_cache_pool = configuration.prefix_cache_pool(home)?;
         let prefix_cache_background_batch_bytes = size(
             nonempty(configuration.prefix_cache.background_batch_bytes.as_deref()),
             "prefix_cache.background_batch_bytes",
@@ -240,14 +251,17 @@ impl Settings {
                 .map(parse_max_age)
                 .transpose()?
                 .unwrap_or_default(),
-            pool: None,
+            pool: prefix_cache_pool,
         };
         let thinking_token_budget = configuration.thinking_token_budget();
         let sleep_on_idle = configuration
             .sleep_on_idle()?
             .filter(|d| !d.is_zero());
         let sleep_on_idle_level = configuration.sleep_on_idle_level()?.unwrap_or_default();
-        let wake_on_request = configuration.wake_on_request();
+        let wake_on_request = configuration
+            .wake_on_request_override()
+            .unwrap_or(sleep_on_idle.is_some());
+        let resolved_api_key = configuration.api_key_with_home(None, Some(home))?;
         let model_concurrency = configuration
             .models
             .into_iter()
@@ -263,6 +277,18 @@ impl Settings {
         let runtime = RuntimeSettings {
             host: bind.ip().to_string(),
             port: bind.port(),
+            kv_cache_limit: kv_cache_limit
+                .map(|limit| limit.to_string())
+                .unwrap_or_else(|| "auto".into()),
+            kv_cache_extend: nonempty(configuration.memory.kv_cache_extend.as_deref())
+                .map(|value| value.trim().to_owned())
+                .unwrap_or_else(|| "auto".into()),
+            embedding_table_storage: match default_embedding_table_storage {
+                Some(Some(flare_helios::engram::Storage::Disk)) => "disk".into(),
+                Some(Some(flare_helios::engram::Storage::Ram)) => "ram".into(),
+                Some(Some(flare_helios::engram::Storage::Hybrid)) => "hybrid".into(),
+                Some(None) | None => "auto".into(),
+            },
             prefix_cache_disk_enabled: prefix_cache.disk.is_some(),
             prefix_cache_memory: prefix_cache
                 .memory_bytes
@@ -294,11 +320,14 @@ impl Settings {
                     .unwrap_or(IpAddr::from([127, 0, 0, 1])),
                 port,
             ),
-            api_key: configuration.server.api_key.filter(|key| !key.is_empty()),
+            api_key: Some(resolved_api_key).filter(|key| !key.is_empty()),
             // Settings has no control for the advertisement, so only the file enables it.
             advertise: configuration.server.advertise.unwrap_or(false),
             max_concurrency: configuration.defaults.max_concurrency.map(|v| v.get()),
             memory_reserve,
+            memory_limit,
+            kv_cache_limit,
+            default_embedding_table_storage,
             hub,
             trust_store: None,
             publisher_keys: Vec::new(),
@@ -329,7 +358,11 @@ impl Settings {
         }
         let base = LoadOptions {
             max_concurrency: selected.or(self.max_concurrency),
-            memory_limit: self.memory_reserve.map(MemoryLimit::Reserve),
+            memory_limit: self
+                .memory_limit
+                .or_else(|| self.memory_reserve.map(MemoryLimit::Reserve)),
+            kv_cache_limit: self.kv_cache_limit.unwrap_or_default(),
+            embedding_table_storage: self.default_embedding_table_storage.flatten(),
             prefix_cache: self.prefix_cache.clone(),
             prefix_cache_background_batch_bytes: self.prefix_cache_background_batch_bytes,
             ..LoadOptions::default()
@@ -370,14 +403,43 @@ mod runtime_tests {
         assert_eq!(identity,desired.runtime_identity(&["example"]).unwrap());
         desired.runtime.memory_limit="-8GiB".into();
         assert_eq!(identity,desired.runtime_identity(&["example"]).unwrap());
-        desired.runtime.embedding_table_storage="disk".into();
+        desired.runtime.embedding_table_storage="auto".into();
         assert_eq!(identity,desired.runtime_identity(&["example"]).unwrap());
+        desired.runtime.embedding_table_storage="disk".into();
+        assert_ne!(identity,desired.runtime_identity(&["example"]).unwrap());
+        desired.runtime.embedding_table_storage="auto".into();
         desired.runtime.max_concurrency=Some(1);
         assert_ne!(identity,desired.runtime_identity(&["example"]).unwrap());
         assert_eq!(active.load_options(&["example"]).unwrap().max_concurrency,Some(3));
         assert_eq!(desired.load_options(&["example"]).unwrap().max_concurrency,Some(1));
         assert_eq!(desired.api_key.as_deref(),Some("unchanged-secret"));
         assert!(!serde_json::to_string(&desired.runtime).unwrap().contains("secret"));
+    }
+
+    #[test]
+    fn configured_kv_limit_extend_and_embedding_storage_survive_load_options() {
+        let config = Configuration::parse(
+            "[memory]\nkv_cache_limit = 'concurrency'\nkv_cache_extend = 'off'\n[defaults]\nembedding_table_storage = 'ram'\n",
+        )
+        .unwrap();
+        let settings =
+            Settings::resolve(config, Path::new("user"), Path::new("config.toml")).unwrap();
+        assert_eq!(settings.runtime.kv_cache_limit, "concurrency");
+        assert_eq!(settings.runtime.kv_cache_extend, "off");
+        assert_eq!(settings.runtime.embedding_table_storage, "ram");
+        let options = settings.load_options(&[]).unwrap();
+        assert_eq!(
+            options.kv_cache_limit,
+            flare_helios::runtime_core::KvCacheLimit::Concurrency
+        );
+        assert_eq!(
+            options.kv_cache_extend,
+            flare_helios::runtime_core::KvCacheExtend::Off
+        );
+        assert_eq!(
+            options.embedding_table_storage,
+            Some(flare_helios::engram::Storage::Ram)
+        );
     }
     #[test]
     fn explicit_desktop_concurrency_wins_over_conflicting_model_aliases() {

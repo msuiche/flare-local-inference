@@ -300,12 +300,12 @@ fn resolve_nvml_device(nvml: &Nvml, entry: VisibleEntry<'_>) -> Option<NvmlDevic
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct NvmlDeviceIdentity {
-    pci_location: (u32, u32, u32),
-    pci_device_id: u32,
-    pci_subsystem_id: u32,
-    architecture: [i32; 2],
-    total_memory: u64,
+pub struct NvmlDeviceIdentity {
+    pub pci_location: (u32, u32, u32),
+    pub pci_device_id: u32,
+    pub pci_subsystem_id: u32,
+    pub architecture: [i32; 2],
+    pub total_memory: u64,
 }
 
 /// Return true when NVML device indices `0..devices.len()` are guaranteed to match CUDA device
@@ -316,7 +316,7 @@ struct NvmlDeviceIdentity {
 /// ascending. Under CUDA's default `FASTEST_FIRST` order, indices match only when every GPU on
 /// the host also has identical PCI identity, compute capability, and total memory so CUDA breaks
 /// ties by PCI bus order.
-fn nvml_indices_match_cuda_order(
+pub fn nvml_indices_match_cuda_order(
     devices: &[NvmlDeviceIdentity],
     device_order: Option<&str>,
 ) -> bool {

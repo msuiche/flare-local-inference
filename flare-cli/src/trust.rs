@@ -16,7 +16,7 @@ pub fn load(
     progress: &mut flare_helios::startup::StartupProgress,
     origin: Option<&str>,
 ) -> Result<(AuthorizedCore, Publisher)> {
-    let (authorized, publisher, _) = load_with(
+    let (authorized, publisher, _, _) = load_with(
         root,
         args,
         progress,
@@ -34,13 +34,15 @@ fn build_capability_selection(
 ) -> (
     flare_helios::runtime_core::CapabilitySelection,
     flare_helios::runtime_core::RankCapability,
+    Option<flare_helios::runtime_core::policy::GpuTopology>,
 ) {
     let ordinals: Vec<i32> = if !args.gpus.is_empty() {
         (0..args.gpus.len() as i32).collect()
     } else {
         Vec::new()
     };
-    let (devices, host_ram) = match crate::hardware::probe_capabilities_isolated(&ordinals) {
+    let (devices, host_ram, topology) = match crate::hardware::probe_capabilities_isolated(&ordinals)
+    {
         Ok(probed) => {
             if let Some(err) = probed.probe_error.as_deref() {
                 eprintln!("warning: pre-context device capability probe failed: {err}");
@@ -50,11 +52,16 @@ fn build_capability_selection(
                 probed
                     .host_ram
                     .or_else(flare_helios::runtime_core::host_ram_bytes),
+                probed.topology.map(|topo| topo.to_policy()),
             )
         }
         Err(err) => {
             eprintln!("warning: pre-context device capability probe failed: {err}");
-            (Vec::new(), flare_helios::runtime_core::host_ram_bytes())
+            (
+                Vec::new(),
+                flare_helios::runtime_core::host_ram_bytes(),
+                None,
+            )
         }
     };
     let rank0 = flare_helios::runtime_core::RankCapability {
@@ -68,6 +75,7 @@ fn build_capability_selection(
             options: args.load_options(),
         },
         rank0,
+        topology,
     )
 }
 
@@ -80,6 +88,7 @@ pub fn load_for_run(
     AuthorizedCore,
     Publisher,
     flare_helios::runtime_core::RankCapability,
+    Option<flare_helios::runtime_core::policy::GpuTopology>,
 )> {
     load_with(
         root,
@@ -101,7 +110,7 @@ pub fn load_deployment(
     deployment_id: Option<&str>,
 ) -> Result<(AuthorizedCore, Publisher)> {
     let effective = deployment_id.or(args.deployment.as_deref());
-    let (authorized, publisher, _) = load_with(
+    let (authorized, publisher, _, _) = load_with(
         root,
         args,
         progress,
@@ -122,7 +131,7 @@ pub fn load_deployment_readonly(
     deployment_id: Option<&str>,
 ) -> Result<(AuthorizedCore, Publisher)> {
     let effective = deployment_id.or(args.deployment.as_deref());
-    let (authorized, publisher, _) =
+    let (authorized, publisher, _, _) =
         load_with(root, args, progress, origin, true, effective, false, false, false)?;
     Ok((authorized, publisher))
 }
@@ -134,7 +143,7 @@ pub fn load_metadata_deployment(
     deployment_id: Option<&str>,
 ) -> Result<(AuthorizedCore, Publisher)> {
     let effective = deployment_id.or(args.deployment.as_deref());
-    let (authorized, publisher, _) = load_with(
+    let (authorized, publisher, _, _) = load_with(
         root,
         args,
         progress,
@@ -155,7 +164,7 @@ pub fn load_metadata_deployment_readonly(
     deployment_id: Option<&str>,
 ) -> Result<(AuthorizedCore, Publisher)> {
     let effective = deployment_id.or(args.deployment.as_deref());
-    let (authorized, publisher, _) =
+    let (authorized, publisher, _, _) =
         load_with(root, args, progress, origin, false, effective, false, false, false)?;
     Ok((authorized, publisher))
 }
@@ -174,6 +183,7 @@ fn load_with(
     AuthorizedCore,
     Publisher,
     flare_helios::runtime_core::RankCapability,
+    Option<flare_helios::runtime_core::policy::GpuTopology>,
 )> {
     if args.hub.tensor_parallel.len() > 1 {
         return Err("select one tensor-parallel size for a run".into());
@@ -188,12 +198,12 @@ fn load_with(
         }
     });
     let phase = progress.phase("Verify core", None);
-    let (capability_selection, rank0_capability) = if probe_capabilities {
+    let (capability_selection, rank0_capability, probed_topology) = if probe_capabilities {
         phase.detail("probing GPUs");
-        let (selection, rank0) = build_capability_selection(args);
-        (Some(selection), rank0)
+        let (selection, rank0, topology) = build_capability_selection(args);
+        (Some(selection), rank0, topology)
     } else {
-        (None, flare_helios::runtime_core::RankCapability::default())
+        (None, flare_helios::runtime_core::RankCapability::default(), None)
     };
     phase.detail("checking signatures");
     let review = flare::trust::review(
@@ -297,7 +307,7 @@ fn load_with(
     if persist_trust && first_use {
         eprintln!("Signing key accepted for {}.\n", acceptance.namespace);
     }
-    Ok((authorized, publisher, rank0_capability))
+    Ok((authorized, publisher, rank0_capability, probed_topology))
 }
 pub fn revoke(fingerprint: &str, path: Option<&Path>) -> Result<()> {
     flare::trust::revoke(fingerprint, path)?;
@@ -653,7 +663,7 @@ mod tests {
 
         let mut progress = flare_helios::startup::StartupProgress::silent();
         let ok_args = make_run(&["--deployment", &dep_id]);
-        let (authorized, _, _) = load_for_run(&core, &ok_args, &mut progress, None).unwrap();
+        let (authorized, _, _, _) = load_for_run(&core, &ok_args, &mut progress, None).unwrap();
         assert_eq!(authorized.deployment_id(), Some(dep_id.as_str()));
 
         let bad_dep = make_run(&["--deployment", "nonexistent-deployment"]);
