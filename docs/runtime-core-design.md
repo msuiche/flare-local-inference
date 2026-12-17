@@ -654,6 +654,12 @@ counts unowned virtual slots. Loading separates `Allocate model memory`
 record at a time, drops CUDA graph templates after instantiation/upload, maps
 cubins from file spans, and frees index metadata after startup.
 
+When reconstructing a kernel node, Helios leaves its preferred cluster
+dimension (attribute 11) unset if the recorded value is 64 zero bytes with
+no relocations. This preserves the fresh node's default on drivers that
+reject setting the attribute. All other attributes, including explicit
+preferred dimensions, follow the same validation and CUDA error checks.
+
 Before reserving virtual addresses for a green partition, the loader resolves
 `min_compute_sms` and `max_cluster_size` across non-worker graphs. For graphs
 with a zero `max_cluster_size` (including legacy cores), it scans recorded

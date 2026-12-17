@@ -2155,9 +2155,10 @@ impl NativeResources {
                                 .unwrap_or("unknown");
                             let count_compute_partition = partition_cluster
                                 .filter(|p| !p.structured_split && p.compute_coscheduled.is_some());
+                            let replay_attributes = kernel_attributes_for_replay(attributes);
                             if let Some(count_partition) = count_compute_partition {
                                 let mut bound_attributes = Vec::with_capacity(attributes.len());
-                                for attribute in attributes {
+                                for attribute in replay_attributes {
                                     let bytes = self.bind(&attribute.value)?;
                                     let mut value = [0u64; 8];
                                     std::ptr::copy_nonoverlapping(
@@ -2263,7 +2264,7 @@ impl NativeResources {
                                 // Unpartitioned loads, worker graphs, and structured-split
                                 // partitions preserve recorded attribute order and existing
                                 // cooperative clamping without count-split probes.
-                                for attribute in attributes {
+                                for attribute in replay_attributes {
                                     let bytes = self.bind(&attribute.value)?;
                                     let mut value = [0u64; 8];
                                     std::ptr::copy_nonoverlapping(
@@ -3673,6 +3674,19 @@ const CU_LAUNCH_ATTRIBUTE_CLUSTER_SCHEDULING_POLICY_PREFERENCE: i32 = 5;
 const CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION: i32 = 11;
 const CU_LAUNCH_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT: i32 = 14;
 
+// A fresh node already has no preferred cluster dimensions. Some drivers record
+// that default as 64 zero bytes, while others reject setting attribute 11.
+// A relocation can replace zero bytes when the loader binds the attribute.
+fn kernel_attributes_for_replay(
+    attributes: &[format::Attribute],
+) -> impl Iterator<Item = &format::Attribute> {
+    attributes.iter().filter(|a| {
+        a.id != CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION
+            || !a.value.relocations.is_empty()
+            || a.value.data != [0; 64]
+    })
+}
+
 /// Subset of accepted kernel-node launch attributes (`format.rs`) that can influence occupancy
 /// queries (`cuOccupancyMaxPotentialClusterSize` and `cuOccupancyMaxActiveClusters`).
 fn is_occupancy_relevant_launch_attribute(id: i32) -> bool {
@@ -4093,7 +4107,7 @@ fn apply_count_split_kernel_node_attributes(
         check_status(status)?;
     }
 
-    // 4. Validate divisibility against the final grid and always install recorded
+    // 4. Validate divisibility against the final grid and install explicit
     // CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION (11) after regular cluster dimensions so
     // CUDA validates `__launch_bounds__` (`maxBlocksPerCluster`). Per CUDA 13.0 `cuda.h`,
     // attribute 11 is a best-effort substitute preference (the device falls back to regular
@@ -5614,6 +5628,40 @@ mod peer_usage_tests {
         fn validate(&self, _core: &Core) -> Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn replay_omits_only_the_literal_default_preferred_cluster_dimension() {
+        let attribute = |id| format::Attribute {
+            id,
+            value: Blob {
+                data: vec![0; 64],
+                relocations: vec![],
+            },
+        };
+        let attributes = [1, 2, 4, 5, 8, 9, 10, 11, 14].map(attribute);
+        assert_eq!(
+            kernel_attributes_for_replay(&attributes)
+                .map(|a| a.id)
+                .collect::<Vec<_>>(),
+            [1, 2, 4, 5, 8, 9, 10, 14]
+        );
+
+        let mut preferred = [attribute(CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION)];
+        for byte in 0..64 {
+            preferred[0].value.data[byte] = 1;
+            assert_eq!(kernel_attributes_for_replay(&preferred).count(), 1);
+            preferred[0].value.data[byte] = 0;
+        }
+        preferred[0].value.relocations.push(Relocation {
+            offset: 0,
+            target: Reference {
+                allocation: "buf".into(),
+                offset: 0,
+            },
+            kind: RelocationKind::Pointer,
+        });
+        assert_eq!(kernel_attributes_for_replay(&preferred).count(), 1);
     }
 
     #[test]
