@@ -114,7 +114,7 @@ specified in [manifest.md](manifest.md)) runs on one native OS thread;
 the optional Python qualification binding releases the GIL around native calls:
 
 ```text
-GraphExecutor(owner, manifest, *, peer_fds=None)
+GraphExecutor(owner, manifest, *, peer_fds=None, contract_json=None)
 executor.submit(graph_index, [(buffer_name, byte_offset, bytes), ...],
                 grammar_constrained=False) -> fence | None
 executor.poll() -> ExecutionCompletion | None

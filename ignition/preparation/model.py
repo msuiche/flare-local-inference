@@ -192,8 +192,19 @@ class PreparedModel(PreparedExecution):
                 self._consumed = True
             return server
 
-    def serve_rank(self, socket, *, rank, world):
-        super().serve_rank(socket, rank=rank, world=world)
+    def _contract_json(self) -> str | None:
+        contract = self.server_config.get("model_contract")
+        return None if contract is None else json.dumps(contract)
+
+    def start_executor(self, *, peers=None, contract_json=None):
+        if contract_json is None:
+            contract_json = self._contract_json()
+        return super().start_executor(peers=peers, contract_json=contract_json)
+
+    def serve_rank(self, socket, *, rank, world, contract_json=None):
+        if contract_json is None:
+            contract_json = self._contract_json()
+        super().serve_rank(socket, rank=rank, world=world, contract_json=contract_json)
         self._rank_drained = True
 
     def close(self):

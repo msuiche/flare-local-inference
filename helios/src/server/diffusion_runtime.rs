@@ -1104,6 +1104,12 @@ pub(super) fn apply_diffusion_completion(
     now_ns: u64,
 ) -> Result<()> {
     let timing = completion.timing;
+    if completion.records.iter().any(|record| record.reserved != 0) {
+        return Err(Error::execution(
+            ExecutionError::Completion,
+            "non-audio diffusion completion record reserved field must be zero",
+        ));
+    }
     scheduler.advance_to(now_ns)?;
     let events = scheduler.complete_diffusion(completion.fence, &completion.records, timing)?;
     metrics.replay_completed(now_ns, timing, 0);
@@ -3578,7 +3584,7 @@ pub(crate) mod tests {
             offload: None,
             collectives: None,
             async_transfers: None,
-            peer_copy_graphs: Vec::new(), video_outputs: Vec::new(),
+            peer_copy_graphs: Vec::new(), video_outputs: Vec::new(), audio_output_graphs: Vec::new(),
         };
 
         let iteration_bounds = IterationBounds {
@@ -3615,9 +3621,11 @@ pub(crate) mod tests {
                     message_end_markers: Vec::new(),
                     prefix_boundary: None,
                     image_tokens: None,
+                speech: None,
                 },
                 core_parameters: core_params,
                 iteration_bounds: Some(iteration_bounds),
+            audio_input: Default::default(),
             },
             identity: [0x42; 32],
             model_id: "org/test-diffusion".into(),

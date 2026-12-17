@@ -345,6 +345,9 @@ impl LoadOptions {
                     GraphKind::ScoredPrefill | GraphKind::Vision => {
                         graph.batch_capacity == 1 && graph.token_capacity > 0
                     }
+                    GraphKind::AudioEncode => {
+                        graph.batch_capacity == 1 && graph.token_capacity == 1
+                    }
                     GraphKind::Speculative => (1..=REQUEST_LANES as u64).contains(&graph.batch_capacity) && (1..=crate::execution::resolve_completion_token_capacity(execution.completion_token_capacity) as u64).contains(&graph.token_capacity),
                     GraphKind::DiffusionEncode
                     | GraphKind::DiffusionDenoise

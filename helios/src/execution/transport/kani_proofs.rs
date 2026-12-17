@@ -161,3 +161,24 @@ fn completion_copy_mask_boundary_matches_signed_mask_domain() {
         "64 offered drafts with all provenance bits set"
     );
 }
+
+#[kani::proof]
+fn audio_output_samples_validation_is_safe_and_sound() {
+    let max_samples: usize = kani::any();
+    kani::assume(max_samples <= 1_048_576);
+    let reserved: i64 = kani::any();
+    let record = CompletionRecord {
+        reserved,
+        ..Default::default()
+    };
+    match record.validate_audio_output_samples(max_samples) {
+        Ok(count) => {
+            assert!(reserved >= 0);
+            assert_eq!(count as i64, reserved);
+            assert!(count <= max_samples);
+        }
+        Err(_) => {
+            assert!(reserved < 0 || (reserved as u64) > (max_samples as u64));
+        }
+    }
+}

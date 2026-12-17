@@ -317,7 +317,10 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   keeping the canonical ID accepted and exposed as `root`. `--host` accepts
   numeric IPv4 or unbracketed IPv6 (`::1`). `--video-dir PATH` sets the
   directory storing `/v1/videos` job records and completed MP4 files (default:
-  `[paths].video_dir`, else `~/.cache/flare/videos`). Non-loopback listeners
+  `[paths].video_dir`, else `~/.cache/flare/videos`). `--audio-voices-dir PATH`
+  sets the directory storing `/v1/audio/voices` uploaded reference metadata and
+  WAV files (default: `[paths].audio_voices_dir`, else
+  `~/.cache/flare/voices`). Non-loopback listeners
   advertise `_ai-gateway._tcp.local.` unless `--no-advertise` or `[server]
   advertise = false` ([mDNS advertisement](api.md#mdns-advertisement)).
 - **Idle sleep and wake-on-request.** `--sleep-on-idle DURATION|off`
@@ -521,13 +524,14 @@ below; additional optional keys are accepted when added manually:
 | `[memory]` | `reserve` | `pool_vram`, `pool_ram` (`0`, `12G`, `-8G`, `0.25`), `kv_cache_extend` (`off`, `auto`, `ram`, `512k`, `2M`) |
 | `[prefix_cache]` | *(omitted)* | `memory`, `background_batch_bytes` (`1M..=16M`), `disk_limit`, `drain_on_shutdown`, `max_age`, `compression` (`deny_unknown_fields` in native Flare) |
 | `[models.<name>]` | *(omitted)* | `max_concurrency` |
-| `[paths]` | `hub_cache`, `kernel_cache`, `core_cache`, `export_staging`, `cuda` | `prefix_cache`, `video_dir` (and alias `package_cache` only when `core_cache` is absent) |
+| `[paths]` | `hub_cache`, `kernel_cache`, `core_cache`, `export_staging`, `cuda` | `prefix_cache`, `video_dir`, `audio_voices_dir` (and alias `package_cache` only when `core_cache` is absent) |
 | `[roce]` | *(omitted)* | `devices` (at most 4 RDMA device names; absent: every eligible device), `traffic_class` (`0..=255`, DSCP << 2 \| ECN; absent: 0) (`deny_unknown_fields` in native Flare) |
 
 Ignition enforces this static schema strictly and rejects unknown sections or
 keys. Native Flare reads `[server]`, `[memory]`, `[defaults] max_concurrency`,
 `[models.<name>] max_concurrency`, `[prefix_cache]`, `[paths]`
-(`prefix_cache`, `core_cache`, `video_dir`, read-only `hub_cache`), and
+(`prefix_cache`, `core_cache`, `video_dir`, `audio_voices_dir`, read-only
+`hub_cache`), and
 `[roce]`, ignoring unused keys everywhere except `[prefix_cache]` and `[roce]`,
 which enforce
 `deny_unknown_fields`. `[roce]` applies to multi-host serving ranks, core

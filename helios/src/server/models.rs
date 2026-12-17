@@ -250,6 +250,8 @@ impl ModelCatalog {
             "image_generation"
         } else if produces_video {
             "video_generation"
+        } else if capabilities.serves_audio_speech() {
+            "audio_speech"
         } else {
             "chat"
         };
@@ -270,6 +272,10 @@ impl ModelCatalog {
         }
         if produces_video {
             supported_endpoints.push("/v1/videos");
+        }
+        if capabilities.serves_audio_speech() {
+            supported_endpoints.push("/v1/audio/speech");
+            supported_endpoints.push("/v1/audio/voices");
         }
         let mut info_fields = serde_json::Map::new();
         info_fields.insert("mode".into(), json!(mode));
@@ -329,6 +335,9 @@ impl ModelCatalog {
         }
         if produces_video {
             ollama_capabilities.push("video_generation");
+        }
+        if capabilities.serves_audio_speech() {
+            ollama_capabilities.push("audio_speech");
         }
         let details = json!({
             "parent_model": "",
@@ -919,6 +928,8 @@ mod tests {
             image_editing: true,
             preview_images: false,
             image_outputs: vec![],
+            audio_outputs: vec![],
+            speech: None,
             video_outputs: vec![crate::model::VideoOutputVariant {
                 graph_name: "decode_720p".into(),
                 graph_index: 2,

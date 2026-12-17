@@ -274,3 +274,39 @@ def test_start_server_records_live_ownership_before_tempdir_cleanup_error(monkey
     model.close()
     assert created[0].closed is True
     assert model.closed is True
+
+
+def test_prepared_model_serve_rank_and_start_executor_forward_contract_json(monkeypatch):
+    contract = {"graphs": [{"graph": "decode", "outputs": [{"buffer": "audio_pcm"}]}]}
+    seen = {}
+
+    def fake_serve_rank(owner, manifest, socket_fd, rank, world, **kwargs):
+        seen["serve_rank"] = (owner, manifest, socket_fd, rank, world, kwargs)
+
+    class FakeExecutor:
+        def __init__(self, owner, manifest, **kwargs):
+            seen["executor"] = (owner, manifest, kwargs)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "flare_heliopause",
+        SimpleNamespace(
+            serve_tensor_parallel_rank=fake_serve_rank,
+            GraphExecutor=FakeExecutor,
+        ),
+    )
+
+    peer_model = _stub_model(monkeypatch, {"model_contract": contract})
+    peer_model.serve_rank(SimpleNamespace(fileno=lambda: 7), rank=1, world=2)
+    assert seen["serve_rank"][2:5] == (7, 1, 2)
+    assert json.loads(seen["serve_rank"][5]["contract_json"]) == contract
+    peer_model.close()
+
+    exec_model = _stub_model(monkeypatch, {"model_contract": contract})
+    exec_model.start_executor()
+    assert json.loads(seen["executor"][2]["contract_json"]) == contract
+
+    no_contract_model = _stub_model(monkeypatch, {})
+    no_contract_model.serve_rank(SimpleNamespace(fileno=lambda: 9), rank=1, world=2)
+    assert seen["serve_rank"][5] == {}
+    no_contract_model.close()

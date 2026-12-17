@@ -244,6 +244,7 @@ pub enum RequestPhase {
     Inbound,
     Restore,
     Vision,
+    AudioEncode,
     Prefill,
     Resume,
     Decode,
@@ -288,6 +289,8 @@ struct ConditionedWindow {
 
 pub struct LiveRequest {
     pub image_slot: Option<usize>,
+    pub audio_slot: Option<usize>,
+    audio_encode_pending: bool,
     conditioned_features: Option<Vec<std::ops::Range<usize>>>,
     conditioned_inputs_ready: bool,
     conditioned_windows: VecDeque<ConditionedWindow>,
@@ -436,6 +439,8 @@ impl LiveRequest {
     fn prompt_phase(&self) -> RequestPhase {
         if !self.vision_patches.is_empty() {
             RequestPhase::Vision
+        } else if self.audio_encode_pending {
+            RequestPhase::AudioEncode
         } else if self.consumed_tokens == self.prompt_tokens as u64 {
             RequestPhase::Resume
         } else {
@@ -754,6 +759,7 @@ pub struct GeneratedToken {
 
 struct RetiredRequest {
     image_slot: Option<usize>,
+    audio_slot: Option<usize>,
     pages: Vec<PageId>,
     snapshots: [Option<SnapshotId>; 5],
     slot: usize,
@@ -859,6 +865,7 @@ pub struct RequestScheduler {
     /// on every `free_pages` mutation so `stats()` and `free_device_page_count()` stay O(1).
     free_device_pages: usize,
     free_image_slots: BTreeSet<usize>,
+    free_audio_slots: BTreeSet<usize>,
     free_snapshots: BTreeSet<SnapshotId>,
     snapshot_pages: Vec<std::ops::Range<u32>>,
     page_snapshot_refs: Vec<u32>,
@@ -966,6 +973,7 @@ impl RequestScheduler {
             plan_owner: Arc::new(()),
             limits,
             free_image_slots: (0..capabilities.vision.feature_slots).collect(),
+            free_audio_slots: BTreeSet::new(),
             capabilities,
             identity,
             cache,
@@ -2424,6 +2432,18 @@ impl RequestScheduler {
     pub fn has_available_image_slot(&self) -> bool {
         !self.free_image_slots.is_empty()
     }
+
+    pub fn set_audio_input_slots(&mut self, slots: usize) {
+        self.free_audio_slots = (0..slots).collect();
+    }
+
+    pub fn has_available_audio_slot(&self) -> bool {
+        !self.free_audio_slots.is_empty()
+    }
+
+    pub fn free_audio_slot_count(&self) -> usize {
+        self.free_audio_slots.len()
+    }
     pub fn request(&self, handle: RequestHandle) -> Result<&LiveRequest> {
         self.slots
             .get(handle.slot as usize)
@@ -2996,6 +3016,8 @@ impl RequestScheduler {
         self.slots[slot].generation = generation;
         self.slots[slot].request = Some(LiveRequest {
             image_slot: None,
+            audio_slot: None,
+            audio_encode_pending: false,
             conditioned_features: None,
             conditioned_inputs_ready: true,
             conditioned_windows: VecDeque::new(),
@@ -3673,6 +3695,26 @@ impl RequestScheduler {
         Ok(())
     }
 
+    pub fn assign_audio_input(&mut self, handle: RequestHandle) -> Result<usize> {
+        let request = self.request_mut(handle)?;
+        if request.last_use != Fence(0)
+            || request.audio_encode_pending
+            || request.audio_slot.is_some()
+        {
+            return Err("audio reference must be assigned once before request initialization".into());
+        }
+        let slot = self.free_audio_slots.pop_first().ok_or_else(|| {
+            crate::Error::admission(
+                crate::AdmissionError::Capacity,
+                "audio feature slots are occupied or awaiting GPU retirement",
+            )
+        })?;
+        let request = self.request_mut(handle)?;
+        request.audio_slot = Some(slot);
+        request.audio_encode_pending = true;
+        Ok(slot)
+    }
+
     /// Rebalance a full-chunk solo non-terminal `Prefill` plan when it would strand a tiny
     /// `< 4096`-token final tail (e.g. 128K `131072 = 6*18432 + 20480` splitting `20480` into
     /// `12288 + 8192` instead of `18432 + 2048`).
@@ -4331,6 +4373,7 @@ impl RequestScheduler {
                     | GraphKind::Restore
                     | GraphKind::Snapshot
                     | GraphKind::Vision
+                    | GraphKind::AudioEncode
             ) {
                 let record = &records[lane.request.slot as usize];
                 if !(1..=3).contains(&record.status)
@@ -4452,6 +4495,7 @@ impl RequestScheduler {
                     | GraphKind::Restore
                     | GraphKind::Snapshot
                     | GraphKind::Vision
+                    | GraphKind::AudioEncode
             ) {
                 let Ok(request) = self.request_mut(lane.request) else {
                     continue;
@@ -4480,6 +4524,9 @@ impl RequestScheduler {
                 } else {
                     if kind == GraphKind::Vision {
                         request.vision_patches.pop_front();
+                    }
+                    if kind == GraphKind::AudioEncode {
+                        request.audio_encode_pending = false;
                     }
                     if kind == GraphKind::Restore && request.window_restore {
                         request.window_restore = false;
@@ -4840,6 +4887,9 @@ impl RequestScheduler {
                 if let Some(slot) = retired.image_slot {
                     self.free_image_slots.insert(slot);
                 }
+                if let Some(slot) = retired.audio_slot {
+                    self.free_audio_slots.insert(slot);
+                }
                 self.extend_free_pages(retired.pages);
                 for snapshot in retired.snapshots.into_iter().flatten() {
                     self.release_snapshot(snapshot);
@@ -5129,6 +5179,7 @@ impl RequestScheduler {
         request.private_pages.extend(request.reserved_pages);
         self.retired.push(RetiredRequest {
             image_slot: request.image_slot,
+            audio_slot: request.audio_slot,
             pages: request.private_pages,
             snapshots: [
                 snapshot,

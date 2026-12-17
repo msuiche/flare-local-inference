@@ -149,7 +149,7 @@ pub(crate) fn preload_frontend(server_config: &Value) -> Result<PreloadedFronten
         object,
         &frontend_settings,
         &contract.frontend,
-        !contract.is_diffusion_only(),
+        contract.has_text_output(),
     )?;
     Ok(PreloadedFrontend {
         key: frontend_cache_key(object),
@@ -397,7 +397,7 @@ impl Bootstrap {
                 object,
                 &frontend_settings,
                 &model.contract.frontend,
-                !model.contract.is_diffusion_only(),
+                model.contract.has_text_output(),
             )?,
         };
         if frontend_settings
@@ -609,6 +609,9 @@ impl Bootstrap {
             context_hint: optional_text("context_hint")?,
             capacity_hint: optional_text("capacity_hint")?,
             video_dir: Some(optional_text("video_dir")?)
+                .filter(|dir| !dir.is_empty())
+                .map(std::path::PathBuf::from),
+            audio_voices_dir: Some(optional_text("audio_voices_dir")?)
                 .filter(|dir| !dir.is_empty())
                 .map(std::path::PathBuf::from),
             bind: object

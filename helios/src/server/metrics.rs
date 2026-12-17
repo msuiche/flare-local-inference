@@ -299,7 +299,7 @@ pub(super) struct Metrics {
     replay_readiness_wait_ns: AtomicU64,
     grammar_readiness_wait_ns: AtomicU64,
     replay_readiness_samples: AtomicU64,
-    launches: [AtomicU64; 12],
+    launches: [AtomicU64; 13],
     sampling_launches: [AtomicU64; 5],
     speculative: Vec<Vec<RoundMetrics>>,
     draft_sources: Vec<[AtomicU64; 2]>,
@@ -577,6 +577,7 @@ impl Metrics {
             GraphKind::DiffusionEncode => 9,
             GraphKind::DiffusionDenoise => 10,
             GraphKind::DiffusionDecode => 11,
+            GraphKind::AudioEncode => 12,
         };
         self.launches[index].fetch_add(1, Ordering::Relaxed);
         let sampling_index = match kind {
@@ -1525,6 +1526,7 @@ impl Metrics {
             "diffusion_encode",
             "diffusion_denoise",
             "diffusion_decode",
+            "audio_encode",
         ]
         .into_iter()
         .zip(&self.launches)
@@ -2507,7 +2509,7 @@ mod tests {
             text.lines()
                 .filter(|line| line.starts_with("flare_graph_launches_total{"))
                 .count(),
-            12
+            13
         );
         assert!(text.contains("flare_http_requests_total{api=\"images_generations\"} 0\n"));
         assert!(text.contains("flare_http_requests_total{api=\"images_edits\"} 0\n"));
@@ -2516,6 +2518,7 @@ mod tests {
         assert!(text.contains("flare_graph_launches_total{kind=\"diffusion_encode\"} 0\n"));
         assert!(text.contains("flare_graph_launches_total{kind=\"diffusion_denoise\"} 0\n"));
         assert!(text.contains("flare_graph_launches_total{kind=\"diffusion_decode\"} 0\n"));
+        assert!(text.contains("flare_graph_launches_total{kind=\"audio_encode\"} 0\n"));
     }
     #[test]
     fn persistent_worker_prometheus_metrics_render_only_when_present() {

@@ -1346,6 +1346,7 @@ impl RequestScheduler {
             RequestPhase::Initialize => GraphKind::Init,
             RequestPhase::Restore => GraphKind::Restore,
             RequestPhase::Vision => GraphKind::Vision,
+            RequestPhase::AudioEncode => GraphKind::AudioEncode,
             RequestPhase::Prefill => request.prefill_kind(),
             RequestPhase::Resume => GraphKind::Resume,
             RequestPhase::Decode if self.speculative_widths.is_empty() => GraphKind::Decode,
@@ -2202,11 +2203,14 @@ impl RequestScheduler {
         work * duration_ns as f64 / duration_ns.saturating_add(following) as f64
     }
 
-    fn following_kind(&self, r: &LiveRequest, kind: GraphKind) -> Option<GraphKind> {
+    pub(super) fn following_kind(&self, r: &LiveRequest, kind: GraphKind) -> Option<GraphKind> {
         let phase = match kind {
             GraphKind::Snapshot => r.boundary_capture?.resume,
-            GraphKind::Init | GraphKind::Restore | GraphKind::Vision => {
+            GraphKind::Init | GraphKind::Restore | GraphKind::Vision | GraphKind::AudioEncode => {
                 if r.vision_patches.len() > usize::from(kind == GraphKind::Vision) {
+                    return None;
+                }
+                if r.audio_encode_pending && kind != GraphKind::AudioEncode {
                     return None;
                 }
                 if r.consumed_tokens == r.prompt_tokens as u64 {
@@ -2240,7 +2244,11 @@ impl RequestScheduler {
     ) -> Option<(u64, ValueRate)> {
         if !matches!(
             kind,
-            GraphKind::Init | GraphKind::Restore | GraphKind::Snapshot | GraphKind::Vision
+            GraphKind::Init
+                | GraphKind::Restore
+                | GraphKind::Snapshot
+                | GraphKind::Vision
+                | GraphKind::AudioEncode
         ) {
             return None;
         }
@@ -3036,9 +3044,11 @@ impl RequestScheduler {
         });
     }
 
-    fn is_text_only_prefill_request(r: &LiveRequest) -> bool {
+    pub(super) fn is_text_only_prefill_request(r: &LiveRequest) -> bool {
         !r.prompt_logprobs
             && r.image_slot.is_none()
+            && r.audio_slot.is_none()
+            && !r.audio_encode_pending
             && r.vision_patches.is_empty()
             && r.conditioned_windows.is_empty()
     }
@@ -3704,6 +3714,7 @@ impl RequestScheduler {
             GraphKind::TerminalPrefill,
             GraphKind::ScoredPrefill,
             GraphKind::Vision,
+            GraphKind::AudioEncode,
             GraphKind::Init,
             GraphKind::Restore,
             GraphKind::Snapshot,
@@ -3730,6 +3741,10 @@ impl RequestScheduler {
                         output, kind, 1, capacity, mask, values, age_price, discovery, curves,
                     );
                 }
+            } else if kind == GraphKind::AudioEncode {
+                self.add_candidate(
+                    output, kind, 1, 1, mask, values, age_price, discovery, curves,
+                );
             } else if kind == GraphKind::Speculative {
                 for &(batch, ref widths) in &self.speculative_catalog {
                     for &capacity in widths {
@@ -4272,7 +4287,7 @@ impl RequestScheduler {
 
     /// Rounds that advance `r` itself: its prompt alone or as the mixed prompt row, or its
     /// lifecycle step batched with peers in the same phase.
-    fn ttft_candidates(
+    pub(super) fn ttft_candidates(
         &self,
         output: &mut Vec<Candidate>,
         r: &LiveRequest,
@@ -4330,6 +4345,8 @@ impl RequestScheduler {
             for &capacity in &self.capabilities.vision.patch_capacities {
                 self.add_candidate(output, kind, 1, capacity, 1 << slot, values, age_price, discovery, curves);
             }
+        } else if kind == GraphKind::AudioEncode {
+            self.add_candidate(output, kind, 1, 1, 1 << slot, values, age_price, discovery, curves);
         } else {
             let mask = self
                 .slots
@@ -4849,6 +4866,11 @@ impl RequestScheduler {
                     &mut prefill_plans, &mut cover_cache,
                 );
             }
+        } else if kind == GraphKind::AudioEncode {
+            let mut curves = CurveCache::new(false);
+            self.add_candidate(
+                &mut candidates, kind, 1, 1, mask, &values, age_price, discovery, &mut curves,
+            );
         } else {
             let mut curves = CurveCache::new(false);
             for &batch in self.costs.batches(kind) {
@@ -4879,6 +4901,7 @@ pub(super) fn awaiting_first_token(request: &LiveRequest) -> bool {
             RequestPhase::Initialize
                 | RequestPhase::Restore
                 | RequestPhase::Vision
+                | RequestPhase::AudioEncode
                 | RequestPhase::Prefill
                 | RequestPhase::Resume
                 | RequestPhase::Snapshot

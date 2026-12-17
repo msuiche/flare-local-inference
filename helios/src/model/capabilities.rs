@@ -70,6 +70,32 @@ pub struct VideoOutputVariant {
     pub audio: Option<AudioOutputSpec>,
 }
 
+/// Standalone audio output variant derived from a graph's `AUDIO_PCM_F32` output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioOutputVariant {
+    pub graph_name: String,
+    pub graph_index: usize,
+    pub buffer: String,
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub max_samples_per_step: usize,
+    pub streaming: bool,
+    pub default_variant: bool,
+}
+
+/// Structural speech generation capabilities derived from `FrontendContract.speech` and `AudioInputCapabilities`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpeechCapabilities {
+    pub languages: Vec<String>,
+    pub default_language: String,
+    pub supports_instructions: bool,
+    pub voice_cloning: bool,
+    pub audio_input_sample_rate: u32,
+    pub audio_input_channels: u8,
+    pub audio_input_max_samples: usize,
+    pub supports_ref_text: bool,
+}
+
 /// Structural input/output modalities and variant geometry derived from a loaded core.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CoreCapabilities {
@@ -81,6 +107,8 @@ pub struct CoreCapabilities {
     pub preview_images: bool,
     pub image_outputs: Vec<ImageOutputVariant>,
     pub video_outputs: Vec<VideoOutputVariant>,
+    pub audio_outputs: Vec<AudioOutputVariant>,
+    pub speech: Option<SpeechCapabilities>,
     pub iteration_bounds: Option<IterationBounds>,
 }
 
@@ -93,6 +121,7 @@ impl CoreCapabilities {
         let legacy_implicit_outputs = contract.graphs.iter().all(|graph| graph.outputs.is_empty());
         let mut has_text_input = false;
         let mut has_image_input = contract.vision.enabled();
+        let has_audio_input = contract.audio_input.enabled();
         let mut has_text_output = false;
         let mut has_image_output = false;
         let mut has_video_output = false;
@@ -100,13 +129,22 @@ impl CoreCapabilities {
         let mut logprobs = false;
         let mut prompt_logprobs = false;
         let mut diffusion_encode_binds_image = false;
+        let mut prefill_binds_audio_feature_slot = false;
         let mut preview_images = false;
         let mut image_outputs = Vec::new();
         let mut video_outputs = Vec::new();
+        let mut audio_outputs = Vec::new();
 
         for (graph_index, descriptor) in manifest.graphs.iter().enumerate() {
             let semantics = contract.graph(&descriptor.name)?;
             let is_diffusion_encode = semantics.kind == GraphOperation::DiffusionEncode;
+            let is_prefill_or_mixed = matches!(
+                semantics.kind,
+                GraphOperation::Prefill
+                    | GraphOperation::TerminalPrefill
+                    | GraphOperation::ScoredPrefill
+                    | GraphOperation::Mixed
+            );
             for input in &semantics.inputs {
                 match input.source {
                     ValueSource::PromptToken | ValueSource::PromptAndPendingToken => {
@@ -121,6 +159,9 @@ impl CoreCapabilities {
                     ValueSource::ImageFeatureSlot if is_diffusion_encode => {
                         diffusion_encode_binds_image = true;
                     }
+                    ValueSource::AudioFeatureSlot if is_prefill_or_mixed => {
+                        prefill_binds_audio_feature_slot = true;
+                    }
                     _ => {}
                 }
             }
@@ -129,7 +170,7 @@ impl CoreCapabilities {
                 has_text_output = true;
             }
             let mut graph_video_idx: Option<usize> = None;
-            let mut graph_audio: Option<AudioOutputSpec> = None;
+            let mut graph_audio: Option<(AudioOutputSpec, bool)> = None;
             for output in &semantics.outputs {
                 match output.kind {
                     OutputKind::TextTokens => {
@@ -237,41 +278,58 @@ impl CoreCapabilities {
                             .kind
                             .audio_geometry(&buffer.shape)
                             .ok_or("invalid AUDIO_PCM_F32 output buffer shape")?;
-                        graph_audio = Some(AudioOutputSpec {
-                            buffer: output.buffer.clone(),
-                            channels,
-                            samples_per_channel,
-                            sample_rate: output.rate_hz,
-                        });
+                        graph_audio = Some((
+                            AudioOutputSpec {
+                                buffer: output.buffer.clone(),
+                                channels,
+                                samples_per_channel,
+                                sample_rate: output.rate_hz,
+                            },
+                            output.default_variant,
+                        ));
                     }
                 }
             }
-            if let (Some(v_idx), Some(audio)) = (graph_video_idx, graph_audio) {
+            if let Some((audio, default_variant)) = graph_audio {
                 if audio.channels == 0 || audio.channels > 8 || audio.samples_per_channel < 16 {
                     return Err(
-                        "co-emitted AUDIO_PCM_F32 requires 1..=8 channels and at least 16 samples"
+                        "AUDIO_PCM_F32 requires 1..=8 channels and at least 16 samples"
                             .into(),
                     );
                 }
-                let video = &video_outputs[v_idx];
-                // Loose duration bound (0.25x video duration minimum, 4x plus 0.5 s upper slack
-                // for latent-hop padding) catches mismatched sample rates or frame counts early
-                // at load time.
-                let video_samples_num = u128::from(video.frames) * u128::from(audio.sample_rate);
-                let audio_samples_scaled =
-                    (audio.samples_per_channel as u128) * u128::from(video.fps);
-                let half_sec_scaled = u128::from(audio.sample_rate) * u128::from(video.fps) / 2;
-                let min_scaled = (video_samples_num / 4).max(1);
-                let max_scaled = video_samples_num
-                    .saturating_mul(4)
-                    .saturating_add(half_sec_scaled);
-                if audio_samples_scaled < min_scaled || audio_samples_scaled > max_scaled {
-                    return Err(
-                        "co-emitted AUDIO_PCM_F32 duration is incompatible with VIDEO_NV12_U8 clip duration"
-                            .into(),
-                    );
+                if let Some(v_idx) = graph_video_idx {
+                    let video = &video_outputs[v_idx];
+                    // Loose duration bound (0.25x video duration minimum, 4x plus 0.5 s upper slack
+                    // for latent-hop padding) catches mismatched sample rates or frame counts early
+                    // at load time.
+                    let video_samples_num = u128::from(video.frames) * u128::from(audio.sample_rate);
+                    let audio_samples_scaled =
+                        (audio.samples_per_channel as u128) * u128::from(video.fps);
+                    let half_sec_scaled = u128::from(audio.sample_rate) * u128::from(video.fps) / 2;
+                    let min_scaled = (video_samples_num / 4).max(1);
+                    let max_scaled = video_samples_num
+                        .saturating_mul(4)
+                        .saturating_add(half_sec_scaled);
+                    if audio_samples_scaled < min_scaled || audio_samples_scaled > max_scaled {
+                        return Err(
+                            "co-emitted AUDIO_PCM_F32 duration is incompatible with VIDEO_NV12_U8 clip duration"
+                                .into(),
+                        );
+                    }
+                    video_outputs[v_idx].audio = Some(audio);
+                } else {
+                    audio_outputs.push(AudioOutputVariant {
+                        graph_name: descriptor.name.clone(),
+                        graph_index,
+                        buffer: audio.buffer,
+                        sample_rate: audio.sample_rate,
+                        channels: audio.channels,
+                        max_samples_per_step: audio.samples_per_channel,
+                        streaming: semantics.has_standalone_ar_audio_output()
+                            && semantics.kind.is_text_forward(),
+                        default_variant,
+                    });
                 }
-                video_outputs[v_idx].audio = Some(audio);
             }
         }
         if legacy_implicit_outputs {
@@ -285,6 +343,9 @@ impl CoreCapabilities {
         }
         if has_image_input {
             input_modalities.push(Modality::Image);
+        }
+        if has_audio_input {
+            input_modalities.push(Modality::Audio);
         }
 
         let mut output_modalities = Vec::new();
@@ -302,6 +363,22 @@ impl CoreCapabilities {
         }
 
         let image_editing = contract.vision.enabled() && diffusion_encode_binds_image;
+        let voice_cloning = contract.audio_input.enabled() && prefill_binds_audio_feature_slot;
+        let speech = if !audio_outputs.is_empty() || contract.frontend.speech.is_some() {
+            let sf = contract.frontend.speech.as_ref();
+            Some(SpeechCapabilities {
+                languages: sf.map(|s| s.languages.clone()).unwrap_or_default(),
+                default_language: sf.map(|s| s.default_language.clone()).unwrap_or_default(),
+                supports_instructions: sf.is_some_and(|s| s.supports_instructions),
+                voice_cloning,
+                audio_input_sample_rate: contract.audio_input.sample_rate,
+                audio_input_channels: contract.audio_input.channels,
+                audio_input_max_samples: contract.audio_input.max_samples,
+                supports_ref_text: contract.audio_input.supports_ref_text,
+            })
+        } else {
+            None
+        };
 
         Ok(Self {
             input_modalities,
@@ -312,6 +389,8 @@ impl CoreCapabilities {
             preview_images,
             image_outputs,
             video_outputs,
+            audio_outputs,
+            speech,
             iteration_bounds: contract.iteration_bounds,
         })
     }
@@ -327,6 +406,22 @@ impl CoreCapabilities {
     /// Whether this core exposes at least one servable NV12 video output variant (`/v1/videos`).
     pub fn serves_video(&self) -> bool {
         self.produces(Modality::Video) && !self.video_outputs.is_empty()
+    }
+
+    /// Whether this core exposes at least one streaming autoregressive audio output variant
+    /// (`/v1/audio/speech`, `/v1/audio/voices`).
+    pub fn serves_audio_speech(&self) -> bool {
+        self.produces(Modality::Audio) && self.default_streaming_audio_output().is_some()
+    }
+
+    /// Default streaming autoregressive `AUDIO_PCM_F32` output variant, if any.
+    pub fn default_streaming_audio_output(&self) -> Option<&AudioOutputVariant> {
+        let mut streaming = self.audio_outputs.iter().filter(|v| v.streaming);
+        let first = streaming.next()?;
+        if first.default_variant {
+            return Some(first);
+        }
+        streaming.find(|v| v.default_variant).or(Some(first))
     }
 
     /// Verify every `VIDEO_NV12_U8` variant has a unique
@@ -478,7 +573,7 @@ mod tests {
                     tuned_bindings: vec![],
                 },
             ],
-            peer_copy_graphs: vec![], video_outputs: Vec::new(),
+            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(),
             tuning_graphs: vec![],
             persistent_workers: vec![],
             cache: None,
@@ -553,6 +648,7 @@ mod tests {
                 message_end_markers: vec![],
                 prefix_boundary: None,
                 image_tokens: None,
+                speech: None,
             },
             core_parameters: vec![],
             iteration_bounds: Some(IterationBounds {
@@ -560,6 +656,7 @@ mod tests {
                 min_steps: 1,
                 max_steps: 16,
             }),
+            audio_input: Default::default(),
         };
         (contract, manifest)
     }

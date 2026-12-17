@@ -30,7 +30,7 @@ _SECTIONS = {
     "prefix_cache": {"memory": str, "disk_limit": str, "drain_on_shutdown": str, "max_age": str,
                      "compression": str, "background_batch_bytes": str},
     "paths": {"hub_cache": str, "kernel_cache": str, "core_cache": str, "export_staging": str,
-              "prefix_cache": str, "video_dir": str, "cuda": str},
+              "prefix_cache": str, "video_dir": str, "audio_voices_dir": str, "cuda": str},
     "roce": {"devices": list, "traffic_class": int},
 }
 # A host opens at most this many RoCE devices (`roce_fabric::MAX_DEVICES` in Helios).
@@ -61,6 +61,7 @@ _BUILT_IN = {
     "paths.export_staging": "",
     "paths.prefix_cache": "",
     "paths.video_dir": "~/.cache/flare/videos",
+    "paths.audio_voices_dir": "~/.cache/flare/voices",
     "paths.cuda": "",
     "roce.devices": (),
     "roce.traffic_class": 0,

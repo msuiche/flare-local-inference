@@ -82,6 +82,7 @@ pub enum GraphKind {
     DiffusionEncode,
     DiffusionDenoise,
     DiffusionDecode,
+    AudioEncode,
 }
 
 impl GraphKind {
@@ -158,6 +159,7 @@ impl TryFrom<&str> for GraphKind {
             "diffusion_encode" => Ok(Self::DiffusionEncode),
             "diffusion_denoise" => Ok(Self::DiffusionDenoise),
             "diffusion_decode" => Ok(Self::DiffusionDecode),
+            "audio_encode" => Ok(Self::AudioEncode),
             _ => Err(Error::execution(
                 ExecutionError::Manifest,
                 format!("unsupported graph kind {value:?}"),
@@ -614,6 +616,9 @@ pub struct ExecutionManifest {
     pub persistent_workers: Vec<PersistentWorkerDescriptor>,
     /// Device-resident `VIDEO_NV12_U8` outputs encoded directly on rank 0 via NVENC.
     pub video_outputs: Vec<VideoOutputBinding>,
+    /// Non-diffusion graph indices whose `output_bindings` include an `AUDIO_PCM_F32`
+    /// buffer and therefore encode per-step `output_samples` in `CompletionRecord` word 7.
+    pub audio_output_graphs: Vec<usize>,
 }
 
 /// Shared geometry check for Contract 3 packed multi-request prefill (`Prefill` / `TerminalPrefill`,
@@ -644,6 +649,36 @@ impl ExecutionManifest {
         self.video_outputs
             .iter()
             .any(|v| v.graph_index == graph_index && v.buffer_name == buffer_name)
+    }
+
+    /// Whether `graph_index` is a non-diffusion graph declaring a standalone `AUDIO_PCM_F32`
+    /// output (not co-emitted with `VIDEO_NV12_U8`) whose `CompletionRecord` word 7 carries
+    /// `output_samples`.
+    pub fn allows_audio_output_samples(&self, graph_index: usize) -> bool {
+        self.audio_output_graphs.contains(&graph_index)
+    }
+
+    /// Populate `audio_output_graphs` from non-diffusion graphs declaring a standalone
+    /// `AUDIO_PCM_F32` output in `contract` (excluding co-emitted `VIDEO_NV12_U8` graphs)
+    /// that is present in execution `output_bindings`.
+    pub fn bind_audio_outputs(&mut self, contract: &crate::model::PreparedContract) {
+        self.audio_output_graphs = self
+            .graphs
+            .iter()
+            .enumerate()
+            .filter_map(|(graph_index, descriptor)| {
+                if descriptor.kind.is_diffusion() || descriptor.output_bindings.is_empty() {
+                    return None;
+                }
+                let semantics = contract.graph(&descriptor.name).ok()?;
+                let audio = semantics.standalone_ar_audio_output()?;
+                descriptor
+                    .output_bindings
+                    .iter()
+                    .any(|binding| binding.buffer_name == audio.buffer)
+                    .then_some(graph_index)
+            })
+            .collect();
     }
 
     /// Populate `video_outputs` from `VIDEO_NV12_U8` output ports declared in `contract`.
@@ -1203,6 +1238,34 @@ impl ExecutionManifest {
         Ok(())
     }
 
+    fn validate_audio_output_graphs(&self) -> Result<()> {
+        let mut seen = HashSet::new();
+        for &graph_index in &self.audio_output_graphs {
+            let graph = self.graphs.get(graph_index).ok_or_else(|| {
+                Error::execution(
+                    ExecutionError::Manifest,
+                    format!("audio output references unknown graph index {graph_index}"),
+                )
+            })?;
+            if !seen.insert(graph_index) {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    format!("duplicate audio output graph {}", graph.name),
+                ));
+            }
+            if graph.kind.is_diffusion() || graph.output_bindings.is_empty() {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    format!(
+                        "audio output graph {} must be non-diffusion with at least one output binding",
+                        graph.name
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.completion_token_capacity == 0 || self.completion_token_capacity > u32::MAX as usize
             || self.completion_token_capacity.checked_add(COMPLETION_METADATA_FIELDS)
@@ -1493,6 +1556,7 @@ impl ExecutionManifest {
                                 && graph.token_capacity.is_multiple_of(64)))
                 }
                 GraphKind::Vision => graph.batch_capacity == 1 && graph.token_capacity > 0,
+                GraphKind::AudioEncode => graph.batch_capacity == 1 && graph.token_capacity == 1,
                 GraphKind::DiffusionEncode
                 | GraphKind::DiffusionDenoise
                 | GraphKind::DiffusionDecode => {
@@ -1594,6 +1658,7 @@ impl ExecutionManifest {
             ));
         }
         self.validate_video_outputs()?;
+        self.validate_audio_output_graphs()?;
         if self.max_output_readback_bytes(true)? > isize::MAX as usize {
             return Err(Error::execution(
                 ExecutionError::Manifest,

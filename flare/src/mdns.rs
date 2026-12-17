@@ -41,6 +41,8 @@ const TEXT_PROTOCOLS: [&str; 5] = [
 const IMAGE_PROTOCOL: &str = "images-generations";
 /// The profile's token for the video-generation route under `/v1`.
 const VIDEO_PROTOCOL: &str = "videos";
+/// The profile's token for the audio-speech route under `/v1`.
+const AUDIO_SPEECH_PROTOCOL: &str = "audio-speech";
 /// Longest wait for the mDNS thread to report its interfaces while registering.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 /// Longest time withdrawing an advertisement and stopping the mDNS thread takes in total, so an
@@ -76,6 +78,9 @@ pub fn protocols_for_capabilities(capabilities: &CoreCapabilities) -> Option<Str
     }
     if capabilities.serves_video() {
         tokens.push(VIDEO_PROTOCOL);
+    }
+    if capabilities.serves_audio_speech() {
+        tokens.push(AUDIO_SPEECH_PROTOCOL);
     }
     (!tokens.is_empty()).then(|| tokens.join(","))
 }
@@ -768,6 +773,8 @@ mod tests {
             preview_images: false,
             image_outputs: vec![],
             video_outputs: vec![],
+            audio_outputs: vec![],
+            speech: None,
             iteration_bounds: None,
         };
         assert_eq!(
@@ -1090,6 +1097,8 @@ mod tests {
             preview_images: false,
             image_outputs: Vec::new(),
             video_outputs: Vec::new(),
+            audio_outputs: Vec::new(),
+            speech: None,
             iteration_bounds: None,
         };
         assert_eq!(protocols_for_capabilities(&rgb_only), None);

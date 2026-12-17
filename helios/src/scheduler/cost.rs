@@ -915,6 +915,7 @@ fn kind_index(kind: GraphKind) -> Option<usize> {
         GraphKind::Mixed => Some(8),
         GraphKind::Resume => Some(9),
         GraphKind::Vision => Some(10),
+        GraphKind::AudioEncode => Some(11),
         GraphKind::DiffusionEncode
         | GraphKind::DiffusionDenoise
         | GraphKind::DiffusionDecode => None,
@@ -1036,7 +1037,7 @@ pub struct RetainedGraphCost {
 pub(super) struct ActionCosts {
     entries: Vec<(Key, Estimate)>,
     index: std::collections::HashMap<Key, usize>,
-    batches: [Vec<usize>; 11],
+    batches: [Vec<usize>; 12],
     /// Indices into `entries` for `GraphKind::Speculative`, grouped and sorted by `batch`
     /// so `mark_cold_siblings_stale` only scans peers in the same batch.
     spec_entries_by_batch: Vec<(usize, Vec<usize>)>,
@@ -1158,7 +1159,7 @@ impl ActionCosts {
             ));
         }
         let index = entries.iter().enumerate().map(|(index, (key, _))| (*key, index)).collect();
-        let mut batches: [Vec<usize>; 11] = Default::default();
+        let mut batches: [Vec<usize>; 12] = Default::default();
         for (key, _) in &entries {
             if let Some(slot) = kind_index(key.kind) {
                 batches[slot].push(key.batch);

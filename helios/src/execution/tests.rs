@@ -209,7 +209,7 @@ pub(super) fn manifest() -> ExecutionManifest {
         graphs: vec![graph],
         async_transfer_channels: 0,
         queued_upload_module: None,
-        peer_copy_graphs: vec![], video_outputs: Vec::new(),
+        peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(),
     }
 }
 
@@ -2048,4 +2048,272 @@ fn video_outputs_require_rank_zero_output_binding_and_bypass_host_readback_budge
         buf.nbytes *= 2;
     }
     assert!(tampered_batch.validate().is_err());
+}
+
+#[test]
+fn decode_records_scopes_nonzero_reserved_to_active_audio_lanes_and_validates_sample_bounds() {
+    let encode = |rows: &[CompletionRecord]| -> Vec<u8> {
+        rows.iter()
+            .flat_map(|row| row.fields())
+            .flat_map(i64::to_le_bytes)
+            .collect()
+    };
+    let make_row = |status: i64, reserved: i64| CompletionRecord {
+        generation: if status == 0 { 0 } else { 1 },
+        submission_sequence: if status == 0 { 0 } else { 9 },
+        consumed_tokens: if status == 0 { 0 } else { 4 },
+        generated_tokens: if status == 0 { 0 } else { 1 },
+        token_id: if matches!(status, 1 | 2) { 5 } else { -1 },
+        status,
+        error_code: if status == 3 { 2 } else { 0 },
+        reserved,
+        vector: Some(TokenVector {
+            emitted_count: if matches!(status, 1 | 2) { 1 } else { 0 },
+            offered_drafts: 0,
+            accepted_drafts: 0,
+            copy_offered_mask: 0,
+            model_reserved: -1,
+            draft_cache_consumed: -1,
+            verification_width: 1,
+            tokens: {
+                let mut t = vec![-1; 16];
+                if matches!(status, 1 | 2) {
+                    t[0] = 5;
+                }
+                t
+            },
+        }),
+    };
+
+    // Non-audio decode_records strictly requires reserved == 0 even on active status 1/2 lanes.
+    let active_nonzero = vec![make_row(1, 32), make_row(0, 0)];
+    assert!(
+        transport::decode_records(&encode(&active_nonzero), Fence(9), 2, VECTOR_RECORD_FIELDS)
+            .is_err()
+    );
+
+    // Audio-enabled decoding allows non-negative reserved on status 1 and 2, rejects negative,
+    // and still strictly requires reserved == 0 on inactive (0) and error (3) lanes.
+    let decoded = transport::decode_records_with_options(
+        &encode(&active_nonzero),
+        Fence(9),
+        2,
+        VECTOR_RECORD_FIELDS,
+        true,
+    )
+    .unwrap();
+    assert_eq!(decoded[0].reserved, 32);
+    assert_eq!(decoded[0].validate_audio_output_samples(64).unwrap(), 32);
+    assert!(
+        decoded[0].validate_audio_output_samples(31).is_err(),
+        "validate_audio_output_samples must enforce max_samples"
+    );
+
+    let finished_nonzero = vec![make_row(2, 16), make_row(0, 0)];
+    assert!(
+        transport::decode_records_with_options(
+            &encode(&finished_nonzero),
+            Fence(9),
+            2,
+            VECTOR_RECORD_FIELDS,
+            true,
+        )
+        .is_ok()
+    );
+
+    let negative = vec![make_row(1, -1), make_row(0, 0)];
+    assert!(
+        transport::decode_records_with_options(
+            &encode(&negative),
+            Fence(9),
+            2,
+            VECTOR_RECORD_FIELDS,
+            true,
+        )
+        .is_err()
+    );
+
+    let inactive_nonzero = vec![make_row(0, 1), make_row(0, 0)];
+    assert!(
+        transport::decode_records_with_options(
+            &encode(&inactive_nonzero),
+            Fence(9),
+            2,
+            VECTOR_RECORD_FIELDS,
+            true,
+        )
+        .is_err()
+    );
+
+    let error_nonzero = vec![make_row(3, 1), make_row(0, 0)];
+    assert!(
+        transport::decode_records_with_options(
+            &encode(&error_nonzero),
+            Fence(9),
+            2,
+            VECTOR_RECORD_FIELDS,
+            true,
+        )
+        .is_err()
+    );
+
+    // validate_audio_output_samples boundary checks.
+    assert_eq!(make_row(1, 0).validate_audio_output_samples(64).unwrap(), 0);
+    assert_eq!(make_row(1, 64).validate_audio_output_samples(64).unwrap(), 64);
+    assert!(make_row(1, 65).validate_audio_output_samples(64).is_err());
+    assert!(make_row(1, -1).validate_audio_output_samples(64).is_err());
+}
+
+#[test]
+fn bind_audio_outputs_scopes_allows_audio_output_samples_strictly_to_ar_audio_graphs() {
+    use crate::model::contract::{GraphContract, GraphOperation, OutputBinding, OutputKind};
+
+    let mut m = manifest();
+    // Graph 0: non-diffusion decode with AUDIO_PCM_F32 output binding.
+    m.graphs[0].name = "ar_audio_decode".into();
+    m.graphs[0].kind = GraphKind::Decode;
+    m.graphs[0].output_bindings = vec![OutputReadback {
+        buffer_name: "ar_audio".into(),
+        rank_zero_only: true,
+    }];
+    // Graph 1: non-diffusion decode with non-audio ImageRgbU8 bulk output binding.
+    let mut non_audio_ar = m.graphs[0].clone();
+    non_audio_ar.name = "ar_image_decode".into();
+    non_audio_ar.output_bindings = vec![OutputReadback {
+        buffer_name: "ar_rgb".into(),
+        rank_zero_only: true,
+    }];
+    // Graph 2: diffusion decode with AUDIO_PCM_F32 output binding.
+    let mut diffusion_audio = m.graphs[0].clone();
+    diffusion_audio.name = "diff_audio_decode".into();
+    diffusion_audio.kind = GraphKind::DiffusionDecode;
+    diffusion_audio.output_bindings = vec![OutputReadback {
+        buffer_name: "diff_audio".into(),
+        rank_zero_only: true,
+    }];
+    // Graph 3: non-diffusion decode co-declaring VIDEO_NV12_U8 + AUDIO_PCM_F32.
+    let mut av_ar = m.graphs[0].clone();
+    av_ar.name = "ar_video_audio_decode".into();
+    av_ar.output_bindings = vec![
+        OutputReadback {
+            buffer_name: "ar_video".into(),
+            rank_zero_only: true,
+        },
+        OutputReadback {
+            buffer_name: "ar_co_audio".into(),
+            rank_zero_only: true,
+        },
+    ];
+    m.graphs = vec![m.graphs[0].clone(), non_audio_ar, diffusion_audio, av_ar];
+
+    let mut contract = crate::model::testing::metadata();
+    let mk_graph = |name: &str, kind: GraphOperation, outputs: Vec<OutputBinding>| GraphContract {
+        graph: name.into(),
+        kind,
+        inputs: vec![],
+        state: vec![],
+        state_rows_per_request: 1,
+        draft_cursor: None,
+        embedding_tables: vec![],
+        pending_token: None,
+        tuned_bindings: vec![],
+        outputs,
+    };
+    contract.graphs = vec![
+        mk_graph(
+            "ar_audio_decode",
+            GraphOperation::Decode,
+            vec![OutputBinding {
+                buffer: "ar_audio".into(),
+                kind: OutputKind::AudioPcmF32,
+                rate_hz: 24_000,
+                default_variant: true,
+            }],
+        ),
+        mk_graph(
+            "ar_image_decode",
+            GraphOperation::Decode,
+            vec![OutputBinding {
+                buffer: "ar_rgb".into(),
+                kind: OutputKind::ImageRgbU8,
+                rate_hz: 0,
+                default_variant: false,
+            }],
+        ),
+        mk_graph(
+            "diff_audio_decode",
+            GraphOperation::DiffusionDecode,
+            vec![OutputBinding {
+                buffer: "diff_audio".into(),
+                kind: OutputKind::AudioPcmF32,
+                rate_hz: 24_000,
+                default_variant: false,
+            }],
+        ),
+        mk_graph(
+            "ar_video_audio_decode",
+            GraphOperation::Decode,
+            vec![
+                OutputBinding {
+                    buffer: "ar_video".into(),
+                    kind: OutputKind::VideoNv12U8,
+                    rate_hz: 24,
+                    default_variant: false,
+                },
+                OutputBinding {
+                    buffer: "ar_co_audio".into(),
+                    kind: OutputKind::AudioPcmF32,
+                    rate_hz: 24_000,
+                    default_variant: false,
+                },
+            ],
+        ),
+    ];
+
+    m.bind_audio_outputs(&contract);
+    assert!(m.allows_audio_output_samples(0));
+    assert!(!m.allows_audio_output_samples(1));
+    assert!(!m.allows_audio_output_samples(2));
+    assert!(!m.allows_audio_output_samples(3));
+    assert!(!m.allows_audio_output_samples(99));
+
+    // Manifest validation rejects out-of-range, duplicate, diffusion, or unbound audio_output_graphs.
+    let mut base = manifest();
+    let mut oob = base.clone();
+    oob.audio_output_graphs = vec![99];
+    assert!(oob.validate().is_err());
+
+    let mut no_bindings = base.clone();
+    no_bindings.audio_output_graphs = vec![0];
+    assert!(no_bindings.validate().is_err());
+
+    let audio_buf = BufferDescriptor {
+        name: "audio_out".into(),
+        address: 0x900000,
+        nbytes: 4 * 16 * 4,
+        dtype: Dtype::Float32,
+        shape: vec![4, 1, 16],
+        strides: vec![16, 16, 1],
+    };
+    base.buffers.push(audio_buf);
+    base.graphs[0].output_bindings = vec![OutputReadback {
+        buffer_name: "audio_out".into(),
+        rank_zero_only: true,
+    }];
+    let mut valid_audio = base.clone();
+    valid_audio.audio_output_graphs = vec![0];
+    valid_audio.validate().unwrap();
+
+    let mut dup = base.clone();
+    dup.audio_output_graphs = vec![0, 0];
+    assert!(dup.validate().is_err());
+
+    let mut diffusion = base;
+    diffusion.graphs[0].kind = GraphKind::DiffusionDecode;
+    diffusion.graphs[0].batch_capacity = 1;
+    diffusion.graphs[0].token_capacity = 1;
+    diffusion.buffers.last_mut().unwrap().shape = vec![1, 1, 16];
+    diffusion.buffers.last_mut().unwrap().nbytes = 16 * 4;
+    diffusion.audio_output_graphs = vec![0];
+    assert!(diffusion.validate().is_err());
 }

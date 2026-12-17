@@ -11240,6 +11240,7 @@ fn packed_prefill_multi_lane_checkpoint_captures_and_anchor_waiting() {
         let held_page = s.free_pages.pop_first().unwrap();
         s.retired.push(RetiredRequest {
             image_slot: None,
+            audio_slot: None,
             pages: vec![held_page],
             snapshots: [None; 5],
             slot: 3,
@@ -14849,4 +14850,144 @@ fn mixed_resize_prefill_and_discovery_respect_async_grammar_coverage() {
     );
     assert_eq!(plan.lanes.len(), 2);
     assert_eq!(plan.step.mixed.as_ref().unwrap().prefill_capacity, 2048);
+}
+
+#[test]
+fn audio_encode_lifecycle_guards_ttft_and_packed_prefill_exclusion() {
+    let mut scheduler = engine(4, false);
+    let mut graphs = super::tests::duration_graphs(4);
+    graphs.push(crate::execution::GraphDescriptor {
+        name: "audio_encode".into(),
+        kind: GraphKind::AudioEncode,
+        sampling_mode: SamplingMode::General,
+        handle: 99,
+        batch_capacity: 1,
+        token_capacity: 1,
+        packed_token_capacity: 0,
+        prefill_capacity: 0,
+        draft_tokens: 0,
+        confidence_width: 0,
+        grammar_delivery: false,
+        estimated_duration_ns: MS,
+        input_bindings: vec![],
+        output_bindings: vec![],
+        tuned_bindings: vec![],
+    });
+    scheduler.measured_graph_durations(&graphs).unwrap();
+    scheduler.set_audio_input_slots(2);
+    scheduler
+        .packed_prefill_graphs(&[(GraphKind::Prefill, 2, 64, 128)])
+        .unwrap();
+
+    let audio_req = add(&mut scheduler, 1, 32, 8);
+    let audio_req2 = add(&mut scheduler, 2, 32, 8);
+    let text_req = add(&mut scheduler, 3, 32, 8);
+
+    // assign_audio_input succeeds once, consumes slot 0 while slot 1 remains free, and rejects a
+    // second call on the same request via the once-only guard (not Capacity).
+    assert!(scheduler.has_available_audio_slot());
+    assert_eq!(scheduler.free_audio_slot_count(), 2);
+    let slot = scheduler.assign_audio_input(audio_req).unwrap();
+    assert_eq!(slot, 0);
+    assert!(scheduler.has_available_audio_slot());
+    assert_eq!(scheduler.free_audio_slot_count(), 1);
+    let dup_err = scheduler
+        .assign_audio_input(audio_req)
+        .expect_err("assign_audio_input must enforce its once-only guard");
+    assert!(
+        dup_err
+            .to_string()
+            .contains("audio reference must be assigned once"),
+        "unexpected error: {dup_err}"
+    );
+    assert_eq!(scheduler.assign_audio_input(audio_req2).unwrap(), 1);
+    assert!(!scheduler.has_available_audio_slot());
+    assert_eq!(scheduler.free_audio_slot_count(), 0);
+    assert!(
+        matches!(
+            scheduler.assign_audio_input(text_req),
+            Err(crate::Error::Admission(crate::AdmissionError::Capacity(_)))
+        ),
+        "third request must fail with Capacity when audio slots are exhausted"
+    );
+    scheduler.cancel(audio_req2).unwrap();
+    assert_eq!(scheduler.free_audio_slot_count(), 1);
+
+    // Phase begins at Initialize (for cold start) -> AudioEncode -> Prefill.
+    // While audio_encode_pending is true, following_kind must withhold Prefill from Init.
+    {
+        let live = scheduler.request(audio_req).unwrap();
+        assert!(live.audio_encode_pending);
+        assert!(
+            scheduler.following_kind(live, GraphKind::Init).is_none(),
+            "following_kind must withhold Prefill while audio_encode_pending is true"
+        );
+        assert_eq!(
+            scheduler.following_kind(live, GraphKind::AudioEncode),
+            Some(GraphKind::Prefill)
+        );
+    }
+
+    // Initialize both requests; audio_req moves to RequestPhase::AudioEncode (awaiting_first_token == true).
+    initialize(&mut scheduler, audio_req);
+    initialize(&mut scheduler, text_req);
+    assert_eq!(
+        scheduler.request(audio_req).unwrap().phase,
+        RequestPhase::AudioEncode
+    );
+    assert!(policy::awaiting_first_token(
+        scheduler.request(audio_req).unwrap()
+    ));
+
+    // TTFT guard and phase_plan must produce an AudioEncode candidate for audio_req.
+    let (values, age_price, _) = scheduler.lane_values(0);
+    let mut ttft = Vec::new();
+    let mut curves = policy::CurveCache::new(false);
+    scheduler.ttft_candidates(
+        &mut ttft,
+        scheduler.request(audio_req).unwrap(),
+        &values,
+        age_price,
+        &mut curves,
+    );
+    assert!(
+        ttft.iter().any(|c| c.kind == GraphKind::AudioEncode),
+        "ttft_candidates must include GraphKind::AudioEncode"
+    );
+    let forced = scheduler.phase_plan(GraphKind::AudioEncode, Some(audio_req));
+    assert_eq!(forced.kind, GraphKind::AudioEncode);
+    assert_eq!(forced.lanes.len(), 1);
+    assert_eq!(forced.lanes[0].request, audio_req);
+
+    // Complete AudioEncode via normal plan() when audio_req is in AudioEncode -> advances to Prefill
+    // while holding audio_slot 0.
+    let mut saw_audio_encode = false;
+    for _ in 0..16 {
+        let planned = step(&mut scheduler, 0);
+        if planned.kind == GraphKind::AudioEncode {
+            saw_audio_encode = true;
+            break;
+        }
+    }
+    assert!(saw_audio_encode, "scheduler.plan() must schedule GraphKind::AudioEncode");
+    assert_eq!(scheduler.request(audio_req).unwrap().phase, RequestPhase::Prefill);
+    assert!(!scheduler.request(audio_req).unwrap().audio_encode_pending);
+    assert_eq!(scheduler.request(audio_req).unwrap().audio_slot, Some(0));
+
+    // Packed prefill must exclude the audio-conditioned request while admitting text-only requests.
+    let text_req2 = add(&mut scheduler, 4, 32, 8);
+    initialize(&mut scheduler, text_req2);
+    assert!(!RequestScheduler::is_text_only_prefill_request(
+        scheduler.request(audio_req).unwrap()
+    ));
+    assert!(RequestScheduler::is_text_only_prefill_request(
+        scheduler.request(text_req2).unwrap()
+    ));
+
+    // Audio slot is retained until retirement and released back to free_audio_slots once retired.
+    let fence = scheduler.completed();
+    scheduler.cancel(audio_req).unwrap();
+    assert_eq!(scheduler.free_audio_slot_count(), 2);
+    assert!(scheduler.has_available_audio_slot());
+    let _ = fence;
 }

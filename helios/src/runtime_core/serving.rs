@@ -241,6 +241,7 @@ impl NativeResources {
                 .map(|(_, handle)| *handle as usize),
             peer_copy_graphs,
             video_outputs: Vec::new(),
+            audio_output_graphs: Vec::new(),
         };
         manifest.validate()?;
         Ok(manifest)

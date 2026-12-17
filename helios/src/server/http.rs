@@ -954,6 +954,7 @@ pub(super) async fn start_generation(
                     }
                     result
                 }
+                GenerationEvent::AudioChunk { .. } => Ok(Vec::new()),
                 GenerationEvent::AdmissionRejected(e) | GenerationEvent::Error(e) => Err(e),
             };
             if encoder.tool_limit_reached(index) {

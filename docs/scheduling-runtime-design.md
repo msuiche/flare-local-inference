@@ -25,7 +25,7 @@ The native catalog covers solo and optional packed multi-request `PREFILL` and
 `TERMINAL_PREFILL` ([packed-prefill-design.md](packed-prefill-design.md)),
 `SCORED_PREFILL`, `DECODE`, complete `SPECULATIVE` (proposals, optional GPU
 confidence/prefix allocation, verification, and commit as one quantum),
-`MIXED`, `VISION`, `RESUME`, `INIT`, `RESTORE`, and `SNAPSHOT`, plus
+`MIXED`, `VISION`, `AUDIO_ENCODE`, `RESUME`, `INIT`, `RESTORE`, and `SNAPSHOT`, plus
 `DIFFUSION_ENCODE`, `DIFFUSION_DENOISE`, and `DIFFUSION_DECODE` (scheduled
 alongside autoregressive steps via `RequestScheduler::plan_unified`,
 `DiffusionPolicyConfig`, and `FixedCostTable` cost modeling; see

@@ -72,6 +72,11 @@ pub fn default_video_root(home: &Path) -> PathBuf {
     home.join(".cache/flare/videos")
 }
 
+/// Default directory for `/v1/audio/voices` uploaded reference audio and metadata.
+pub fn default_audio_voices_root(home: &Path) -> PathBuf {
+    home.join(".cache/flare/voices")
+}
+
 fn cache_key(input: &str) -> Result<String, Failure> {
     flare_helios::core::cache::model_key(input).map_err(|error| error.to_string().into())
 }

@@ -38,7 +38,12 @@ def pack(layout, step):
             if array.size:
                 uploads.append((name, offset * array.itemsize, array.tobytes()))
         if indexing == p.SCALAR:
-            value = len(step.lanes) if source == p.LIVE_ROWS else 0 if source == p.CONSTANT else -1 if source == p.IMAGE_FEATURE_SLOT else None
+            value = (
+                len(step.lanes) if source == p.LIVE_ROWS
+                else 0 if source == p.CONSTANT
+                else -1 if source in (p.IMAGE_FEATURE_SLOT, p.AUDIO_FEATURE_SLOT)
+                else None
+            )
             if value is None:
                 raise ValueError(f"direct text execution cannot produce scalar source {source}")
             put(0, [value + binding["value_offset"]])
@@ -71,6 +76,7 @@ def pack(layout, step):
             elif source == p.PROMPT_POSITION: values = np.repeat(np.arange(lane.start, lane.start + lane.tokens), width).tolist()
             elif source == p.IMAGE_FEATURE_INDEX: values = [-1] * lane.tokens
             elif source in (p.IMAGE_LEFT_CONTEXT, p.IMAGE_RIGHT_CONTEXT): values = [0] * lane.tokens
+            elif source in (p.LANGUAGE_INDEX, p.AUDIO_FEATURE_SLOT): values = [binding["padding"]]
             elif source == p.PAGE_TABLE:
                 shift = layout.page_views[name]
                 values = request.pages[shift:shift + width]

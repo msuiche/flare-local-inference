@@ -748,6 +748,7 @@ impl OrbitPush {
             prestaged: false,
             api_key_file: None,
             video_dir: None,
+            audio_voices_dir: None,
             scheduler_policy: "balanced".into(),
             scheduler_terminal_value: None,
             scheduler_terminal_age_price: None,
@@ -1001,6 +1002,7 @@ impl OrbitRun {
             prestaged: false,
             api_key_file: self.api_key_file.clone(),
             video_dir: None,
+            audio_voices_dir: None,
             scheduler_policy: self
                 .scheduler_policy
                 .clone()
@@ -1186,6 +1188,10 @@ pub struct Run {
     /// Directory for /v1/videos jobs and completed MP4 files [default: paths.video_dir, else ~/.cache/flare/videos].
     #[arg(long, value_name = "PATH", help_heading = "Serving options")]
     pub video_dir: Option<PathBuf>,
+
+    /// Directory for /v1/audio/voices uploaded reference audio [default: paths.audio_voices_dir, else ~/.cache/flare/voices].
+    #[arg(long, value_name = "PATH", help_heading = "Serving options")]
+    pub audio_voices_dir: Option<PathBuf>,
 
     /// Favor token throughput or balance it with output cadence; all retain token-service fairness.
     /// Interactive is balanced with a 50 ms first-token target.
@@ -1703,6 +1709,7 @@ impl Run {
             prestaged: false,
             api_key_file: None,
             video_dir: None,
+            audio_voices_dir: None,
             scheduler_policy: "balanced".to_owned(),
             scheduler_terminal_value: None,
             scheduler_terminal_age_price: None,

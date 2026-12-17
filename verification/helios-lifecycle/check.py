@@ -1399,6 +1399,71 @@ def main():
             )
             check_mutations(
                 cargo,
+                ROOT / "helios/src/model/packing.rs",
+                "model::tests::audio_encode_packing_rejects_scalar_packed_prefill_and_validates_prompt_data",
+                [
+                    ("packed prefill audio lane bypass",
+                     "                if live.audio_slot.is_some() {\n"
+                     "                    return Err(\"packed prefill graph does not support audio-conditioned lanes\".into());\n"
+                     "                }",
+                     "                if false {\n"
+                     "                    return Err(\"packed prefill graph does not support audio-conditioned lanes\".into());\n"
+                     "                }",
+                     "packed prefill must reject audio-conditioned lanes"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler.rs",
+                "scheduler::policy_tests::audio_encode_lifecycle_guards_ttft_and_packed_prefill_exclusion",
+                [
+                    ("assign_audio_input once-only guard bypass",
+                     "        if request.last_use != Fence(0)\n"
+                     "            || request.audio_encode_pending\n"
+                     "            || request.audio_slot.is_some()\n"
+                     "        {",
+                     "        if false {",
+                     "assign_audio_input must enforce its once-only guard"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler/policy.rs",
+                "scheduler::policy_tests::audio_encode_lifecycle_guards_ttft_and_packed_prefill_exclusion",
+                [
+                    ("following_kind audio_encode_pending guard bypass",
+                     "                if r.audio_encode_pending && kind != GraphKind::AudioEncode {\n"
+                     "                    return None;\n"
+                     "                }",
+                     "                if false {\n"
+                     "                    return None;\n"
+                     "                }",
+                     "following_kind must withhold Prefill while audio_encode_pending is true"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/execution/transport.rs",
+                "execution::tests::decode_records_scopes_nonzero_reserved_to_active_audio_lanes_and_validates_sample_bounds",
+                [
+                    ("validate_audio_output_samples upper bound bypass",
+                     "        if count > max_samples {\n"
+                     "            return Err(Error::execution(\n"
+                     "                ExecutionError::Completion,\n"
+                     "                \"audio output_samples exceeds declared AUDIO_PCM_F32 capacity\",\n"
+                     "            ));\n"
+                     "        }",
+                     "        if false {\n"
+                     "            return Err(Error::execution(\n"
+                     "                ExecutionError::Completion,\n"
+                     "                \"audio output_samples exceeds declared AUDIO_PCM_F32 capacity\",\n"
+                     "            ));\n"
+                     "        }",
+                     "validate_audio_output_samples must enforce max_samples"),
+                ],
+            )
+            check_mutations(
+                cargo,
                 ROOT / "helios/src/scheduler.rs",
                 "model::tests::packed_prefill_contract_validation_and_multi_lane_packing",
                 [

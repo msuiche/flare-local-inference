@@ -886,6 +886,7 @@ impl RequestScheduler {
             plan_owner: Arc::new(()),
             limits,
             free_image_slots,
+            free_audio_slots: BTreeSet::new(),
             capabilities,
             identity: [0u8; 32],
             cache,
@@ -3180,6 +3181,7 @@ mod tests {
                 message_end_markers: vec![],
                 prefix_boundary: None,
                 image_tokens: None,
+                speech: None,
             },
             core_parameters: vec![],
             iteration_bounds: Some(IterationBounds {
@@ -3187,6 +3189,7 @@ mod tests {
                 min_steps,
                 max_steps,
             }),
+            audio_input: Default::default(),
         };
         let manifest = ExecutionManifest {
             grammar_delivery: None,
@@ -3205,7 +3208,7 @@ mod tests {
             queued_upload_module: None,
             buffers,
             graphs,
-            peer_copy_graphs: vec![], video_outputs: Vec::new(),
+            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(),
             tuning_graphs: vec![],
             persistent_workers: vec![],
         };
@@ -4468,6 +4471,7 @@ mod lifecycle_tests {
                 message_end_markers: vec![],
                 prefix_boundary: None,
                 image_tokens: None,
+                speech: None,
             },
             core_parameters: vec![],
             iteration_bounds: Some(IterationBounds {
@@ -4475,6 +4479,7 @@ mod lifecycle_tests {
                 min_steps: 1,
                 max_steps: MAX_STEPS,
             }),
+            audio_input: Default::default(),
         };
         let manifest = ExecutionManifest {
             grammar_delivery: None,
@@ -4500,7 +4505,7 @@ mod lifecycle_tests {
                 strides: vec![rgb_bytes, 512 * 3, 3, 1],
             }],
             graphs,
-            peer_copy_graphs: vec![], video_outputs: Vec::new(),
+            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(),
             tuning_graphs: vec![],
             persistent_workers: vec![],
         };
@@ -5835,6 +5840,7 @@ mod omni_tests {
                 message_end_markers: vec![],
                 prefix_boundary: None,
                 image_tokens: None,
+                speech: None,
             },
             core_parameters: vec![],
             iteration_bounds: Some(IterationBounds {
@@ -5842,6 +5848,7 @@ mod omni_tests {
                 min_steps: 1,
                 max_steps: 16,
             }),
+            audio_input: Default::default(),
         };
         let manifest = ExecutionManifest {
             grammar_delivery: None,
@@ -5862,7 +5869,7 @@ mod omni_tests {
                 strides: vec![rgb_bytes, 512 * 3, 3, 1],
             }],
             graphs: manifest_graphs,
-            peer_copy_graphs: vec![], video_outputs: Vec::new(),
+            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(),
             tuning_graphs: vec![],
             persistent_workers: vec![],
             cache: None,
@@ -6315,7 +6322,7 @@ mod omni_tests {
                     tuned_bindings: vec![],
                 },
             ],
-            peer_copy_graphs: vec![], video_outputs: Vec::new(),
+            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(),
             tuning_graphs: vec![],
             persistent_workers: vec![],
             cache: None,
@@ -6416,6 +6423,7 @@ mod omni_tests {
                 message_end_markers: vec![],
                 prefix_boundary: None,
                 image_tokens: None,
+                speech: None,
             },
             core_parameters: vec![],
             iteration_bounds: Some(IterationBounds {
@@ -6423,6 +6431,7 @@ mod omni_tests {
                 min_steps: 1,
                 max_steps: 16,
             }),
+            audio_input: Default::default(),
         };
 
         let catalog = DiffusionCatalog::from_contract(&manifest, &contract).unwrap();

@@ -167,6 +167,12 @@ impl Configuration {
                         .video_dir(home)
                         .unwrap_or_else(|| crate::cache_support::default_video_root(home)),
                 });
+                run.audio_voices_dir = Some(match run.audio_voices_dir.take() {
+                    Some(dir) => expand(home, &dir),
+                    None => self
+                        .audio_voices_dir(home)
+                        .unwrap_or_else(|| crate::cache_support::default_audio_voices_root(home)),
+                });
                 serving.roce = self.roce_selection();
                 serving.hub.core_cache.get_or_insert(cache);
                 serving.hub.hub_cache = Some(hub_cache.clone());

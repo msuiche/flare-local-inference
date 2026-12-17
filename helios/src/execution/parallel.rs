@@ -961,11 +961,16 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                         if reader.0.len() < completion_bytes {
                             return Err(invalid("rank completion size differs from its ABI"));
                         }
-                        let records = super::transport::decode_records(
+                        let allow_audio_output_samples = self
+                            .local
+                            .manifest()
+                            .allows_audio_output_samples(graph);
+                        let records = super::transport::decode_records_with_options(
                             reader.bytes(completion_bytes)?,
                             fence,
                             self.local.manifest().request_capacity(),
                             self.local.manifest().completion_fields(),
+                            allow_audio_output_samples,
                         )?;
                         let output_digests = wire::output_digests(&mut reader, self.local.manifest(), graph)?;
                         reader.end()?;

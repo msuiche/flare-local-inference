@@ -235,6 +235,24 @@ impl CompletionRecord {
         Ok(())
     }
 
+    /// Validate word 7 (`reserved`) as the per-step emitted audio sample count
+    /// for a graph declaring `OutputKind::AudioPcmF32` with buffer capacity `max_samples`.
+    pub fn validate_audio_output_samples(&self, max_samples: usize) -> Result<usize> {
+        let count = usize::try_from(self.reserved).map_err(|_| {
+            Error::execution(
+                ExecutionError::Completion,
+                "negative audio output_samples",
+            )
+        })?;
+        if count > max_samples {
+            return Err(Error::execution(
+                ExecutionError::Completion,
+                "audio output_samples exceeds declared AUDIO_PCM_F32 capacity",
+            ));
+        }
+        Ok(count)
+    }
+
     pub fn fields(&self) -> Vec<i64> {
         let mut values = vec![
             self.generation,
@@ -1893,13 +1911,16 @@ impl GraphExecutor {
             }
         }
         self.completed = pending.fence;
+        let allow_audio_output_samples =
+            self.manifest.allows_audio_output_samples(pending.graph_index);
         // SAFETY: The transfer event covers this frame's records. Its slot cannot
         // be submitted again until poll returns the decoded completion.
-        let records = match decode_records(
+        let records = match decode_records_with_options(
             unsafe { frame.output.bytes() },
             pending.fence,
             self.manifest.request_capacity(),
             self.manifest.completion_fields(),
+            allow_audio_output_samples,
         ) {
             Ok(records) => records,
             Err(error) => {
@@ -2546,11 +2567,22 @@ pub(super) fn validate_uploads<'uploads, 'bytes, 'storage>(
     })
 }
 
+#[cfg(test)]
 pub(super) fn decode_records(
     bytes: &[u8],
     fence: Fence,
     capacity: usize,
     fields: usize,
+) -> Result<CompletionRecords> {
+    decode_records_with_options(bytes, fence, capacity, fields, false)
+}
+
+pub(super) fn decode_records_with_options(
+    bytes: &[u8],
+    fence: Fence,
+    capacity: usize,
+    fields: usize,
+    allow_audio_output_samples: bool,
 ) -> Result<CompletionRecords> {
     if !(1..=REQUEST_LANES).contains(&capacity)
         || fields <= COMPLETION_METADATA_FIELDS
@@ -2596,8 +2628,13 @@ pub(super) fn decode_records(
             ));
         }
         record.validate_vector()?;
+        let invalid_reserved = if allow_audio_output_samples && matches!(record.status, 1 | 2) {
+            record.reserved < 0
+        } else {
+            record.reserved != 0
+        };
         if !(0..=3).contains(&record.status)
-            || record.reserved != 0
+            || invalid_reserved
             || (record.status != 0
                 && (record.generation <= 0
                     || record.submission_sequence != fence.0 as i64
@@ -3400,7 +3437,7 @@ mod confidence_tests {
                     rank_zero_only: true,
                 }],
             }],
-            peer_copy_graphs: vec![], video_outputs: Vec::new(),
+            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(),
             tuning_graphs: vec![],
             persistent_workers: vec![],
             engram: None,
@@ -3868,6 +3905,7 @@ mod confidence_tests {
                 frames: FRAMES as u32,
                 fps: FPS,
             }],
+            audio_output_graphs: Vec::new(),
             tuning_graphs: vec![],
             persistent_workers: vec![],
             engram: None,

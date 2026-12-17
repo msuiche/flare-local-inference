@@ -377,6 +377,17 @@ fn validate_inner(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<
             SamplingMode::General,
         )?;
     }
+    if config.contract.audio_input.enabled() {
+        select(
+            config,
+            manifest,
+            GraphKind::AudioEncode,
+            1,
+            1,
+            0,
+            SamplingMode::General,
+        )?;
+    }
     if !config.speculative_widths.is_empty() {
         let has_wider_width = config.speculative_widths.iter().any(|&width| width > 1);
         for &batch in &required_batches {
@@ -487,6 +498,9 @@ pub fn select_shape_with_drafts(
             }
             GraphKind::Vision => {
                 batch == 1 && config.contract.vision.patch_capacities.contains(&tokens)
+            }
+            GraphKind::AudioEncode => {
+                batch == 1 && tokens == 1 && packed == 0 && config.contract.audio_input.enabled()
             }
             GraphKind::Speculative => {
                 config.speculative_widths.contains(&tokens)

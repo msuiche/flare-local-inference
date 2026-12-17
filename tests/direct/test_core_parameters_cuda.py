@@ -128,6 +128,8 @@ def _build_gpu_model(tmp_path):
         "vision_left": torch.zeros(PREFILL_CHUNK, dtype=torch.int32, device=device),
         "vision_right": torch.zeros(PREFILL_CHUNK, dtype=torch.int32, device=device),
         "vision_token_indices": torch.zeros(PREFILL_CHUNK, dtype=torch.int32, device=device),
+        "language_indices": torch.zeros(CAPACITY, dtype=torch.int32, device=device),
+        "audio_feature_slots": torch.zeros(CAPACITY, dtype=torch.int32, device=device),
         "page_tables": torch.zeros((CAPACITY, 16), dtype=torch.int32, device=device),
         "draft_page_tables": torch.zeros((CAPACITY, 16), dtype=torch.int32, device=device),
         "request_state_rows": torch.zeros((CAPACITY, 8), dtype=torch.int64, device=device),

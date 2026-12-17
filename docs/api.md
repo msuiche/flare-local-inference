@@ -22,6 +22,8 @@ Clients execute tools and return results in subsequent turns.
 | `GET /v1/videos` / `GET /v1/videos/{id}` | Video job list or single job ID lookup | List of `video` job records or single job status/progress |
 | `GET /v1/videos/{id}/content` | Completed video ID and optional HTTP `Range` header | Streamed fast-start `video/mp4` (`200` / `206` / `416`) |
 | `DELETE /v1/videos/{id}` | Active or completed video ID | Cancels in-flight job and removes stored record/MP4 (`video.deleted`) |
+| `POST /v1/audio/speech` | Text `input`, registered `voice` (ID or name) or inline `ref_audio`, optional `language`, `instructions`, `ref_text`, `response_format` (`wav`, `pcm`, `flac`), `stream`, `stream_format` (`audio`, `sse`), sampling parameters, `core_parameters` | Buffered or streamed WAV/PCM/FLAC audio or SSE `speech.audio.delta` / `speech.audio.done` events |
+| `GET /v1/audio/voices` / `POST /v1/audio/voices` / `DELETE /v1/audio/voices/{id}` | Registered reference voice listing, multipart reference WAV upload (`name`, `audio` or `audio_sample`, optional `ref_text`), or voice deletion by ID or name | Speech capability metadata plus stored `audio.voice` records (`audio.voice.deleted` on delete) |
 
 ## Tokenization
 
@@ -874,6 +876,47 @@ Enabled on cores whose `CoreCapabilities` declare `video` output
   persisted `queued` or `in_progress` job from a prior process is marked
   `failed` (`server_restarted`). Completed clips are bounded by a 4 GiB total
   size cap and a 24-hour TTL via LRU sweep.
+
+## Audio speech
+
+Enabled on autoregressive cores whose `CoreCapabilities::serves_audio_speech()`
+is true (declaring at least one streaming `AUDIO_PCM_F32` output on a
+non-diffusion graph). Speech-capable cores advertise `"/v1/audio/speech"` and
+`"/v1/audio/voices"` in `model_info.supported_endpoints`, `"audio_speech"` in
+Ollama `capabilities`, and `"audio-speech"` in mDNS `protocols`.
+
+- **`POST /v1/audio/speech`.** Synthesizes speech from nonempty `input` text.
+  Supports `response_format` `"wav"` (default), `"pcm"` (signed 16-bit
+  little-endian), and `"flac"` (RFC 9639 verbatim 16-bit FLAC); `"mp3"`,
+  `"opus"`, and `"aac"` return HTTP 400 `unsupported_feature`. Responses carry
+  `X-Audio-Sample-Rate` and `X-Audio-Channels` headers. Setting `stream: true`
+  with `stream_format: "audio"` (default) streams chunked binary audio; setting
+  `stream_format: "sse"` streams `speech.audio.delta` (base64 audio chunks)
+  followed by `speech.audio.done` (with token usage) or `error`. `language`
+  values are validated against `FrontendContract.speech.languages` (rejected
+  with HTTP 400 when unknown). Voice conditioning uses reference audio via
+  `AUDIO_ENCODE` and `AudioInputCapacity`: callers pass either inline
+  base64/data-URI `ref_audio` or a registered `voice` (by generated ID or
+  user-chosen name, or `{"id": "..."}`) stored under `--audio-voices-dir`; the
+  two cannot be combined, and `AUDIO_ENCODE`-enabled cores require one of them.
+  `instructions`, `ref_text`, and non-unit `speed` (when the core declares no
+  `"speed"` core parameter) return HTTP 400 when unsupported. Sampling
+  parameters are clamped to core-declared ranges; `max_tokens: 0` is rejected.
+  Prefix-cache keys isolate requests by `language_index` and a SHA-256 digest
+  of the prepared `audio_reference` PCM.
+- **`GET /v1/audio/voices`, `POST /v1/audio/voices`, and
+  `DELETE /v1/audio/voices/{id}`.** `GET` returns registered reference `voices`
+  (stored under `--audio-voices-dir`), `languages`, `default_language`,
+  `supports_instructions`, `supports_ref_text`, and `voice_cloning`. `POST`
+  accepts `multipart/form-data` with required unique `name` and `audio` (or
+  `audio_sample`) WAV, optional `ref_text` (when `audio_input.supports_ref_text`
+  is true), and optional UTF-8 `type`/`consent` fields, rejecting unknown
+  multipart fields and oversized bodies. Uploaded references are resampled to
+  the core's `audio_input` geometry and stored under `--audio-voices-dir`
+  (`[paths].audio_voices_dir`, default `~/.cache/flare/voices`) as `<id>.json`
+  and `<id>.wav` (bounded by 256 voices and 1 GiB aggregate WAV bytes). `DELETE`
+  accepts a voice ID or name, removes both files, and returns
+  `{"id": "...", "object": "audio.voice.deleted", "deleted": true}` or HTTP 404.
 
 ## Clients and tests
 

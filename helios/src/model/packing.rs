@@ -132,6 +132,37 @@ impl Inputs {
                             ImageTensor => {
                                 graph.kind == GraphKind::Vision && binding.indexing == Scalar
                             }
+                            AudioTensor => {
+                                graph.kind == GraphKind::AudioEncode
+                                    && binding.indexing == Scalar
+                                    && config.contract.audio_input.enabled()
+                                    && usize::from(config.contract.audio_input.channels)
+                                        .checked_mul(config.contract.audio_input.max_samples)
+                                        .is_some_and(|required| elements >= required)
+                            }
+                            AudioLength => {
+                                graph.kind == GraphKind::AudioEncode
+                                    && binding.indexing == Scalar
+                                    && elements == 1
+                            }
+                            AudioFeatureSlot => {
+                                (graph.kind == GraphKind::AudioEncode
+                                    && binding.indexing == Scalar
+                                    && elements == 1)
+                                    || ((graph.kind.is_prefill() || graph.kind == GraphKind::Mixed)
+                                        && match binding.indexing {
+                                            Scalar => {
+                                                elements == 1
+                                                    && (graph.kind == GraphKind::Mixed
+                                                        || graph.batch_capacity == 1)
+                                            }
+                                            SubmissionRow | RequestRow | ActiveRow => true,
+                                            PackedToken => false,
+                                        })
+                            }
+                            LanguageIndex => {
+                                matches!(binding.indexing, SubmissionRow | RequestRow | ActiveRow)
+                            }
                             LiveRows | PrefillRow => binding.indexing == Scalar,
                             ImageFeatureSlot => binding.indexing == Scalar && elements == 1
                                 && (matches!(graph.kind, GraphKind::Vision | GraphKind::Mixed)
@@ -149,7 +180,9 @@ impl Inputs {
                             }
                             PendingToken => matches!(binding.indexing, SubmissionRow | PackedToken),
                             Constant => binding.indexing != PackedToken,
-                            RequestSlot | RequestGeneration if graph.kind == GraphKind::Vision => {
+                            RequestSlot | RequestGeneration
+                                if matches!(graph.kind, GraphKind::Vision | GraphKind::AudioEncode) =>
+                            {
                                 binding.indexing == Scalar
                             }
                             CoreParameter => {
@@ -177,7 +210,11 @@ impl Inputs {
                         }
                         if matches!(
                             binding.source,
-                            SamplingParameters | CoreParameter | ImageTensor | PageTable
+                            SamplingParameters
+                            | CoreParameter
+                            | ImageTensor
+                            | AudioTensor
+                            | PageTable
                         ) && binding.value_offset != 0
                         {
                             return Err("value offset requires an integer value source".into());
@@ -238,7 +275,9 @@ impl Inputs {
                             ValueSource::PromptPosition => {
                                 config.contract.frontend.position_dimensions
                             }
-                            ValueSource::PageTable | ValueSource::ImageTensor => width,
+                            ValueSource::PageTable
+                            | ValueSource::ImageTensor
+                            | ValueSource::AudioTensor => width,
                             _ => 1,
                         };
                         if width == 0
@@ -253,13 +292,16 @@ impl Inputs {
                             ) && buffer.dtype != Dtype::Int64)
                             || (matches!(
                                 binding.source,
-                                ValueSource::SamplingParameters | ValueSource::CoreParameter
+                                ValueSource::SamplingParameters
+                                    | ValueSource::CoreParameter
+                                    | ValueSource::AudioTensor
                             ) && buffer.dtype != Dtype::Float32)
                             || (!matches!(
                                 binding.source,
                                 ValueSource::SamplingParameters
                                     | ValueSource::CoreParameter
                                     | ValueSource::ImageTensor
+                                    | ValueSource::AudioTensor
                             ) && !matches!(buffer.dtype, Dtype::Int32 | Dtype::Int64))
                             || (binding.indexing != InputIndexing::Scalar
                                 && graph
@@ -317,7 +359,12 @@ impl Inputs {
             .iter()
             .flatten()
             .flat_map(|g| &g.inputs)
-            .filter(|b| b.binding.source != ValueSource::ImageTensor)
+            .filter(|b| {
+                !matches!(
+                    b.binding.source,
+                    ValueSource::ImageTensor | ValueSource::AudioTensor
+                )
+            })
             .map(|b| b.elements)
             .max()
             .unwrap_or(0);
@@ -378,6 +425,56 @@ impl Inputs {
         )
     }
 
+    fn media_encoder_graph_index(
+        &self,
+        kind: GraphKind,
+        token_capacity: Option<usize>,
+        missing_error: &'static str,
+    ) -> Result<usize> {
+        self.contract
+            .graphs
+            .iter()
+            .position(|g| {
+                g.as_ref().is_some_and(|g| {
+                    g.kind == kind && token_capacity.is_none_or(|tokens| g.tokens == tokens)
+                })
+            })
+            .ok_or_else(|| missing_error.into())
+    }
+
+    fn pack_media_encoder_inputs(
+        &mut self,
+        graph_index: usize,
+        handle: crate::scheduler::RequestHandle,
+        mut pack_payload: impl FnMut(&mut UploadBatch, &BoundInput) -> Result<()>,
+    ) -> Result<()> {
+        let graph = self.contract.graphs[graph_index]
+            .as_ref()
+            .ok_or("media encoder submission lacks a prepared packing plan")?;
+        self.staging.clear();
+        // Only retain cached bytes while this graph treats the same registered
+        // buffer as a read-only mask input. Other bindings, graph state writes,
+        // and graphs without that input may replace its contents.
+        self.unconstrained_masks.retain(|(name, _, _)| {
+            graph
+                .inputs
+                .iter()
+                .any(|input| input.cache_mask && input.binding.buffer == *name)
+        });
+        for input in &graph.inputs {
+            match input.binding.source {
+                ValueSource::RequestSlot => {
+                    write_integers(&mut self.staging, input, 0, &[handle.slot as i64])?
+                }
+                ValueSource::RequestGeneration => {
+                    write_integers(&mut self.staging, input, 0, &[handle.generation as i64])?
+                }
+                _ => pack_payload(&mut self.staging, input)?,
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "images")]
     #[allow(clippy::too_many_arguments)]
     pub fn pack_vision_step(
@@ -390,13 +487,11 @@ impl Inputs {
         image: usize,
         destination_feature_offset: usize,
     ) -> Result<()> {
-        let graph = self
-            .contract
-            .graphs
-            .iter()
-            .flatten()
-            .find(|g| g.kind == GraphKind::Vision && g.tokens == token_capacity)
-            .ok_or("vision submission lacks a prepared packing plan")?;
+        let graph_index = self.media_encoder_graph_index(
+            GraphKind::Vision,
+            Some(token_capacity),
+            "vision submission lacks a prepared packing plan",
+        )?;
         let tensors = crate::frontend::images::packing::prepare(
             config,
             handle,
@@ -405,25 +500,13 @@ impl Inputs {
             destination_feature_offset,
         )?;
         let tensors = tensors.uploads();
-        self.staging.clear();
-        // Only retain cached bytes while this graph treats the same registered
-        // buffer as a read-only mask input. Other bindings, graph state writes,
-        // and graphs without that input may replace its contents.
-        self.unconstrained_masks.retain(|(name, _, _)|
-            graph.inputs.iter().any(|input| input.cache_mask && input.binding.buffer == *name));
-        for input in &graph.inputs {
+        self.pack_media_encoder_inputs(graph_index, handle, |staging, input| {
             match input.binding.source {
-                ValueSource::RequestSlot => {
-                    write_integers(&mut self.staging, input, 0, &[handle.slot as i64])?
-                }
-                ValueSource::RequestGeneration => {
-                    write_integers(&mut self.staging, input, 0, &[handle.generation as i64])?
-                }
                 ValueSource::ImageFeatureSlot => {
                     if image_slot >= config.contract.vision.feature_slots {
                         return Err("image feature slot exceeds the prepared arena".into());
                     }
-                    write_integers(&mut self.staging, input, 0, &[image_slot as i64])?
+                    write_integers(staging, input, 0, &[image_slot as i64])
                 }
                 ValueSource::ImageTensor => {
                     let tensor = tensors
@@ -437,16 +520,88 @@ impl Inputs {
                     {
                         return Err("image tensor exceeds prepared graph capacity".into());
                     }
-                    self.staging.put(
+                    staging.put(
                         &input.binding.buffer,
                         tensor.offset,
                         tensor.bytes.iter().copied(),
                     );
+                    Ok(())
                 }
-                _ => return Err("invalid image graph value source".into()),
+                _ => Err("invalid image graph value source".into()),
             }
+        })
+    }
+
+    pub fn pack_audio_encode(
+        &mut self,
+        config: &ModelConfig,
+        handle: crate::scheduler::RequestHandle,
+        audio_slot: usize,
+        audio: &crate::model::PreparedAudioInput,
+    ) -> Result<()> {
+        let graph_index = self.media_encoder_graph_index(
+            GraphKind::AudioEncode,
+            None,
+            "audio_encode submission lacks a prepared packing plan",
+        )?;
+        let cap = &config.contract.audio_input;
+        if !cap.enabled()
+            || audio.sample_rate != cap.sample_rate
+            || audio.channels != cap.channels
+            || audio.samples_per_channel == 0
+            || audio.samples_per_channel > cap.max_samples
+            || usize::from(audio.channels)
+                .checked_mul(audio.samples_per_channel)
+                .is_none_or(|expected| expected != audio.planar.len())
+        {
+            return Err("reference audio does not match prepared audio_input geometry".into());
         }
-        Ok(())
+        let max_slots = cap.effective_feature_slots(config.limits.max_active);
+        if audio_slot >= max_slots {
+            return Err("audio feature slot exceeds the prepared arena".into());
+        }
+        self.pack_media_encoder_inputs(graph_index, handle, |staging, input| {
+            match input.binding.source {
+                ValueSource::AudioFeatureSlot => {
+                    write_integers(staging, input, 0, &[audio_slot as i64])
+                }
+                ValueSource::AudioLength => {
+                    write_integers(staging, input, 0, &[audio.samples_per_channel as i64])
+                }
+                ValueSource::AudioTensor => {
+                    if input.dtype != Dtype::Float32 {
+                        return Err("audio_tensor requires float32 storage".into());
+                    }
+                    let channels = cap.channels as usize;
+                    let max_samples = cap.max_samples;
+                    let expected_elements = channels
+                        .checked_mul(max_samples)
+                        .ok_or("audio_tensor element count overflow")?;
+                    if input.elements < expected_elements {
+                        return Err("audio_tensor buffer is smaller than prepared audio_input".into());
+                    }
+                    // Write planar [C, S_max] with zero-padded tail per channel directly into staging.
+                    let tail_bytes = (max_samples - audio.samples_per_channel)
+                        .checked_mul(input.dtype.size())
+                        .ok_or("audio_tensor byte count overflow")?;
+                    let samples_per_channel = audio.samples_per_channel;
+                    let planar = &audio.planar;
+                    staging.put(
+                        &input.binding.buffer,
+                        0,
+                        (0..channels).flat_map(move |ch| {
+                            let start = ch * samples_per_channel;
+                            planar[start..start + samples_per_channel]
+                                .iter()
+                                .flat_map(|v| v.to_le_bytes())
+                                .chain(std::iter::repeat_n(0u8, tail_bytes))
+                        }),
+                    );
+                    Ok(())
+                }
+                _ => Err("invalid audio_encode graph value source".into()),
+            }
+        })
     }
 
     pub fn pack(&mut self, frame: &InputStep<'_>) -> Result<()> {
@@ -485,6 +640,9 @@ impl Inputs {
                 let live = frame.scheduler.request(lane.request)?;
                 if live.image_slot.is_some() {
                     return Err("packed prefill graph does not support image-conditioned lanes".into());
+                }
+                if live.audio_slot.is_some() {
+                    return Err("packed prefill graph does not support audio-conditioned lanes".into());
                 }
                 total_tokens = total_tokens
                     .checked_add(lane.tokens)
@@ -556,8 +714,11 @@ impl Inputs {
                 }
                 continue;
             }
-            if binding.source == ValueSource::ImageTensor {
-                return Err("vision tensors require an image submission".into());
+            if matches!(
+                binding.source,
+                ValueSource::ImageTensor | ValueSource::AudioTensor | ValueSource::AudioLength
+            ) {
+                return Err("media encoder tensors require a dedicated encoder submission".into());
             }
             if binding.indexing == InputIndexing::Scalar {
                 self.integers.clear();
@@ -571,6 +732,31 @@ impl Inputs {
                                 frame.step.lane_kind(*row).is_prefill()) {
                                 Some((_, lane)) => frame.scheduler.request(lane.request)?.image_slot.map_or(-1, |slot| slot as i64),
                                 None => -1,
+                            }
+                        }
+                        ValueSource::AudioFeatureSlot => {
+                            let mut prefill_lanes = frame
+                                .step
+                                .lanes
+                                .iter()
+                                .enumerate()
+                                .filter(|(row, _)| frame.step.lane_kind(*row).is_prefill());
+                            match prefill_lanes.next() {
+                                None => -1,
+                                Some((_, lane)) => {
+                                    let first = frame
+                                        .scheduler
+                                        .request(lane.request)?
+                                        .audio_slot
+                                        .map_or(-1, |slot| slot as i64);
+                                    if prefill_lanes.next().is_some() {
+                                        return Err(
+                                            "scalar audio_feature_slot does not support multi-lane prefill"
+                                                .into(),
+                                        );
+                                    }
+                                    first
+                                }
                             }
                         }
                         ValueSource::PrefillRow => frame
@@ -724,6 +910,16 @@ impl Inputs {
                     Constant => values.resize(input.width, 0),
                     RequestSlot => values.push(slot as i64),
                     RequestGeneration => values.push(lane.request.generation as i64),
+                    LanguageIndex => values.push(
+                        admission
+                            .data
+                            .language_index
+                            .map_or(binding.padding, i64::from),
+                    ),
+                    AudioFeatureSlot => values.push(
+                        live.audio_slot
+                            .map_or(binding.padding, |s| s as i64),
+                    ),
                     QueryLength | SpeculativePrefixLimit => values.push(lane.tokens as i64),
                     PromptLookaheadLength => values.push(lookahead[row].1 as i64),
                     PromptLookaheadToken => {

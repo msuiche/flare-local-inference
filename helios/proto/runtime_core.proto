@@ -275,6 +275,16 @@ message ModelContract {
   repeated CoreParameter core_parameters = 8;
   // Step bounds for iterative graph families such as diffusion; absent otherwise.
   IterationBounds iteration_bounds = 9;
+  // Reference audio input capacity for zero-shot voice cloning; absent otherwise.
+  AudioInputCapacity audio_input = 10;
+}
+message AudioInputCapacity {
+  // Zero inherits prepared execution concurrency when max_samples is nonzero.
+  uint64 feature_slots = 1;
+  uint32 sample_rate = 2;
+  uint32 channels = 3;
+  uint64 max_samples = 4;
+  bool supports_ref_text = 5;
 }
 message IterationBounds {
   uint32 default_steps = 1;
@@ -402,6 +412,14 @@ enum ValueSource {
   IMAGE_HEIGHT = 47;
   // Target output video frame count.
   VIDEO_FRAMES = 48;
+  // Selected language index into SpeechFrontend.languages.
+  LANGUAGE_INDEX = 49;
+  // Reference audio PCM tensor [1, C, S_max] for AUDIO_ENCODE.
+  AUDIO_TENSOR = 50;
+  // Reference audio feature slot index written by AUDIO_ENCODE and consumed by PREFILL.
+  AUDIO_FEATURE_SLOT = 51;
+  // Valid sample count per channel in AUDIO_TENSOR.
+  AUDIO_LENGTH = 52;
 }
 enum InputIndexing {
   INDEXING_UNSPECIFIED = 0;
@@ -459,6 +477,7 @@ enum GraphOperation {
   DIFFUSION_ENCODE = 15;
   DIFFUSION_DENOISE = 16;
   DIFFUSION_DECODE = 17;
+  AUDIO_ENCODE = 18;
 }
 enum OutputKind {
   OUTPUT_KIND_UNSPECIFIED = 0;
@@ -586,6 +605,12 @@ message FrontendContract {
   repeated string message_end_markers = 8;
   PrefixBoundary prefix_boundary = 9;
   ImageTokenLayout image_tokens = 10;
+  SpeechFrontend speech = 11;
+}
+message SpeechFrontend {
+  repeated string languages = 1;
+  string default_language = 2;
+  bool supports_instructions = 3;
 }
 message Cluster {
   uint32 world = 1;

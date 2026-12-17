@@ -2814,11 +2814,21 @@ mod payload_tests {
         assert_eq!(wire::ValueSource::ImageWidth as i32, 46);
         assert_eq!(wire::ValueSource::ImageHeight as i32, 47);
         assert_eq!(wire::ValueSource::VideoFrames as i32, 48);
+        assert_eq!(wire::ValueSource::LanguageIndex as i32, 49);
+        assert_eq!(wire::ValueSource::AudioTensor as i32, 50);
+        assert_eq!(wire::ValueSource::AudioFeatureSlot as i32, 51);
+        assert_eq!(wire::ValueSource::AudioLength as i32, 52);
+        assert_eq!(wire::GraphOperation::AudioEncode as i32, 18);
         assert_eq!(crate::model::contract::ValueSource::DiffusionStepIndex as i32, 44);
         assert_eq!(crate::model::contract::ValueSource::DiffusionStepCount as i32, 45);
         assert_eq!(crate::model::contract::ValueSource::ImageWidth as i32, 46);
         assert_eq!(crate::model::contract::ValueSource::ImageHeight as i32, 47);
         assert_eq!(crate::model::contract::ValueSource::VideoFrames as i32, 48);
+        assert_eq!(crate::model::contract::ValueSource::LanguageIndex as i32, 49);
+        assert_eq!(crate::model::contract::ValueSource::AudioTensor as i32, 50);
+        assert_eq!(crate::model::contract::ValueSource::AudioFeatureSlot as i32, 51);
+        assert_eq!(crate::model::contract::ValueSource::AudioLength as i32, 52);
+        assert_eq!(crate::model::contract::GraphOperation::AudioEncode as i32, 18);
         assert_eq!(wire::OutputKind::VideoNv12U8 as i32, 9);
         assert_eq!(crate::model::contract::OutputKind::VideoNv12U8 as i32, 9);
         let contract: crate::model::contract::GraphContract =

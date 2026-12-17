@@ -70,8 +70,12 @@ pub struct ReasoningCut {
     pub output: Option<crate::output::OutputConfig>,
 }
 
-fn fanout_prompt_hash(prompt: &Prompt) -> u64 {
+const SPEECH_CACHE_SALT_PREFIX: &str = "flare-speech-v1:";
+const RAW_CACHE_SALT_ESCAPE_PREFIX: &str = "flare-raw-v1:";
+
+fn fanout_prompt_hash(incoming: &Incoming) -> u64 {
     use std::hash::{Hash, Hasher};
+    let prompt = &incoming.prompt;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     prompt.tokens.hash(&mut hasher);
     prompt.conditioning.len().hash(&mut hasher);
@@ -89,7 +93,7 @@ fn fanout_prompt_hash(prompt: &Prompt) -> u64 {
         };
         bits.hash(&mut hasher);
     }
-    prompt.cache_salt().hash(&mut hasher);
+    incoming.effective_cache_salt().hash(&mut hasher);
     hasher.finish()
 }
 
@@ -97,15 +101,109 @@ impl Prompt {
     pub(crate) fn cache_salt(&self) -> Option<&str> {
         self.cache_salt.as_deref().filter(|s| !s.is_empty())
     }
-    fn output_event_capacity(&self, minimum: usize, observed: bool) -> Result<usize> {
+
+    /// Precomputes an owned, namespace-separated cache salt when speech
+    /// conditioning fields are set or when a raw caller `cache_salt` collides
+    /// with a reserved namespace prefix. Returns `None` for ordinary non-speech
+    /// prompts so `Incoming::effective_cache_salt` borrows `self.cache_salt`
+    /// without allocating.
+    pub(crate) fn derive_cache_salt(&self) -> Option<String> {
+        if self.data.language_index.is_none() && self.data.audio_reference.is_none() {
+            return self
+                .cache_salt()
+                .filter(|salt| {
+                    salt.starts_with(SPEECH_CACHE_SALT_PREFIX)
+                        || salt.starts_with(RAW_CACHE_SALT_ESCAPE_PREFIX)
+                })
+                .map(|salt| format!("{RAW_CACHE_SALT_ESCAPE_PREFIX}{salt}"));
+        }
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(b"flare.speech.prefix.v1\0");
+        match self.cache_salt() {
+            Some(salt) => {
+                hasher.update([1u8]);
+                hasher.update((salt.len() as u64).to_le_bytes());
+                hasher.update(salt.as_bytes());
+            }
+            None => hasher.update([0u8]),
+        }
+        match self.data.language_index {
+            Some(lang) => {
+                hasher.update([1u8]);
+                hasher.update(lang.to_le_bytes());
+            }
+            None => hasher.update([0u8]),
+        }
+        match &self.data.audio_reference {
+            Some(audio) => {
+                hasher.update([1u8]);
+                hasher.update(audio.sample_rate.to_le_bytes());
+                hasher.update([audio.channels]);
+                hasher.update((audio.samples_per_channel as u64).to_le_bytes());
+                hasher.update((audio.planar.len() as u64).to_le_bytes());
+                let mut chunk = [0u8; 4096];
+                for samples in audio.planar.chunks(chunk.len() / 4) {
+                    let mut offset = 0usize;
+                    for &sample in samples {
+                        let bits = if sample == 0.0 {
+                            0.0f32.to_bits()
+                        } else if sample.is_nan() {
+                            f32::NAN.to_bits()
+                        } else {
+                            sample.to_bits()
+                        };
+                        chunk[offset..offset + 4].copy_from_slice(&bits.to_le_bytes());
+                        offset += 4;
+                    }
+                    hasher.update(&chunk[..offset]);
+                }
+            }
+            None => hasher.update([0u8]),
+        }
+        let digest = hasher.finalize();
+        let mut out = String::with_capacity(SPEECH_CACHE_SALT_PREFIX.len() + 64);
+        out.push_str(SPEECH_CACHE_SALT_PREFIX);
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{byte:02x}");
+        }
+        Some(out)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn effective_cache_salt(&self) -> Option<std::borrow::Cow<'_, str>> {
+        match self.derive_cache_salt() {
+            Some(derived) => Some(std::borrow::Cow::Owned(derived)),
+            None => self.cache_salt().map(std::borrow::Cow::Borrowed),
+        }
+    }
+
+    fn output_event_capacity(
+        &self,
+        minimum: usize,
+        observed: bool,
+        audio_output: bool,
+    ) -> Result<usize> {
         // Each generated token produces at most one presentation event and one
         // optional observation. A reasoning cut's forced tokens are part of `after`.
         // Prompt-score chunks cover disjoint, nonempty ranges of the original prompt.
+        // Autoregressive audio cores can additionally emit one `AudioChunk` per
+        // audio-producing step (including terminal prefill / resume and every
+        // generated token step).
         let tokens = u64::from(self.max_new_tokens)
             + u64::from(self.reasoning_cut.as_ref().map_or(0, |cut| cut.after));
-        let events = usize::try_from(tokens)
-            .ok()
+        let token_count = usize::try_from(tokens).ok();
+        let audio_events = if audio_output {
+            token_count
+                .and_then(|t| t.checked_add(self.tokens.len()))
+                .and_then(|t| t.checked_add(1))
+        } else {
+            Some(0)
+        };
+        let events = token_count
             .and_then(|tokens| tokens.checked_mul(if observed { 2 } else { 1 }))
+            .and_then(|events| audio_events.and_then(|audio| events.checked_add(audio)))
             .and_then(|events| {
                 events.checked_add(if self.prompt_logprobs { self.tokens.len() } else { 0 })
             })
@@ -134,6 +232,11 @@ pub enum GenerationEvent {
     Token(u32),
     LogprobToken(crate::execution::TokenLogprobs),
     Protocol(Vec<crate::output::Piece>),
+    AudioChunk {
+        sample_rate: u32,
+        channels: u8,
+        planar: Vec<f32>,
+    },
     PromptLogprobs { start: usize, tokens: Vec<u32>, values: Vec<Option<crate::execution::PromptLogprobs>> },
     ObservedToken {
         token: u32,
@@ -448,6 +551,9 @@ struct Incoming {
     arrival_ns: u64,
     publications: std::cell::Cell<u64>,
     prompt: Prompt,
+    /// Precomputed speech or namespace-escaped prefix-cache salt derived off the
+    /// worker thread in `enqueue_many`. `None` falls back to `prompt.cache_salt()`.
+    derived_cache_salt: Option<String>,
     events: async_mpsc::Sender<GenerationEvent>,
     admission: Mutex<Option<oneshot::Sender<Result<()>>>>,
     first_token: std::cell::Cell<Option<oneshot::Sender<Result<u64>>>>,
@@ -492,7 +598,7 @@ struct Incoming {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AdmissionBlock {
     /// Waiting on scheduler GPU capacity; wakes when resource counts or completed fence advance.
-    Capacity((crate::cache::Fence, usize, usize, usize)),
+    Capacity((crate::cache::Fence, usize, usize, usize, usize)),
     /// Waiting on a host-store inbound restore slot; wakes only on `StoreEvent::Fetched`,
     /// restore-wait deadline expiry, or pool-lookup completion.
     StoreInbound,
@@ -502,7 +608,7 @@ enum AdmissionBlock {
 }
 
 impl AdmissionBlock {
-    fn is_blocked(self, resources: (crate::cache::Fence, usize, usize, usize)) -> bool {
+    fn is_blocked(self, resources: (crate::cache::Fence, usize, usize, usize, usize)) -> bool {
         match self {
             Self::Capacity(saved) => saved == resources,
             Self::StoreInbound | Self::GroupLeader(_) => true,
@@ -669,6 +775,12 @@ impl Incoming {
         timings.offered_drafts = timings.offered_drafts.saturating_add(offered);
         timings.accepted_drafts = timings.accepted_drafts.saturating_add(accepted);
         self.timings.set(timings);
+    }
+
+    fn effective_cache_salt(&self) -> Option<&str> {
+        self.derived_cache_salt
+            .as_deref()
+            .or_else(|| self.prompt.cache_salt())
     }
 
     fn is_cancelled(&self) -> bool {
@@ -1724,6 +1836,13 @@ impl ModelRuntime {
                     if let Some(device_pages) = worker_config.device_pages {
                         scheduler.set_device_pages(device_pages);
                     }
+                    let audio_slots = worker_config
+                        .contract
+                        .audio_input
+                        .effective_feature_slots(worker_config.limits.max_active);
+                    if audio_slots > 0 {
+                        scheduler.set_audio_input_slots(audio_slots);
+                    }
                     if let Some(catalog) = &worker_diffusion_catalog {
                         scheduler.with_diffusion((**catalog).clone(), diffusion_policy)
                     } else {
@@ -2286,6 +2405,12 @@ impl ModelRuntime {
         );
         let mut incoming_group = Vec::with_capacity(prompts.len());
         let mut generations = Vec::with_capacity(prompts.len());
+        let has_audio_output = self
+            .config
+            .contract
+            .graphs
+            .iter()
+            .any(crate::model::contract::GraphContract::has_standalone_ar_audio_output);
         for prompt in prompts {
             prompt
                 .sampling
@@ -2302,14 +2427,18 @@ impl ModelRuntime {
             crate::model::admission::validate_prompt(&self.config, &prompt)
                 .map_err(|error| error.admission_context(AdmissionError::Invalid))?;
             // Tokio allocates queue blocks as events arrive, not at this capacity.
-            let event_capacity =
-                prompt.output_event_capacity(self.event_capacity, observation.is_some())?;
+            let event_capacity = prompt.output_event_capacity(
+                self.event_capacity,
+                observation.is_some(),
+                has_audio_output,
+            )?;
             let (events, receiver) = async_mpsc::channel(event_capacity);
             let (admission, admitted) = oneshot::channel();
             let (first_token, first_token_ready) = oneshot::channel();
             let cancelled = Arc::new(AtomicBool::new(false));
             let failure = Arc::new(Mutex::new(None));
             let outcome = RequestOutcome::new(self.metrics.clone(), defer_completion);
+            let derived_cache_salt = prompt.derive_cache_salt();
             let incoming = Incoming {
                 _capacity: Some(capacity.clone()),
                 arrival_ns: super::observation::monotonic_ns(),
@@ -2317,6 +2446,7 @@ impl ModelRuntime {
                 prompt_score_end: if prompt.prompt_logprobs { prompt.tokens.len() } else { 0 },
                 prompt_scored: 0,
                 prompt,
+                derived_cache_salt,
                 events,
                 admission: Mutex::new(Some(admission)),
                 first_token: std::cell::Cell::new(Some(first_token)),
@@ -2558,6 +2688,7 @@ struct Worker<'a> {
     active: Vec<Option<Active<'a>>>,
     admissions: Vec<Option<crate::model::Admission>>,
     inputs: Option<crate::model::Inputs>,
+    audio_outputs: Vec<crate::model::AudioOutputVariant>,
     queue_capacity: usize,
     store: Option<Box<dyn flare_selene::HostStore>>,
     store_pooled: bool,
@@ -2740,6 +2871,7 @@ impl<'a> Worker<'a> {
             active: (0..config.limits.max_active).map(|_| None).collect(),
             admissions: (0..config.limits.max_active).map(|_| None).collect(),
             inputs: None,
+            audio_outputs: Vec::new(),
             prefill_rate: flare_selene::INITIAL_PREFILL_RATE,
             row_restore_latency: RowRestoreLatency::default(),
             image_preparation: None,
@@ -2832,6 +2964,11 @@ impl<'a> Worker<'a> {
     fn run<E: RuntimeExecutor>(&mut self, executor: &mut E) -> Result<()> {
         // Input construction stays inside the worker's unwind and drain boundary.
         self.inputs = Some(crate::model::Inputs::new(self.config, executor.manifest())?);
+        self.audio_outputs = crate::model::CoreCapabilities::from_contract(
+            &self.config.contract,
+            executor.manifest(),
+        )?
+        .audio_outputs;
         self.grammar_delivery = executor
             .manifest()
             .grammar_delivery
@@ -3574,7 +3711,7 @@ impl<'a> Worker<'a> {
             if requests[i].is_cancelled() || requests[i].prompt.tokens.len() < 2 {
                 continue;
             }
-            let hash = fanout_prompt_hash(&requests[i].prompt);
+            let hash = fanout_prompt_hash(&requests[i]);
             let bucket = leaders.entry(hash).or_default();
             if !requests[i].prompt.prompt_logprobs
                 && let Some(entry) = bucket.iter_mut().find(|(leader_idx, _)| {
@@ -3582,7 +3719,14 @@ impl<'a> Worker<'a> {
                     leader.prompt.tokens == requests[i].prompt.tokens
                         && leader.prompt.conditioning == requests[i].prompt.conditioning
                         && leader.prompt.core_parameters == requests[i].prompt.core_parameters
-                        && leader.prompt.cache_salt() == requests[i].prompt.cache_salt()
+                        && leader.effective_cache_salt() == requests[i].effective_cache_salt()
+                        && leader.prompt.data.language_index
+                            == requests[i].prompt.data.language_index
+                        && leader.prompt.data.audio_reference.as_ref().map(|a| {
+                            (a.sample_rate, a.channels, a.samples_per_channel, a.planar.len())
+                        }) == requests[i].prompt.data.audio_reference.as_ref().map(|a| {
+                            (a.sample_rate, a.channels, a.samples_per_channel, a.planar.len())
+                        })
                 })
             {
                 let group = *entry.1.get_or_insert_with(|| {
@@ -3923,6 +4067,7 @@ impl<'a> Worker<'a> {
                 self.scheduler.free_page_count(),
                 self.scheduler.free_snapshot_count(),
                 self.scheduler.free_slot_count(),
+                self.scheduler.free_audio_slot_count(),
             );
             let now = std::time::Instant::now();
             let eligible = |incoming: &Incoming| {
@@ -3957,6 +4102,16 @@ impl<'a> Worker<'a> {
             }
             if incoming.prompt.logprobs && self.config.max_top_logprobs == 0 {
                 incoming.reject_admission("logprobs are not available in this model core".into());
+                continue;
+            }
+            if incoming.prompt.data.audio_reference.is_some()
+                && !self.scheduler.has_available_audio_slot()
+            {
+                incoming.blocked = Some(AdmissionBlock::Capacity(resources));
+                match parked {
+                    Some(parked) => self.parked.insert(position, (incoming, parked)),
+                    None => self.pending.insert(position, incoming),
+                }
                 continue;
             }
             let plan_refreshed = if let Some(store) =
@@ -4015,6 +4170,10 @@ impl<'a> Worker<'a> {
             > = migrate_cb.as_mut().map(|cb| {
                 cb as &mut dyn FnMut(&[(crate::cache::PageId, crate::cache::PageId)]) -> Result<()>
             });
+            let effective_cache_salt = incoming
+                .derived_cache_salt
+                .as_deref()
+                .or_else(|| incoming.prompt.cache_salt());
             let admission = if let Some(store) =
                 self.store.as_mut().filter(|_| incoming.host_lookup && !spec.prompt_logprobs)
             {
@@ -4026,7 +4185,7 @@ impl<'a> Worker<'a> {
                         prefill_spans: &incoming.prompt.data.spans,
                         conditioned_images: &incoming.prompt.conditioned_inputs,
                         core_parameters: &incoming.prompt.core_parameters,
-                        cache_salt: incoming.prompt.cache_salt(),
+                        cache_salt: effective_cache_salt,
                         pool_lookup: incoming.pool_lookup.as_ref(),
                         queued_plan: incoming.pool_plan.as_ref(),
                         plan_refreshed,
@@ -4043,7 +4202,7 @@ impl<'a> Worker<'a> {
                     &mut self.scheduler,
                     spec,
                     &incoming.prompt.core_parameters,
-                    incoming.prompt.cache_salt(),
+                    effective_cache_salt,
                     checkpoint_accounting,
                     migrate,
                 )
@@ -4102,6 +4261,21 @@ impl<'a> Worker<'a> {
                 self.scheduler.cancel(handle)?;
                 incoming.fail(error);
                 continue;
+            }
+            if incoming.prompt.data.audio_reference.is_some() {
+                if let Err(error) = self.scheduler.assign_audio_input(handle) {
+                    self.scheduler.cancel(handle)?;
+                    if matches!(error, Error::Admission(AdmissionError::Capacity(_))) {
+                        incoming.blocked = Some(AdmissionBlock::Capacity(resources));
+                        match parked {
+                            Some(parked) => self.parked.insert(position, (incoming, parked)),
+                            None => self.pending.insert(position, incoming),
+                        }
+                    } else {
+                        incoming.fail(error);
+                    }
+                    continue;
+                }
             }
             let consumed = self.scheduler.request(handle)?.consumed_tokens as usize;
             for image in incoming
@@ -4387,6 +4561,87 @@ impl<'a> Worker<'a> {
                 )?;
             }
         }
+        // Validate completion word 7 and AUDIO_PCM_F32 readback presence/bounds
+        // before committing scheduler state so a malformed completion never
+        // leaves the scheduler half-committed.
+        let audio_variant = self
+            .audio_outputs
+            .iter()
+            .find(|v| v.graph_index == completion.graph_index)
+            .cloned();
+        let mut pending_audio_chunks: Vec<(usize, RequestHandle, usize, usize)> = Vec::new();
+        if let Some(ref variant) = audio_variant {
+            let mut active_audio_mask = 0u64;
+            let channels = variant.channels as usize;
+            let max_samples = variant.max_samples_per_step;
+            let lane_elems = channels
+                .checked_mul(max_samples)
+                .ok_or("audio output geometry overflow")?;
+            let readback = completion
+                .outputs
+                .iter()
+                .find(|r| r.buffer_name == variant.buffer);
+            for (row, lane) in measured_step.lanes.iter().enumerate() {
+                let slot = lane.request.slot as usize;
+                let record = &completion.records[slot];
+                if !matches!(record.status, 1 | 2) {
+                    continue;
+                }
+                debug_assert!(slot < crate::execution::REQUEST_LANES);
+                active_audio_mask |= 1u64 << slot;
+                let count = record.validate_audio_output_samples(max_samples)?;
+                if count == 0 {
+                    continue;
+                }
+                let rb = readback.ok_or_else(|| {
+                    Error::execution(
+                        ExecutionError::Completion,
+                        format!(
+                            "missing AUDIO_PCM_F32 readback buffer {:?}",
+                            variant.buffer
+                        ),
+                    )
+                })?;
+                let lane_base = row
+                    .checked_mul(lane_elems)
+                    .ok_or("audio output lane offset overflow")?;
+                let count_bytes = count
+                    .checked_mul(4)
+                    .ok_or("audio output byte count overflow")?;
+                for ch in 0..channels {
+                    let ch_base = ch
+                        .checked_mul(max_samples)
+                        .and_then(|offset| lane_base.checked_add(offset))
+                        .and_then(|elems| elems.checked_mul(4))
+                        .ok_or("audio output channel offset overflow")?;
+                    let ch_end = ch_base
+                        .checked_add(count_bytes)
+                        .ok_or("audio output channel end overflow")?;
+                    if ch_end > rb.bytes.len() {
+                        return Err(Error::execution(
+                            ExecutionError::Completion,
+                            "AUDIO_PCM_F32 readback shorter than declared geometry",
+                        ));
+                    }
+                }
+                pending_audio_chunks.push((slot, lane.request, row, count));
+            }
+            debug_assert!(completion.records.len() <= crate::execution::REQUEST_LANES);
+            for (slot, record) in completion.records.iter().enumerate() {
+                let is_active_audio = (active_audio_mask & (1u64 << slot)) != 0;
+                if !is_active_audio && record.reserved != 0 {
+                    return Err(Error::execution(
+                        ExecutionError::Completion,
+                        "inactive or error completion record reserved field must be zero",
+                    ));
+                }
+            }
+        } else if completion.records.iter().any(|record| record.reserved != 0) {
+            return Err(Error::execution(
+                ExecutionError::Completion,
+                "non-audio completion record reserved field must be zero",
+            ));
+        }
         let mut prefill = 0;
         let mut accepted = 0;
         let mut draft_rounds = 0;
@@ -4446,6 +4701,41 @@ impl<'a> Worker<'a> {
                 completion.speculative_survival.as_ref().map(|rows| rows.as_slice()),
             )?
         };
+        if let Some(audio_variant) = audio_variant
+            && !pending_audio_chunks.is_empty()
+        {
+            let rb = completion
+                .outputs
+                .iter()
+                .find(|r| r.buffer_name == audio_variant.buffer)
+                .expect("validated AUDIO_PCM_F32 readback buffer");
+            let channels = audio_variant.channels as usize;
+            let max_samples = audio_variant.max_samples_per_step;
+            let lane_elems = channels * max_samples;
+            for (slot, request, row, count) in pending_audio_chunks {
+                let lane_base = row * lane_elems;
+                let mut planar = Vec::with_capacity(channels * count);
+                for ch in 0..channels {
+                    let ch_base = (lane_base + ch * max_samples) * 4;
+                    let ch_end = ch_base + count * 4;
+                    for chunk in rb.bytes[ch_base..ch_end].chunks_exact(4) {
+                        planar.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                    }
+                }
+                if let Some(active) = self
+                    .active
+                    .get_mut(slot)
+                    .and_then(Option::as_mut)
+                    .filter(|a| a.request == request)
+                {
+                    active.incoming.emit(GenerationEvent::AudioChunk {
+                        sample_rate: audio_variant.sample_rate,
+                        channels: audio_variant.channels,
+                        planar,
+                    });
+                }
+            }
+        }
         self.metrics
             .progress(prefill, generated.len(), accepted, draft_rounds,
                 verification_drafts, verification_rounds);
@@ -5515,6 +5805,24 @@ impl<'a> Worker<'a> {
             self.preparing_image = None;
             self.scheduler
                 .conditioned_inputs_ready(request.request, false)?;
+        } else if step.kind == GraphKind::AudioEncode {
+            let slot = step.lanes[0].request.slot as usize;
+            let request = self.active[slot]
+                .as_ref()
+                .ok_or("missing active audio_encode request")?;
+            let audio_slot = self
+                .scheduler
+                .request(request.request)?
+                .audio_slot
+                .ok_or("audio_encode request lacks an audio feature slot")?;
+            let audio = request
+                .incoming
+                .prompt
+                .data
+                .audio_reference
+                .as_ref()
+                .ok_or("audio_encode request lacks reference audio")?;
+            inputs.pack_audio_encode(self.config, request.request, audio_slot, audio)?;
         } else {
             crate::model::pack_inputs(
                 inputs,
@@ -5647,7 +5955,9 @@ impl<'a> Worker<'a> {
             return Err("executor refused a reserved scheduler submission".into());
         }
         observe_submission(self.metrics, &self.scheduler, step, executor.outstanding())?;
-        if step.kind.is_text_forward() || step.kind == GraphKind::Vision {
+        if step.kind.is_text_forward()
+            || matches!(step.kind, GraphKind::Vision | GraphKind::AudioEncode)
+        {
             for lane in &step.lanes {
                 if let Some(active) = self.active(lane.request) {
                     active.incoming.record_submission(submitted_ns);
@@ -6396,6 +6706,7 @@ fn next_admission(
         scheduler.free_page_count(),
         scheduler.free_snapshot_count(),
         scheduler.free_slot_count(),
+        scheduler.free_audio_slot_count(),
     );
     parked
         .iter()
@@ -6522,10 +6833,11 @@ fn begin_pool_lookup(
             return false;
         }
     } else {
+        let cache_salt = incoming.effective_cache_salt();
         let Ok(plan) = scheduler.plan_admission_with_core_parameters_and_salt(
             &incoming.spec(),
             &incoming.prompt.core_parameters,
-            incoming.prompt.cache_salt(),
+            cache_salt,
         ) else {
             return false;
         };
@@ -7337,6 +7649,7 @@ mod tests {
                 tml_guard: None,
                 preserve_message_anchor: false,
             },
+            derived_cache_salt: None,
             events,
             admission: Mutex::new(Some(admission)),
             first_token: std::cell::Cell::new(Some(first_token)),
@@ -7381,19 +7694,20 @@ mod tests {
         let (mut incoming, _generation) = stream(2);
         let prompt = &mut incoming.prompt;
         prompt.max_new_tokens = 1_000_000;
-        assert_eq!(prompt.output_event_capacity(128, false).unwrap(), 1_000_003);
-        assert_eq!(prompt.output_event_capacity(128, true).unwrap(), 2_000_003);
+        assert_eq!(prompt.output_event_capacity(128, false, false).unwrap(), 1_000_003);
+        assert_eq!(prompt.output_event_capacity(128, true, false).unwrap(), 2_000_003);
+        assert_eq!(prompt.output_event_capacity(128, false, true).unwrap(), 2_000_005);
         prompt.reasoning_cut = Some(ReasoningCut {
             close: vec![8],
             after: 20,
             output: None,
         });
         prompt.prompt_logprobs = true;
-        assert_eq!(prompt.output_event_capacity(128, true).unwrap(), 2_000_044);
+        assert_eq!(prompt.output_event_capacity(128, true, false).unwrap(), 2_000_044);
         prompt.max_new_tokens = 0;
         prompt.reasoning_cut = None;
-        assert_eq!(prompt.output_event_capacity(128, false).unwrap(), 128);
-        assert!(prompt.output_event_capacity(usize::MAX, true).is_err());
+        assert_eq!(prompt.output_event_capacity(128, false, false).unwrap(), 128);
+        assert!(prompt.output_event_capacity(usize::MAX, true, false).is_err());
     }
 
     #[test]
@@ -8523,7 +8837,7 @@ mod tests {
             graphs: Vec::new(),
             async_transfer_channels: 0,
             queued_upload_module: None,
-            peer_copy_graphs: Vec::new(), video_outputs: Vec::new(),
+            peer_copy_graphs: Vec::new(), video_outputs: Vec::new(), audio_output_graphs: Vec::new(),
             tuning_graphs: Vec::new(),
             persistent_workers: Vec::new(),
         };
