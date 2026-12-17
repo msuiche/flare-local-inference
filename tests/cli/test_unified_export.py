@@ -1866,3 +1866,609 @@ serve_mod._export_unified(
             break
         time.sleep(0.02)
     assert not alive, f"detached root child {child_pid} survived SIGTERM of _export_unified"
+
+
+def test_parse_and_validate_tp_int_schedule():
+    from ignition.errors import UsageError
+    from ignition.parameters import (
+        parse_tp_int_schedule,
+        resolve_tp_int_value,
+        validate_tp_int_schedule,
+    )
+
+    assert parse_tp_int_schedule("32", flag="--max-concurrency", min_value=1, max_value=64) == 32
+    assert parse_tp_int_schedule(16, flag="--max-concurrency", min_value=1, max_value=64) == 16
+    assert parse_tp_int_schedule("1:32,2:64", flag="--max-concurrency", min_value=1, max_value=64) == {1: 32, 2: 64}
+    assert parse_tp_int_schedule("2:64", flag="--max-concurrency", min_value=1, max_value=64) == {2: 64}
+
+    validate_tp_int_schedule({1: 32, 2: 64}, tp_sizes=(1, 2), flag="--max-concurrency")
+    assert resolve_tp_int_value({2: 64}, tp=1, tp_sizes=(1, 2), default=32, flag="--max-concurrency") == (32, False)
+    assert resolve_tp_int_value({2: 64}, tp=2, tp_sizes=(1, 2), default=32, flag="--max-concurrency") == (64, True)
+
+    with pytest.raises(UsageError, match="requires --tp"):
+        validate_tp_int_schedule({1: 32}, tp_sizes=(), flag="--max-concurrency")
+    with pytest.raises(UsageError, match="outside --tp"):
+        validate_tp_int_schedule({1: 32, 4: 64}, tp_sizes=(1, 2), flag="--max-concurrency")
+    with pytest.raises(UsageError, match="duplicate"):
+        parse_tp_int_schedule("1:32,1:64", flag="--max-concurrency")
+    with pytest.raises(UsageError, match="1 through 64"):
+        parse_tp_int_schedule("1:32,2:128", flag="--max-concurrency", min_value=1, max_value=64)
+    with pytest.raises(UsageError, match="1 through 64"):
+        parse_tp_int_schedule("1:0", flag="--max-concurrency", min_value=1, max_value=64)
+    with pytest.raises(UsageError, match="invalid"):
+        parse_tp_int_schedule("1:32,bad", flag="--max-concurrency")
+
+
+def test_export_unified_resolves_per_tp_max_concurrency_and_variant_stripping(tmp_path, monkeypatch):
+    from dataclasses import dataclass, replace
+    from ignition.cli import serve as serve_mod
+    from ignition.parameters import (
+        ParameterContext,
+        ParameterGroup,
+        RecipeParameters,
+        UnifiedExportVariant,
+    )
+
+    @dataclass(frozen=True)
+    class _OffloadGroup(ParameterGroup):
+        enabled: bool = True
+        offload_only: bool = False
+
+        def adjust_resolved(self, root, context):
+            if self.enabled and self.offload_only and "--max-concurrency" not in context.explicit_flags:
+                return replace(root, max_concurrency=4)
+            return root
+
+        def unified_export_variants(self, context, *, kernel_cache, staging_dir=None):
+            if not self.enabled or self.offload_only:
+                return None
+            return (
+                UnifiedExportVariant(
+                    label="resident",
+                    group=replace(self, enabled=False, offload_only=False),
+                    strip_flags=("--enable-offload",),
+                    extra_args=(),
+                ),
+                UnifiedExportVariant(
+                    label="offload",
+                    group=replace(self, enabled=True, offload_only=True),
+                    strip_flags=("--max-concurrency",),
+                    extra_args=("--offload-only",),
+                ),
+            )
+
+    @dataclass(frozen=True)
+    class _Params(RecipeParameters):
+        max_concurrency: int = 32
+        max_concurrency_limit: int = 64
+        offload: _OffloadGroup = _OffloadGroup()
+
+    planned: list[tuple[str, int, frozenset[str]]] = []
+    launched: list[tuple[str, list[str]]] = []
+
+    def fake_derive(cfg, model, host, *, gpus=None, parameters=None, tuning_gpus=None, explicit_flags=frozenset(), lcm_shards=None):
+        planned.append((gpus, parameters.max_concurrency, explicit_flags))
+        return SimpleNamespace()
+
+    def fake_runner(cmd, *, label):
+        launched.append((label, list(cmd)))
+
+    def fake_assemble(child_dirs, combined_dir, **kwargs):
+        combined_dir.mkdir(parents=True, exist_ok=True)
+        return SimpleNamespace(payloads=1)
+
+    def fake_convert(combined_dir, cache, **kwargs):
+        return SimpleNamespace(entry_path=cache / "entry")
+
+    monkeypatch.setattr(serve_mod, "derive", fake_derive)
+    monkeypatch.setattr(serve_mod.Host, "discover", classmethod(lambda cls: SimpleNamespace(gpus=(SimpleNamespace(index=0), SimpleNamespace(index=3)))))
+    monkeypatch.setattr(serve_mod, "_publisher", lambda *a, **k: SimpleNamespace(development=False, namespace="dev"))
+    monkeypatch.setattr("ignition.cli.publishing._public_profiles", lambda *a, **k: {})
+    monkeypatch.setattr("ignition.preparation.core_snapshot.payload_assemble_lcm", fake_assemble)
+    monkeypatch.setattr("ignition.preparation.core_snapshot.payload_convert_cache", fake_convert)
+
+    params = _Params()
+    ctx = ParameterContext(
+        root=params,
+        defaults=params,
+        tp_sizes=(1, 2),
+        explicit_flags=frozenset({"--max-concurrency"}),
+        command="export",
+    )
+    model = SimpleNamespace(
+        recipe=SimpleNamespace(export_repository=None, parameters=params),
+        checkpoint=SimpleNamespace(alias="demo"),
+        cached=lambda hub: True,
+        directory=None,
+    )
+    cfg = SimpleNamespace(
+        directory=lambda name: tmp_path / name,
+        reserve_bytes=0,
+        max_concurrency=lambda alias, default: SimpleNamespace(value=default),
+    )
+    args = SimpleNamespace(
+        ranks=1, rendezvous=None, gpus="0,3", tuning_gpus=None,
+        no_weights=False, reuse_weights=False, roce_ring=False, roce_chain=False,
+        fail_on_divergence=False,
+        _explicit_flags={
+            "max_concurrency": "--max-concurrency",
+            "enable_offload": "--enable-offload",
+            "autotune_effort": "--autotune-effort",
+        },
+        _raw_argv=[
+            "export", "demo", "--tp", "1,2", "--gpus", "0,3",
+            "--max-concurrency", "2:64", "--enable-offload", "--autotune-effort", "audit",
+        ],
+        _option_arities={
+            "--max-concurrency": OptionArity(1, 1),
+            "--enable-offload": OptionArity(0, 0),
+            "--autotune-effort": OptionArity(1, 1),
+        },
+    )
+
+    rc = serve_mod._export_unified(
+        args, cfg, model, None, cache=tmp_path / "core_cache",
+        repository=None, parameters=params, context=ctx, tp_sizes=(1, 2),
+        max_concurrency_schedule={2: 64}, runner=fake_runner,
+    )
+    assert rc == 0
+    # Planned: TP1 resident=32 (default), TP1 offload=4 (clamped), TP2 resident=64 (explicit), TP2 offload=4 (clamped).
+    assert [(g, mc) for g, mc, _ in planned] == [("0", 32), ("0", 4), ("0,3", 64), ("0,3", 4)]
+    assert planned[0][2] == frozenset({"--autotune-effort"})
+    assert planned[1][2] == frozenset({"--enable-offload", "--offload-only", "--autotune-effort"})
+    assert planned[2][2] == frozenset({"--max-concurrency", "--autotune-effort"})
+    assert planned[3][2] == frozenset({"--enable-offload", "--offload-only", "--autotune-effort"})
+
+    by_label = {label: cmd for label, cmd in launched}
+    # TP1 resident omits --max-concurrency (default 32), TP2 resident receives scalar 64, offload strips it.
+    assert "--max-concurrency" not in by_label["tp1-resident"]
+    assert "--max-concurrency" not in by_label["tp1-offload"]
+    tp2_res = by_label["tp2-resident"]
+    assert tp2_res[tp2_res.index("--max-concurrency") + 1] == "64"
+    assert "--max-concurrency" not in by_label["tp2-offload"]
+
+
+def test_flags_from_extra_args_respects_option_arities():
+    from dataclasses import dataclass, replace
+    from ignition.parameters import (
+        ParameterContext,
+        ParameterGroup,
+        RecipeParameters,
+        UnifiedExportVariant,
+        VisionParameters,
+        flags_from_extra_args,
+        param,
+    )
+
+    arities = {
+        "--ext": OptionArity(1, 1),
+        "--offload-only": OptionArity(0, 0),
+        "--toy-compression": OptionArity(0, 1, frozenset({"csf", "native"})),
+    }
+    assert flags_from_extra_args(
+        ("--ext", "--image-concurrency", "--offload-only"),
+        arities=arities,
+    ) == frozenset({"--ext", "--offload-only"})
+    assert flags_from_extra_args(
+        ("--ext=--image-concurrency", "--offload-only"),
+        arities=arities,
+    ) == frozenset({"--ext", "--offload-only"})
+    assert flags_from_extra_args(
+        ("--toy-compression", "csf", "--offload-only"),
+        arities=arities,
+    ) == frozenset({"--toy-compression", "--offload-only"})
+    assert flags_from_extra_args(
+        ("--toy-compression", "--offload-only"),
+        arities=arities,
+    ) == frozenset({"--toy-compression", "--offload-only"})
+    assert flags_from_extra_args(
+        ("--offload-only", "--", "--image-concurrency"),
+        arities=arities,
+    ) == frozenset({"--offload-only"})
+
+    seen_explicit: list[frozenset[str]] = []
+
+    @dataclass(frozen=True)
+    class _ExtGroup(ParameterGroup):
+        ext: str | None = param(None, flag="--ext", value_type=str)
+
+        def adjust_resolved(self, root, context):
+            seen_explicit.append(context.explicit_flags)
+            return root
+
+        def unified_export_variants(self, context, *, kernel_cache, staging_dir=None):
+            return (
+                UnifiedExportVariant(
+                    label="v0",
+                    group=self,
+                    strip_flags=(),
+                    extra_args=("--ext", "--image-concurrency"),
+                ),
+            )
+
+    @dataclass(frozen=True)
+    class _VisionExtParams(RecipeParameters):
+        vision: VisionParameters = VisionParameters(separable_encoder=True, language_model_only=True)
+        ext_group: _ExtGroup = _ExtGroup()
+
+    params = _VisionExtParams()
+    ctx = ParameterContext(root=params, defaults=params, explicit_flags=frozenset({"--language-model-only"}), command="export")
+    entries = params.unified_export_entries(ctx, kernel_cache=None)
+    assert entries is not None and len(entries) == 1
+    assert seen_explicit == [frozenset({"--language-model-only", "--ext"})]
+    # Validate confirms "--image-concurrency" was not spuriously injected alongside "--language-model-only".
+    entries[0].parameters.validate(replace(ctx, root=entries[0].parameters, explicit_flags=seen_explicit[0]))
+
+
+def _make_export_recipe(name: str, alias: str, parameters, *, max_images: int = 0):
+    from types import MappingProxyType
+    from ignition.declaration import Checkpoint, RankCosts, Recipe, SamplingDefaults
+
+    gib = 1 << 30
+    mib = 1 << 20
+    checkpoint = Checkpoint(
+        alias=alias,
+        repository=f"example/{alias}",
+        revision="a" * 40,
+        architecture=f"{name.title()}ForCausalLM",
+        stored_bytes=16 * gib,
+        device_bytes=16 * gib,
+        draft_bytes=gib if parameters.speculation is not None else 0,
+    )
+    ranks = MappingProxyType({
+        1: RankCosts(
+            16 * mib,
+            2 * mib,
+            2 * gib,
+            vision_bytes=gib if max_images else 0,
+            vision_slot_bytes=64 * mib if max_images else 0,
+        ),
+        2: RankCosts(
+            8 * mib,
+            mib,
+            2 * gib,
+            vision_bytes=gib if max_images else 0,
+            vision_slot_bytes=64 * mib if max_images else 0,
+        ),
+    })
+    return Recipe(
+        name=name,
+        served_model_name=alias,
+        checkpoints=(checkpoint,),
+        context=131072,
+        page_tokens=64,
+        parameters=parameters,
+        ranks=ranks,
+        plain_ranks=ranks if parameters.speculation is not None else MappingProxyType({}),
+        max_images=max_images,
+        prepare=lambda *args, **kwargs: None,
+        usage=lambda prepared: (),
+        sampling_defaults=SamplingDefaults(temperature=1.0, top_p=1.0, top_k=-1),
+    )
+
+
+def _wire_export_e2e(tmp_path, monkeypatch, recipe, *, default_mc_config: int | None = None):
+    from ignition import planning
+    from ignition.cli import serve as serve_mod
+    from ignition.cli.config import Configuration
+    from ignition.registry import ResolvedModel
+
+    gib = 1 << 30
+    raw_cfg: dict = {
+        "paths": {
+            "hub_cache": str(tmp_path / "hub"),
+            "kernel_cache": str(tmp_path / "kernels"),
+            "core_cache": str(tmp_path / "cores"),
+            "export_staging": str(tmp_path / "staging"),
+        },
+    }
+    if default_mc_config is not None:
+        raw_cfg["defaults"] = {"max_concurrency": default_mc_config}
+    cfg = Configuration(tmp_path / "config.toml", raw_cfg, True)
+
+    resolved_model = ResolvedModel(
+        recipe=recipe,
+        checkpoint=recipe.checkpoints[0],
+        directory=None,
+    )
+    monkeypatch.setattr(ResolvedModel, "cached", lambda self, hub: True)
+    monkeypatch.setattr(serve_mod.Configuration, "load", lambda path: cfg)
+    monkeypatch.setattr(serve_mod, "resolve_model", lambda c, m: resolved_model)
+    gpus = tuple(
+        planning.Gpu(index, "Test GPU", f"GPU-{index}", 96 * gib, 90 * gib, (12, 0))
+        for index in range(4)
+    )
+    monkeypatch.setattr(serve_mod.Host, "discover", classmethod(lambda cls: serve_mod.Host(gpus, None)))
+    monkeypatch.setattr(serve_mod, "_publisher", lambda *a, **k: SimpleNamespace(development=False, namespace="dev"))
+    monkeypatch.setattr("ignition.cli.publishing._public_profiles", lambda *a, **k: {})
+    monkeypatch.setattr(
+        "ignition.preparation.core_snapshot.payload_assemble_lcm",
+        lambda child_dirs, combined_dir, **kw: (
+            combined_dir.mkdir(parents=True, exist_ok=True),
+            SimpleNamespace(payloads=len(child_dirs)),
+        )[1],
+    )
+    monkeypatch.setattr(
+        "ignition.preparation.core_snapshot.payload_convert_cache",
+        lambda combined_dir, cache, **kw: SimpleNamespace(entry_path=cache / "entry"),
+    )
+
+    planned: list[tuple[str | None, object, frozenset[str]]] = []
+    launched: list[tuple[str, list[str]]] = []
+    real_derive = serve_mod.derive
+
+    def spy_derive(configuration, model, host, *, gpus=None, parameters=None, tuning_gpus=None,
+                   cache_states=None, explicit_flags=frozenset(), lcm_shards=None):
+        plan = real_derive(
+            configuration, model, host, gpus=gpus, parameters=parameters,
+            tuning_gpus=tuning_gpus, cache_states=cache_states,
+            explicit_flags=explicit_flags, lcm_shards=lcm_shards,
+        )
+        planned.append((gpus, parameters, explicit_flags))
+        return plan
+
+    monkeypatch.setattr(serve_mod, "derive", spy_derive)
+    real_export_unified = serve_mod._export_unified
+
+    def spy_export_unified(*args, **kwargs):
+        kwargs.setdefault("runner", lambda cmd, *, label: launched.append((label, list(cmd))))
+        return real_export_unified(*args, **kwargs)
+
+    monkeypatch.setattr(serve_mod, "_export_unified", spy_export_unified)
+    return cfg, resolved_model, planned, launched
+
+
+def test_serve_export_multi_tp_schedule_validates_per_tp_not_unscheduled_fallback(tmp_path, monkeypatch):
+    from ignition.cli import parse_args, serve as serve_mod
+    from ignition.errors import UsageError
+    from ignition.parameters import RecipeParameters, SpeculationParameters, VisionParameters
+
+    # 1. Vision model (default max_concurrency=4) with --max-concurrency 1:16,2:64 --image-concurrency 8.
+    vision_recipe = _make_export_recipe(
+        "vision-demo",
+        "vision-demo",
+        RecipeParameters(
+            max_concurrency=4,
+            max_concurrency_limit=64,
+            vision=VisionParameters(separable_encoder=True),
+        ),
+        max_images=4,
+    )
+    _, _, planned, launched = _wire_export_e2e(tmp_path / "vision", monkeypatch, vision_recipe)
+    args = parse_args(
+        [
+            "export", "vision-demo", "--tp", "1,2", "--gpus", "0,3",
+            "--max-concurrency", "1:16,2:64", "--image-concurrency", "8",
+        ],
+        recipes=(vision_recipe,),
+    )
+    assert serve_mod.export(args) == 0
+    assert [(g, p.max_concurrency, p.vision.image_concurrency) for g, p, _ in planned] == [
+        ("0", 16, 8),
+        ("0,3", 64, 8),
+    ]
+    by_label = {label: cmd for label, cmd in launched}
+    assert by_label["tp1"][by_label["tp1"].index("--max-concurrency") + 1] == "16"
+    assert by_label["tp2"][by_label["tp2"].index("--max-concurrency") + 1] == "64"
+
+    # Unlisted TP1 falls back to default 4, so --image-concurrency 8 must still be rejected up front.
+    launched.clear()
+    bad_vision_args = parse_args(
+        [
+            "export", "vision-demo", "--tp", "1,2", "--gpus", "0,3",
+            "--max-concurrency", "2:64", "--image-concurrency", "8",
+        ],
+        recipes=(vision_recipe,),
+    )
+    with pytest.raises(UsageError, match="--image-concurrency"):
+        serve_mod.export(bad_vision_args)
+    assert launched == []
+
+    # 2. Packed speculation (default max_concurrency=32) with --max-concurrency 1:4,2:8 --speculative-graph-budget 10.
+    spec_recipe = _make_export_recipe(
+        "spec-demo",
+        "spec-demo",
+        RecipeParameters(
+            max_concurrency=32,
+            max_concurrency_limit=64,
+            speculation=SpeculationParameters(
+                draft_tokens=3,
+                max_draft_tokens=3,
+                token_capacity=128,
+                packed_verification=True,
+            ),
+        ),
+    )
+    _, _, planned_spec, launched_spec = _wire_export_e2e(tmp_path / "spec", monkeypatch, spec_recipe)
+    spec_args = parse_args(
+        [
+            "export", "spec-demo", "--tp", "1,2", "--gpus", "0,3",
+            "--max-concurrency", "1:4,2:8", "--speculative-graph-budget", "10",
+        ],
+        recipes=(spec_recipe,),
+    )
+    assert serve_mod.export(spec_args) == 0
+    assert [(g, p.max_concurrency, p.speculation.graph_budget) for g, p, _ in planned_spec] == [
+        ("0", 4, 10),
+        ("0,3", 8, 10),
+    ]
+    spec_cmds = {label: cmd for label, cmd in launched_spec}
+    assert spec_cmds["tp1"][spec_cmds["tp1"].index("--max-concurrency") + 1] == "4"
+    assert spec_cmds["tp2"][spec_cmds["tp2"].index("--max-concurrency") + 1] == "8"
+
+    # 3. Config [defaults] max_concurrency=16 exceeds model max_concurrency_limit=8, but schedule overrides every TP.
+    capped_recipe = _make_export_recipe(
+        "capped-demo",
+        "capped-demo",
+        RecipeParameters(max_concurrency=4, max_concurrency_limit=8),
+    )
+    _, _, planned_cap, launched_cap = _wire_export_e2e(
+        tmp_path / "capped", monkeypatch, capped_recipe, default_mc_config=16,
+    )
+    cap_args = parse_args(
+        ["export", "capped-demo", "--tp", "1,2", "--gpus", "0,3", "--max-concurrency", "1:4,2:8"],
+        recipes=(capped_recipe,),
+    )
+    assert serve_mod.export(cap_args) == 0
+    assert [(g, p.max_concurrency) for g, p, _ in planned_cap] == [("0", 4), ("0,3", 8)]
+
+    # Unlisted TP1 falls back to config default 16 > limit 8 and must be rejected up front.
+    launched_cap.clear()
+    bad_cap_args = parse_args(
+        ["export", "capped-demo", "--tp", "1,2", "--gpus", "0,3", "--max-concurrency", "2:8"],
+        recipes=(capped_recipe,),
+    )
+    with pytest.raises(UsageError, match="1 through 8"):
+        serve_mod.export(bad_cap_args)
+    assert launched_cap == []
+
+
+def test_serve_export_single_variant_partial_schedule_matches_child_adjust_resolved(tmp_path, monkeypatch):
+    from dataclasses import dataclass, replace
+    from ignition.cli import parse_args, serve as serve_mod
+    from ignition.cli.preparation import resolve_parameters
+    from ignition.parameters import ParameterGroup, RecipeParameters, param
+
+    @dataclass(frozen=True)
+    class _SingleVariantOffload(ParameterGroup):
+        enabled: bool = param(False, flag="--enable-offload", value_type=bool)
+        offload_only: bool = param(False, flag="--offload-only", value_type=bool)
+        derived_half: int = param(0, cli=False, value_type=int)
+
+        def adjust_resolved(self, root, context):
+            adjusted = root
+            if self.enabled and self.offload_only and "--max-concurrency" not in context.explicit_flags:
+                adjusted = replace(adjusted, max_concurrency=4)
+            return replace(
+                adjusted,
+                offload=replace(self, derived_half=adjusted.max_concurrency // 2),
+            )
+
+    @dataclass(frozen=True)
+    class _OffloadParams(RecipeParameters):
+        offload: _SingleVariantOffload = _SingleVariantOffload()
+
+    recipe = _make_export_recipe(
+        "offload-demo",
+        "offload-demo",
+        _OffloadParams(max_concurrency=32, max_concurrency_limit=64),
+    )
+    cfg, resolved_model, planned, launched = _wire_export_e2e(tmp_path, monkeypatch, recipe)
+    args = parse_args(
+        [
+            "export", "offload-demo", "--tp", "1,2", "--gpus", "0,3",
+            "--enable-offload", "--offload-only", "--max-concurrency", "2:64",
+        ],
+        recipes=(recipe,),
+    )
+    assert serve_mod.export(args) == 0
+
+    # Parent planning must run adjust_resolved per TP: TP1 clamps to 4 (half=2), TP2 keeps 64 (half=32).
+    assert [(g, p.max_concurrency, p.offload.derived_half) for g, p, _ in planned] == [
+        ("0", 4, 2),
+        ("0,3", 64, 32),
+    ]
+    assert "--max-concurrency" not in planned[0][2]
+    assert "--max-concurrency" in planned[1][2]
+    assert "--enable-offload" in planned[0][2] and "--offload-only" in planned[0][2]
+
+    # Re-parse each child's rewritten argv to confirm parent planning matches child resolution exactly.
+    by_label = {label: cmd for label, cmd in launched}
+    for (label, planned_params) in (("tp1", planned[0][1]), ("tp2", planned[1][1])):
+        cmd = by_label[label]
+        child_tokens = cmd[cmd.index("export"):]
+        child_args = parse_args(child_tokens, recipes=(recipe,))
+        child_params = resolve_parameters(resolved_model, child_args, cfg, multi_host=False)
+        assert child_params.max_concurrency == planned_params.max_concurrency
+        assert child_params.offload.derived_half == planned_params.offload.derived_half
+
+
+def test_variant_extra_args_max_concurrency_precedence_and_single_tp_int_rewrite(tmp_path, monkeypatch):
+    from dataclasses import dataclass, replace
+    from ignition.cli import parse_args, serve as serve_mod
+    from ignition.parameters import ParameterGroup, RecipeParameters, UnifiedExportVariant, param
+
+    @dataclass(frozen=True)
+    class _OverrideGroup(ParameterGroup):
+        enabled: bool = param(False, flag="--enable-override", value_type=bool)
+
+        def unified_export_variants(self, context, *, kernel_cache, staging_dir=None):
+            if not self.enabled:
+                return None
+            return (
+                UnifiedExportVariant(
+                    label="override",
+                    group=replace(self, enabled=False),
+                    strip_flags=("--enable-override",),
+                    extra_args=("--max-concurrency", "8"),
+                ),
+            )
+
+    @dataclass(frozen=True)
+    class _Params(RecipeParameters):
+        override: _OverrideGroup = _OverrideGroup()
+
+    recipe = _make_export_recipe(
+        "override-demo",
+        "override-demo",
+        _Params(max_concurrency=32, max_concurrency_limit=64),
+    )
+    _, _, _, launched = _wire_export_e2e(tmp_path / "override", monkeypatch, recipe)
+    args = parse_args(
+        [
+            "export", "override-demo", "--tp", "1,2", "--gpus", "0,3",
+            "--enable-override", "--max-concurrency", "2:64",
+        ],
+        recipes=(recipe,),
+    )
+    assert serve_mod.export(args) == 0
+    by_label = {label: cmd for label, cmd in launched}
+    for label in ("tp1-override", "tp2-override"):
+        cmd = by_label[label]
+        # Variant extra_args --max-concurrency 8 must not be overridden by a trailing schedule value.
+        mc_indices = [i for i, tok in enumerate(cmd) if tok == "--max-concurrency"]
+        assert len(mc_indices) == 1
+        assert cmd[mc_indices[0] + 1] == "8"
+
+    # Single-TP non-unified export rewrites args.max_concurrency to int (not str).
+    plain_recipe = _make_export_recipe("plain-demo", "plain-demo", RecipeParameters(max_concurrency=16, max_concurrency_limit=64))
+    _wire_export_e2e(tmp_path / "single", monkeypatch, plain_recipe)
+    seen_prepare_mc: list[object] = []
+    monkeypatch.setattr(
+        serve_mod,
+        "_prepare",
+        lambda a, destination=None: (
+            seen_prepare_mc.append(a.max_concurrency),
+            (0, SimpleNamespace(entry_path=tmp_path / "entry")),
+        )[1],
+    )
+    single_args = parse_args(
+        ["export", "plain-demo", "--tp", "2", "--gpus", "0,3", "--max-concurrency", "2:48"],
+        recipes=(plain_recipe,),
+    )
+    assert serve_mod.export(single_args) == 0
+    assert seen_prepare_mc == [48]
+    assert type(seen_prepare_mc[0]) is int
+
+
+def test_max_concurrency_help_describes_per_tp_schedule_only_on_export():
+    from ignition.cli import _parser, _subcommand_parser, parse_args
+    from ignition.parameters import RecipeParameters
+
+    recipe = _make_export_recipe("help-demo", "help-demo", RecipeParameters(max_concurrency=16, max_concurrency_limit=64))
+    export_help = _subcommand_parser(
+        _parser(recipes=(recipe,), recipe=recipe, checkpoint=recipe.checkpoints[0]),
+        "export",
+    ).format_help()
+    bench_help = _subcommand_parser(
+        _parser(recipes=(recipe,), recipe=recipe, checkpoint=recipe.checkpoints[0]),
+        "bench",
+    ).format_help()
+
+    assert "N|TP:N,..." in export_help
+    assert "TP:N,... per-TP schedule with --tp" in export_help
+    assert "N|TP:N,..." not in bench_help
+    assert "per-TP schedule" not in bench_help
+
+    with pytest.raises(SystemExit):
+        parse_args(["bench", "help-demo", "--max-concurrency", "1:16"], recipes=(recipe,))

@@ -43,7 +43,10 @@ def resolve_model(configuration: Configuration, name: str | None, *, recipes=Non
 
 
 def resolve_parameters(model: ResolvedModel, args, configuration: Configuration | None = None, *,
-                       multi_host: bool = False, lcm_shards: int | None = None) -> RecipeParameters:
+                       multi_host: bool = False, lcm_shards: int | None = None,
+                       tp_sizes: tuple[int, ...] = (),
+                       world_size: int | None = None,
+                       command: str | None = None) -> RecipeParameters:
     """Resolve `model.recipe.parameters` from CLI arguments and static host configuration."""
     from ignition.preparation.core_snapshot import current_lcm_shards
 
@@ -54,19 +57,28 @@ def resolve_parameters(model: ResolvedModel, args, configuration: Configuration 
     )
     if effective_lcm_shards is None:
         effective_lcm_shards = current_lcm_shards()
+    effective_command = getattr(args, "command", None) if command is None else command
     context = ParameterContext(
         recipe=model.recipe,
         checkpoint=model.checkpoint,
         root=model.recipe.parameters,
         defaults=model.recipe.parameters,
+        world_size=world_size,
         lcm_shards=effective_lcm_shards,
+        tp_sizes=tuple(tp_sizes),
         explicit_flags=explicit_flags_from_args(args),
-        command=getattr(args, "command", None),
+        command=effective_command,
     )
-    resolved = model.recipe.parameters.resolve(args, configuration, model.checkpoint.alias, context)
+    if type(model.recipe.parameters).resolve is RecipeParameters.resolve:
+        resolved, effective_explicit = model.recipe.parameters._resolve_with_explicit(
+            args, configuration, model.checkpoint.alias, context,
+        )
+    else:
+        resolved = model.recipe.parameters.resolve(args, configuration, model.checkpoint.alias, context)
+        effective_explicit = context.explicit_flags
     if multi_host != resolved.multi_host:
         resolved = replace(resolved, multi_host=multi_host)
-    resolved.validate(replace(context, root=resolved))
+    resolved.validate(replace(context, root=resolved, explicit_flags=effective_explicit))
     return resolved
 
 
