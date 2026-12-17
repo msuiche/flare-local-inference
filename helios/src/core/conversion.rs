@@ -291,7 +291,10 @@ fn verify_stored_data(payloads: &reader::PayloadFiles, progress: &StartupProgres
         .iter()
         .try_fold(0u64, |total, (_, slice)| add_bytes(total, slice.len()))?;
     let phase = progress.phase("Verify stored data", Some(total));
-    payloads.verify_with_progress(&|bytes| phase.advance_bytes(bytes))?;
+    payloads.verify_with_progress(&|bytes| {
+        phase.advance_bytes(bytes);
+        phase.check_cancelled()
+    })?;
     phase.finish(format!("{total} source bytes verified"));
     Ok(())
 }

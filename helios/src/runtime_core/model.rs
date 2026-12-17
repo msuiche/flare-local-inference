@@ -936,6 +936,7 @@ impl NativeModel {
         progress: &StartupProgress,
         agree: &mut dyn CacheAgreement,
     ) -> Result<Self> {
+        progress.check_cancelled()?;
         let (mut catalog, mut phase) = LoadCatalog::open(authorized, devices, options, progress)?;
         let mut active = catalog.prepared_active;
         loop {
@@ -1152,6 +1153,7 @@ impl NativeModel {
         active: usize,
         phase: crate::startup::Phase,
     ) -> Result<ControlFlow<Self, usize>> {
+        progress.check_cancelled()?;
         let StagedCatalog {
             prepared,
             peer_readers,
@@ -1243,7 +1245,10 @@ impl NativeModel {
                 })
                 .flatten(),
         );
-        unsafe {
+        // Keep ownership outside the fallible load so cancellation can report
+        // whether every rank drained after the scoped loaders joined.
+        let result = (|| unsafe {
+            progress.check_cancelled()?;
             let phase = progress.phase(
                 if devices.len() == 1 {
                     "Initialize GPU"
@@ -1268,6 +1273,7 @@ impl NativeModel {
             let reserve_codec_partition = options.prefix_cache.enabled()
                 && options.prefix_cache.compression == crate::offload::KvCompression::Gpu;
             for (core, device) in cores.iter().zip(devices) {
+                progress.check_cancelled()?;
                 model.ranks.push(NativeResources::initialize_with_options(
                     core,
                     *device,
@@ -1563,6 +1569,7 @@ impl NativeModel {
                 host_payload_bytes = host_payload_bytes
                     .saturating_add(core.strided_read_bytes_for(Memory::MappedHost));
             }
+            progress.check_cancelled()?;
             let overlap_host_alloc = host_bytes > 0
                 && device_payload_bytes > 0
                 && model.ranks.iter().any(|rank| !rank.host_vmm);
@@ -1615,6 +1622,7 @@ impl NativeModel {
                 pool.reach(flare_selene::pool::STARTUP_WAIT)?;
                 phase.finish("manager reached");
             }
+            progress.check_cancelled()?;
             let device_plans: Vec<super::payload::DeviceLoadPlan> = model
                 .ranks
                 .iter()
@@ -1822,6 +1830,7 @@ impl NativeModel {
             let prepared = {
                 let mut prepare_embeddings =
                     |model: &mut Self, stage_progress: &StartupProgress| -> Result<()> {
+                        stage_progress.check_cancelled()?;
                         if !has_engram {
                             return Ok(());
                         }
@@ -1954,6 +1963,7 @@ impl NativeModel {
                                           cores: &mut [Core],
                                           stage_progress: &StartupProgress|
                  -> Result<ControlFlow<PreparedRuntime, usize>> {
+                    stage_progress.check_cancelled()?;
                     Files::release_page_cache(files);
                     use super::memory::{CacheSizing, CacheSizingMode};
                     let mut slots = match selected.get() {
@@ -1961,6 +1971,7 @@ impl NativeModel {
                         ControlFlow::Break(slots) => slots,
                     };
                     let planned = loop {
+                        stage_progress.check_cancelled()?;
                         let mut commit = true;
                         if options.max_concurrency.is_none()
                             && slots > 1
@@ -2029,6 +2040,7 @@ impl NativeModel {
                                 "automatic {slots} of {prepared_active} for KV cache"
                             ));
                     }
+                    stage_progress.check_cancelled()?;
                     model.prepare_offload(
                         options,
                         stage_progress,
@@ -2253,6 +2265,7 @@ impl NativeModel {
                 ControlFlow::Break(ready) => ready,
                 ControlFlow::Continue(smaller) => return Ok(ControlFlow::Continue(smaller)),
             };
+            progress.check_cancelled()?;
             model.prepare_async_transfers(
                 files,
                 cores,
@@ -2264,16 +2277,31 @@ impl NativeModel {
                 let phase = progress.phase("Prepare embedding tables", None);
                 attach_engram_groups(&mut model, loaded_groups, phase)?;
             }
+            progress.check_cancelled()?;
             model.initialize_vmm_sleep(
                 files.path(),
                 &cores,
                 device_plans,
                 &prepared.capacity_publication,
             )?;
-        }
-        #[cfg(feature = "server")]
-        {
-            model.preloaded_frontend = frontend_preload.join();
+            #[cfg(feature = "server")]
+            {
+                model.preloaded_frontend = frontend_preload.join();
+            }
+            progress.check_cancelled()?;
+            Ok(ControlFlow::Break(()))
+        })();
+        match result {
+            Ok(ControlFlow::Break(())) => {}
+            Ok(ControlFlow::Continue(smaller)) => {
+                model.teardown()?;
+                return Ok(ControlFlow::Continue(smaller));
+            }
+            Err(error @ crate::Error::Execution(crate::ExecutionError::LoadCancelled)) => {
+                model.teardown()?;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
         }
         #[cfg(target_os = "linux")]
         {
@@ -2369,13 +2397,14 @@ fn run_overlapped_host_startup<S, H, C>(
 where
     H: Send,
 {
-    let (bg_progress, bg_observation) = StartupProgress::observed();
+    let (bg_progress, bg_observation) = progress.background();
     let (host_load_result, runtime_result) = thread::scope(|scope| {
         let load_phase_ref = &load_phase;
         let host_loader = thread::Builder::new()
             .name("flare-host-payload".into())
             .spawn_scoped(scope, move || run_host_loader(load_phase_ref));
         let runtime_result = (|| -> Result<OverlapPrepared<C>> {
+            bg_progress.check_cancelled()?;
             register_host(state)?;
             if has_peer_allocations || cancel.load(std::sync::atomic::Ordering::Acquire) {
                 return Ok(OverlapPrepared::Deferred);
@@ -2408,6 +2437,7 @@ where
         progress,
         &bg_observation,
     )?;
+    progress.check_cancelled()?;
     on_host_loaded(state, host_output)?;
     load_phase.finish(format!(
         "{:.1} GiB",
@@ -2538,6 +2568,7 @@ impl NativeModel {
         }
         // Start all rank workers concurrently so per-rank fixed I/O buffer registration runs in
         // parallel while guaranteeing every worker reaches `Running` before tuning graphs launch.
+        phase.check_cancelled()?;
         phase.detail("starting transfer workers");
         let handles = self.async_transfer_handles();
         let mut first_err: Option<crate::Error> = None;
@@ -2714,6 +2745,7 @@ impl NativeModel {
                         .spawn_scoped(scope, move || {
                             operation(rank, core, archive)
                                 .map_err(|error| match error {
+                                    crate::Error::Execution(crate::ExecutionError::LoadCancelled) => error,
                                     crate::Error::Execution(crate::ExecutionError::Driver(mut cuda)) => {
                                         cuda.operation = format!("rank {index}: {}", cuda.operation);
                                         crate::ExecutionError::Driver(cuda).into()
@@ -3123,8 +3155,8 @@ fn teardown_model_ranks<R>(
     true
 }
 
-impl Drop for NativeModel {
-    fn drop(&mut self) {
+impl NativeModel {
+    pub(crate) fn teardown(&mut self) -> Result<()> {
         let engram = &mut self.engram;
         let offload = &mut self.offload;
         let completed = teardown_model_ranks(
@@ -3150,6 +3182,19 @@ impl Drop for NativeModel {
             std::mem::forget(retained_offload);
             std::mem::forget(retained_engram);
             std::mem::forget(retained);
+            return Err(crate::Error::execution(
+                crate::ExecutionError::Drain,
+                "Model cleanup could not confirm GPU drain. Restart Flare before loading another model.",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for NativeModel {
+    fn drop(&mut self) {
+        if !self.ranks.is_empty() {
+            let _ = self.teardown();
         }
     }
 }

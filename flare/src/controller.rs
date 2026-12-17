@@ -16,6 +16,7 @@ use crate::{
 pub use crate::settings::RuntimeSettings;
 pub use crate::hub::ModelUpdateNotice;
 use flare_helios::{
+    Error as HeliosError, ExecutionError,
     core::{cache::Entry, progress::{AcquisitionPhase, AcquisitionProgress}},
     runtime_core::NativeModel,
     server::{LoadedSession, ServingSession},
@@ -772,6 +773,11 @@ impl Shared {
                             .is_some_and(AcquisitionProgress::is_cancelled)
                 })
     }
+    fn load_progress(&self, operation: u64) -> Result<(StartupProgress, StartupObservation), String> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let control = inner.operations.get(&operation).ok_or("Model load has ended")?;
+        Ok(StartupProgress::observed_with_cancel(control.cancel.clone()))
+    }
     fn id(&self) -> u64 {
         self.next.fetch_add(1, Ordering::Relaxed)
     }
@@ -1017,13 +1023,20 @@ impl Controller {
             if live.is_none() {
                 self.shared.dashboard.lock().unwrap_or_else(|e| e.into_inner()).clear();
             }
+            let cancelling = view.state == SessionState::Loading
+                && inner.operations.get(&view.current_operation)
+                    .is_some_and(|op| op.cancel.load(Ordering::Acquire));
+            if cancelling {
+                view.current_operation = 0;
+                view.detail = "Cancelling model load…".into();
+            }
             (view, live, inner.startup.clone())
         };
         if let Some(update) = startup.and_then(|s| s.snapshot()) {
             view.stage = update.stage.as_str().into();
             view.stage_completed = update.completed;
             view.stage_total = update.total;
-            if !update.detail.is_empty() {
+            if view.current_operation != 0 && !update.detail.is_empty() {
                 view.detail = update.detail;
             }
         }
@@ -2266,6 +2279,36 @@ mod tests {
     }
 
     #[test]
+    fn cancelling_a_load_signals_only_its_startup_workers() {
+        let directory = tempfile::tempdir().unwrap();
+        let controller = Controller::new(Some(configuration(directory.path()))).unwrap();
+        wait_for(&controller, |s| !s.busy && directory.path().join("models").exists());
+        let id = controller.shared.id();
+        let other = controller.shared.id();
+        controller.shared.update(|s| {
+            s.operations.insert(id, Operation::new());
+            s.operations.insert(other, Operation::new());
+            s.view.state = SessionState::Loading;
+            s.view.current_operation = id;
+        });
+        let (progress, observation) = controller.shared.load_progress(id).unwrap();
+        controller.shared.update(|s| s.startup = Some(observation));
+        let phase = progress.phase("Load weights", Some(100));
+        phase.advance_bytes(24);
+        progress.check_cancelled().unwrap();
+        controller.cancel(controller.snapshot().current_operation).unwrap();
+        assert!(matches!(
+            progress.check_cancelled(),
+            Err(HeliosError::Execution(ExecutionError::LoadCancelled))
+        ));
+        let view = controller.snapshot();
+        assert_eq!(view.detail, "Cancelling model load…");
+        assert_eq!(view.current_operation, 0);
+        assert!(!controller.shared.cancelled(other));
+        close(&controller);
+    }
+
+    #[test]
     fn preview_requires_a_ready_owned_model_and_rejects_after_close() {
         let directory = tempfile::tempdir().unwrap();
         let controller = Controller::new(Some(configuration(directory.path()))).unwrap();
@@ -2770,6 +2813,10 @@ impl Worker {
             self.settings.runtime.gpu,
             load_options,
         ));
+        if self.shared.cancelled(operation) {
+            self.state(self.idle_state(), "Model activation cancelled");
+            return Ok(());
+        }
         let review = store
             .review_trust(
                 &source,
@@ -2814,7 +2861,7 @@ impl Worker {
                     .into(),
             );
         }
-        let (progress, observation) = StartupProgress::observed();
+        let (progress, observation) = self.shared.load_progress(operation)?;
         self.shared.update(|s| {
             s.startup = Some(observation.clone());
             s.view.state = SessionState::Loading;
@@ -2824,9 +2871,17 @@ impl Worker {
             fingerprint: review.disclosure.fingerprint.clone(),
             namespace: review.disclosure.namespace.clone(),
         };
-        let authorized = review
-            .accept(&consent, self.settings.runtime.verify_weights, true, Some(&progress))
-            .map_err(|e| e.to_string())?;
+        let authorized = match review.accept(
+            &consent, self.settings.runtime.verify_weights, true, Some(&progress),
+        ) {
+            Ok(authorized) => authorized,
+            Err(error) if matches!(error.downcast_ref::<HeliosError>(),
+                Some(HeliosError::Execution(ExecutionError::LoadCancelled))) => {
+                self.state(self.idle_state(), "Model activation cancelled");
+                return Ok(());
+            }
+            Err(error) => return Err(error.to_string()),
+        };
         if self.shared.cancelled(operation) {
             self.state(self.idle_state(), "Model activation cancelled");
             return Ok(());
@@ -2910,9 +2965,13 @@ impl Worker {
         // establish memory safety. The owned session retains resources through drain.
         let owner = match unsafe { NativeModel::load(core, &[cuda_ordinal], &options, &progress) } {
             Ok(owner) => owner,
+            Err(HeliosError::Execution(ExecutionError::LoadCancelled)) => {
+                lease.drained = true;
+                self.state(SessionState::Idle, "Model activation cancelled");
+                return Ok(());
+            }
             Err(error) => {
-                // The loader does not return drain evidence. Keep the core
-                // lease on this error path as well as during unwinding.
+                // Only a cancelled load confirms cleanup. Retain the lease on other errors.
                 self.state(
                     SessionState::RestartRequired,
                     "Model resource loading failed without drain confirmation",
@@ -2950,6 +3009,15 @@ impl Worker {
             .server_config_mut()
             .served_names
             .push("flare-local".into());
+        if self.shared.cancelled(operation) {
+            if let Err(error) = loaded.cancel_load() {
+                self.shared.require_restart(error.to_string());
+                return Err(error.to_string());
+            }
+            lease.drained = true;
+            self.state(SessionState::Idle, "Model activation cancelled");
+            return Ok(());
+        }
         let phase = progress.phase("Start server", None);
         let session = match loaded.start() {
             Ok(session) => session,

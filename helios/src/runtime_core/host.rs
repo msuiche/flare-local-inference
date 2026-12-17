@@ -140,7 +140,11 @@ pub unsafe fn host_vmm_properties(
 }
 
 impl super::NativeResources {
-    pub(super) unsafe fn allocate_host(&mut self, core: &super::Core) -> Result<()> {
+    pub(super) unsafe fn allocate_host(
+        &mut self,
+        core: &super::Core,
+        phase: &crate::startup::Phase,
+    ) -> Result<()> {
         use super::driver::Access;
         use super::{Location, Memory};
 
@@ -182,6 +186,7 @@ impl super::NativeResources {
             ];
             let bits = super::address_space::virtual_address_bits(self.device);
             for (address, bytes) in ranges {
+                phase.check_cancelled()?;
                 super::address_space::check_fits("host reservation", address, bytes as u64, bits)
                     .map_err(|error| invalid(format!("{error}; re-export the core for this GPU")))?;
                 let mut pointer = 0;

@@ -1153,6 +1153,7 @@ impl NativeResources {
                 )));
             }
             for allocation in &core.allocations {
+                phase.check_cancelled()?;
                 if matches!(allocation.memory, Memory::MappedHost)
                     || self
                         .allocations
@@ -1253,9 +1254,10 @@ impl NativeResources {
 
     unsafe fn allocate_mapped_host_vmm(&mut self, core: &Core, phase: &Phase) -> Result<()> {
         if self.host_mappings.is_empty() {
-            unsafe { self.allocate_host(core)? };
+            unsafe { self.allocate_host(core, phase)? };
         }
         for allocation in &core.allocations {
+            phase.check_cancelled()?;
             if allocation.sizing.is_some()
                 || !matches!(allocation.memory, Memory::MappedHost)
                 || self
@@ -1662,6 +1664,7 @@ impl NativeResources {
             let mut loaded_images: Vec<(&format::Module, Vec<u8>)> =
                 Vec::with_capacity(core.modules.len());
             for module in &core.modules {
+                phase.check_cancelled()?;
                 if skip_module == Some(module.name.as_str()) {
                     phase.advance(1);
                     continue;
@@ -1832,6 +1835,7 @@ impl NativeResources {
             );
             let mut modules: HashMap<String, Handle> = self.modules.iter().cloned().collect();
             for (module, image) in loaded_images {
+                phase.check_cancelled()?;
                 if modules.contains_key(&module.name) {
                     phase.advance(1);
                     continue;
@@ -1881,6 +1885,7 @@ impl NativeResources {
                 phase.advance(1);
             }
             for function in &core.functions {
+                phase.check_cancelled()?;
                 if self.functions.contains_key(&function.id) {
                     phase.advance(1);
                     continue;
@@ -1977,6 +1982,7 @@ impl NativeResources {
                 .map(|worker| worker.graph.as_str());
             let uploaded: HashSet<_> = self.names.iter().cloned().collect();
             for graph in &core.graphs {
+                phase.check_cancelled()?;
                 if uploaded.contains(&graph.name) {
                     phase.advance(graph.node_count as u64 + 1);
                     continue;
@@ -2063,6 +2069,7 @@ impl NativeResources {
                     HashMap::new();
                 let mut records = files.records(core, &graph.resource)?;
                 for _ in 0..graph.node_count {
+                    phase.check_cancelled()?;
                     let node = protobuf::node(records.read()?)?;
                     core.validate_node(&node)?;
                     if let Node::Kernel { function, .. } = &node {
@@ -2656,6 +2663,7 @@ impl NativeResources {
                     }
                 }
                 let mut executable = null_mut();
+                phase.check_cancelled()?;
                 let instantiate_status =
                     (driver.graph_instantiate)(&mut executable, handle, graph.flags);
                 check_partition_cluster_status(

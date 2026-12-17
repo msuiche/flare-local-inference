@@ -104,8 +104,12 @@ UI snapshots cap visible lists at 200 models, 100 transfers, and 32 in-memory
 Chat exchanges (never written to disk; cleared when serving ends). Telemetry
 uses a 2-second rate window, 120-second dashboard history, and a 60-second /
 4,096-request rolling median for first-response latency. Switching pauses
-admission and drains accepted work; closing cancels downloads cooperatively and
-drains serving. Unconfirmed GPU drain requires restarting the application.
+admission and drains accepted work. **Cancel switch** resumes admission while
+the previous model is still running. **Cancel loading** stops verification,
+weight transfer, and CUDA graph setup at safe points. The app waits for
+in-flight reads and GPU work to finish before enabling another load. Closing
+cancels downloads and loading cooperatively and drains serving. Unconfirmed GPU
+drain requires restarting the application.
 
 Qualified on Windows 11 ARM64: standalone `flare-app.exe` launch from an empty
 folder with spaces/Unicode paths (extraction, cache reuse, missing-file repair,

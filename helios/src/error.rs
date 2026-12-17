@@ -106,6 +106,8 @@ impl std::fmt::Display for CudaError {
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum ExecutionError {
+    #[error("Model loading cancelled")]
+    LoadCancelled,
     #[error(transparent)]
     Manifest(Failure),
     #[error(transparent)]

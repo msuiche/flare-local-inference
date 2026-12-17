@@ -1719,6 +1719,7 @@ pub(super) unsafe fn load_mapped_host_chunks(
                                 }
                             }
                             let result = (|| -> Result<()> {
+                                phase.check_cancelled()?;
                                 let key = Arc::as_ptr(&chunk.file) as usize;
                                 if !matches!(direct, Some((cached, _)) if cached == key) {
                                     direct = None;
@@ -1901,6 +1902,7 @@ unsafe fn load_device_plan_inner(
     device_plan: &DeviceLoadPlan,
     peer_intervals: &[(u64, u64)],
 ) -> Result<HashSet<String>> {
+    phase.check_cancelled()?;
     let chunks = &device_plan.chunks;
     let plan = device_plan.plan;
     if chunks.is_empty() {
@@ -1951,6 +1953,7 @@ unsafe fn load_device_plan_inner(
                         };
                         let chunk = &chunks[index];
                         let result = (|| -> Result<()> {
+                            phase.check_cancelled()?;
                             let key = Arc::as_ptr(&chunk.file) as usize;
                             if !matches!(direct, Some((cached, _)) if cached == key) {
                                 direct = None;
@@ -2002,6 +2005,7 @@ unsafe fn load_device_plan_inner(
         let mut inflight = VecDeque::new();
         let mut completed = 0;
         while completed < chunks.len() {
+            phase.check_cancelled()?;
             let read = match finished.try_recv() {
                 Ok(read) => Some(read),
                 Err(mpsc::TryRecvError::Empty) if !inflight.is_empty() => None,
@@ -4091,6 +4095,54 @@ mod tests {
             let expected = &data[file_off as usize..file_off as usize + len];
             assert_eq!(got, expected);
         }
+    }
+
+    #[test]
+    fn cancelled_startup_leaves_pending_weight_chunks_untouched() {
+        let path = std::env::temp_dir().join(format!("helios-cancel-weights-{}", std::process::id()));
+        let _guard = TempFileGuard(vec![path.clone()]);
+        std::fs::write(&path, vec![0x41; 2 * BLOCK]).unwrap();
+        let file = Arc::new(File::open(&path).unwrap());
+        let mut dest = AlignedBuffer::new(2 * BLOCK).unwrap();
+        dest.fill(0x55);
+        let base = dest.address as u64;
+        let end = base + BLOCK as u64;
+        let chunks = [
+            test_mapped_host_chunk(file.clone(), 0, base, BLOCK),
+            test_mapped_host_chunk(file, BLOCK as u64, end, BLOCK),
+        ];
+        let gate = RegistrationGate::new(vec![end, end + BLOCK as u64]);
+        gate.advance();
+        let requested = Arc::new(AtomicBool::new(false));
+        let (progress, _) = StartupProgress::observed_with_cancel(requested.clone());
+        let (background, _) = progress.background();
+        let phase = background.phase("Load weights", Some((2 * BLOCK) as u64));
+        let stop_workers = AtomicBool::new(false);
+        thread::scope(|scope| {
+            // SAFETY: The destination stays allocated and unread until the loader joins.
+            let worker = scope.spawn(|| unsafe {
+                load_mapped_host_chunks(
+                    &chunks, &path, &phase, 2, 1, &stop_workers, Some(&gate), &[], 1,
+                )
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while phase.completed() == 0
+                && !worker.is_finished()
+                && std::time::Instant::now() < deadline
+            {
+                thread::yield_now();
+            }
+            requested.store(true, Ordering::Release);
+            gate.advance();
+            assert!(matches!(
+                worker.join().unwrap(),
+                Err(crate::Error::Execution(crate::ExecutionError::LoadCancelled))
+            ));
+        });
+        assert_eq!(phase.completed(), BLOCK as u64);
+        let bytes = unsafe { dest.as_slice() };
+        assert_eq!(&bytes[..BLOCK], &[0x41; BLOCK]);
+        assert_eq!(&bytes[BLOCK..], &[0x55; BLOCK]);
     }
 
     #[test]

@@ -58,6 +58,13 @@ impl LoadedSession {
         &mut self.bootstrap.server
     }
 
+    /// Cancel before binding the listener. Release borrowed bindings before their CUDA owner.
+    pub fn cancel_load(self) -> Result<()> {
+        let Self { manifest, peers, bootstrap, graph_cost_cache, mut owner } = self;
+        drop((manifest, peers, bootstrap, graph_cost_cache));
+        owner.teardown()
+    }
+
     pub fn start(self) -> std::result::Result<ServingSession, StartFailure> {
         let Self {
             owner,

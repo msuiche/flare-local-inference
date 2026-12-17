@@ -308,22 +308,22 @@ impl PayloadFiles {
     }
 
     pub fn verify(&self) -> Result<()> {
-        self.verify_with_progress(&|_| {})
+        self.verify_with_progress(&|_| Ok(()))
     }
 
-    pub(crate) fn verify_with_progress(&self, progress: &(dyn Fn(u64) + Sync)) -> Result<()> {
+    pub(crate) fn verify_with_progress(&self, progress: &(dyn Fn(u64) -> Result<()> + Sync)) -> Result<()> {
         self.verify_with_workers_and_progress(verification_workers(self.payloads.len()), progress)
     }
 
     #[cfg(test)]
     fn verify_with_workers(&self, workers: usize) -> Result<()> {
-        self.verify_with_workers_and_progress(workers, &|_| {})
+        self.verify_with_workers_and_progress(workers, &|_| Ok(()))
     }
 
     fn verify_with_workers_and_progress(
         &self,
         workers: usize,
-        progress: &(dyn Fn(u64) + Sync),
+        progress: &(dyn Fn(u64) -> Result<()> + Sync),
     ) -> Result<()> {
         let ids: Vec<&[u8]> = self.payloads.keys().map(Vec::as_slice).collect();
         if ids.is_empty() {
@@ -361,7 +361,11 @@ impl PayloadFiles {
                         };
                         let source = self.payloads.get(*id).expect("payload id from map");
                         let result = verify_payload(source, id, &mut buffer, progress);
+                        let failed = result.is_err();
                         results.lock().expect("verification result mutex")[index] = Some(result);
+                        if failed {
+                            break;
+                        }
                     }
                 });
                 if let Err(error) = worker {
@@ -373,9 +377,11 @@ impl PayloadFiles {
         if let Some(error) = spawn_error {
             return Err(invalid(format!("spawn payload verifier: {error}")));
         }
+        // Indices are claimed in order. After joining, any unclaimed suffix follows
+        // a recorded error, which we return before reaching that suffix.
         for result in results.into_inner().expect("verification result mutex") {
             result
-                .expect("every payload verification worker must record a result")?;
+                .expect("missing verification result before the first error")?;
         }
         Ok(())
     }
@@ -394,7 +400,7 @@ fn verify_payload(
     source: &Slice,
     id: &[u8],
     buffer: &mut [u8],
-    progress: &(dyn Fn(u64) + Sync),
+    progress: &(dyn Fn(u64) -> Result<()> + Sync),
 ) -> Result<()> {
     let mut context = digest::Context::new(&digest::SHA256);
     let mut offset = 0u64;
@@ -403,7 +409,7 @@ fn verify_payload(
         source.read_at(offset, &mut buffer[..count])?;
         context.update(&buffer[..count]);
         offset += count as u64;
-        progress(count as u64);
+        progress(count as u64)?;
     }
     if context.finish().as_ref() != id {
         return Err(invalid(
@@ -563,9 +569,30 @@ mod tests {
             files.verify_with_workers_and_progress(workers, &|bytes| {
                 assert!(bytes > 0 && bytes <= container::IO_CHUNK as u64);
                 completed.fetch_add(bytes, Ordering::Relaxed);
+                Ok(())
             }).unwrap();
             assert_eq!(completed.load(Ordering::Relaxed), 4 * (container::IO_CHUNK as u64 + 17));
         }
+    }
+
+    #[test]
+    fn cancelled_verification_stops_readers_before_the_next_chunk() {
+        let directory = Directory::new();
+        let entries: Vec<_> = (0..5u8).map(|byte| {
+            let bytes = vec![byte; container::IO_CHUNK + 1];
+            (PayloadId::of(&bytes), bytes, false)
+        }).collect();
+        let files = payload_files(&directory, &entries);
+        for workers in [1, 4] {
+            let completed = AtomicU64::new(0);
+            let result = files.verify_with_workers_and_progress(workers, &|bytes| {
+                completed.fetch_add(bytes, Ordering::Relaxed);
+                Err(crate::ExecutionError::LoadCancelled.into())
+            });
+            assert!(matches!(result, Err(crate::Error::Execution(crate::ExecutionError::LoadCancelled))));
+            assert_eq!(completed.load(Ordering::Relaxed), (workers * container::IO_CHUNK) as u64);
+        }
+        files.verify().unwrap();
     }
 
     #[test]

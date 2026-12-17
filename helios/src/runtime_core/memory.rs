@@ -4069,6 +4069,7 @@ impl NativeModel {
         }
         let phase = progress.phase("Allocate state", Some(gpu_bytes));
         for (rank, core) in self.ranks.iter_mut().zip(cores.iter()) {
+            phase.check_cancelled()?;
             unsafe {
                 rank.allocate_state_rows_only(core, rows)?;
             }
@@ -4259,6 +4260,7 @@ impl NativeModel {
             .zip(&geometry)
             .zip(&layouts)
         {
+            phase.check_cancelled()?;
             unsafe {
                 rank.allocate_shared_cache(core, geometry, layout)?;
             }

@@ -10,7 +10,11 @@ mod banner;
 
 use std::{
     io::{IsTerminal, Write},
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -108,12 +112,20 @@ pub struct StartupSnapshot {
 /// A bounded observation independent of terminal rendering or event consumers.
 #[derive(Clone, Default)]
 pub struct StartupObservation {
+    cancel: Arc<AtomicBool>,
     latest: Arc<Mutex<Option<StartupSnapshot>>>,
     /// The final snapshot of every phase that completed, oldest first.
     completed: Arc<Mutex<Vec<StartupSnapshot>>>,
 }
 
 impl StartupObservation {
+    fn check_cancelled(observation: Option<&Self>) -> crate::Result<()> {
+        if observation.is_some_and(|o| o.cancel.load(Ordering::Acquire)) {
+            return Err(crate::ExecutionError::LoadCancelled.into());
+        }
+        Ok(())
+    }
+
     pub fn snapshot(&self) -> Option<StartupSnapshot> {
         self.latest.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
@@ -172,10 +184,31 @@ impl StartupProgress {
 
     /// Observes loading without writing stderr or starting terminal workers.
     pub fn observed() -> (Self, StartupObservation) {
-        let observation = StartupObservation::default();
+        Self::observed_with_cancel(Arc::default())
+    }
+
+    /// Share the caller's cancellation flag across verification and native load workers.
+    pub fn observed_with_cancel(cancel: Arc<AtomicBool>) -> (Self, StartupObservation) {
+        let observation = StartupObservation {
+            cancel,
+            ..Default::default()
+        };
         let mut progress = Self::silent();
         progress.observation = Some(observation.clone());
         (progress, observation)
+    }
+
+    pub fn check_cancelled(&self) -> crate::Result<()> {
+        StartupObservation::check_cancelled(self.observation.as_ref())
+    }
+
+    /// Overlapped phases record separate snapshots but belong to the same load.
+    #[cfg(feature = "runtime-core")]
+    pub(crate) fn background(&self) -> (Self, StartupObservation) {
+        match &self.observation {
+            Some(observation) => Self::observed_with_cancel(observation.cancel.clone()),
+            None => Self::observed(),
+        }
     }
 
     /// Replay phases completed in a background overlapped worker onto this progress sink.
@@ -363,6 +396,11 @@ pub struct Phase {
 }
 
 impl Phase {
+    #[cfg(feature = "runtime-core")]
+    pub(crate) fn check_cancelled(&self) -> crate::Result<()> {
+        StartupObservation::check_cancelled(self.observation.as_ref())
+    }
+
     fn publish(&self, status: StartupStatus) {
         if let Some(observation) = &self.observation {
             observation.publish(&self.state.lock().unwrap(), status);
