@@ -6,6 +6,7 @@
 allocations above the addresses a serving context occupies."""
 
 import ctypes
+import mmap
 import os
 import struct
 
@@ -114,7 +115,8 @@ def test_host_allocate_selects_region_by_host_vmm(monkeypatch, host_vmm, expecte
     assert (chosen[0][1], chosen[0][3], chosen[0][4], chosen[0][5]) == (
         storage.HOST_BASE, 0, not host_vmm, host_vmm,
     )
-    assert storage._host_cursor == storage.HOST_BASE + region.extent
+    expected_guard = 0 if host_vmm else mmap.PAGESIZE
+    assert storage._host_cursor == storage.HOST_BASE + region.extent + expected_guard
 
     if host_vmm:
         # HostVmmRegion rounding up to host-NUMA granularity past HOST_RESERVATION_BYTES closes and fails.
@@ -134,6 +136,83 @@ def test_host_allocate_selects_region_by_host_vmm(monkeypatch, host_vmm, expecte
         storage._host_error = "no reservable CUDA VMM address range (status 2)"
         with pytest.raises(RuntimeError, match="status 2"):
             storage.host_allocate("deferred_fail", (64,), torch.int64)
+
+
+def test_host_allocate_separates_non_vmm_regions_with_guard_page(monkeypatch):
+    from ignition.preparation import core_storage
+
+    class FakeRegion:
+        def __init__(self, cuda, address, extent, shape, dtype, device, *, lock=False, reserved=False, rounded=None):
+            self.address = address
+            self.extent = extent if rounded is None else rounded
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(core_storage, "HostRegion", FakeRegion)
+    monkeypatch.setattr(
+        core_storage,
+        "HostVmmRegion",
+        lambda *a, **k: FakeRegion(*a, rounded=2 << 20, **k),
+    )
+
+    # Non-VMM mode (distinct cuMemHostRegister_v2 allocations) leaves one unmapped guard page
+    # between consecutive regions while preserving page alignment and exact-end reservation bounds.
+    storage = CoreStorage.__new__(CoreStorage)
+    storage.cuda = None
+    storage.device = 0
+    storage.integrated = False
+    storage._host_vmm = False
+    storage._host_reserved = False
+    storage._host_error = None
+    storage.HOST_BASE = 0x0c00_0000_0000
+    storage.HOST_RESERVATION_BYTES = 1 << 30
+    storage._host_cursor = storage.HOST_BASE
+    storage.host_regions = []
+
+    r1 = storage.host_allocate("request_histogram", (mmap.PAGESIZE // 4,), torch.int32)
+    r2 = storage.host_allocate("grammar_proposal_mailbox", (64,), torch.int64)
+    assert r1.address == storage.HOST_BASE
+    assert r1.extent == mmap.PAGESIZE
+    assert r2.address == r1.address + r1.extent + mmap.PAGESIZE
+    assert r2.address % mmap.PAGESIZE == 0
+    assert r1.address + r1.extent < r2.address
+    assert storage._host_cursor == r2.address + r2.extent + mmap.PAGESIZE
+
+    # An allocation that ends exactly at the reservation limit succeeds, and any subsequent
+    # allocation rejects with MemoryError without mutating host_regions or _host_cursor.
+    end = storage.HOST_BASE + storage.HOST_RESERVATION_BYTES
+    storage._host_cursor = end - mmap.PAGESIZE
+    r3 = storage.host_allocate("exact_end", (mmap.PAGESIZE // 4,), torch.int32)
+    assert r3.address == end - mmap.PAGESIZE
+    assert r3.address + r3.extent == end
+    cursor_after_end = storage._host_cursor
+    assert cursor_after_end == end + mmap.PAGESIZE
+    with pytest.raises(MemoryError, match="host-address range exhausted"):
+        storage.host_allocate("past_end", (64,), torch.int64)
+    assert len(storage.host_regions) == 3
+    assert storage._host_cursor == cursor_after_end
+
+    # VMM mode shares a single virtual reservation and continues packing contiguously at
+    # host-NUMA VMM granularity alignment.
+    vmm_storage = CoreStorage.__new__(CoreStorage)
+    vmm_storage.cuda = None
+    vmm_storage.device = 0
+    vmm_storage.integrated = False
+    vmm_storage._host_vmm = True
+    vmm_storage._host_reserved = True
+    vmm_storage._host_error = None
+    vmm_storage.HOST_BASE = 0x0c00_0000_0000
+    vmm_storage.HOST_RESERVATION_BYTES = 1 << 30
+    vmm_storage._host_cursor = vmm_storage.HOST_BASE
+    vmm_storage.host_regions = []
+
+    v1 = vmm_storage.host_allocate("first", (64,), torch.int64)
+    v2 = vmm_storage.host_allocate("second", (64,), torch.int64)
+    assert v1.address == vmm_storage.HOST_BASE
+    assert v2.address == v1.address + v1.extent
+    assert vmm_storage._host_cursor == v2.address + v2.extent
 
 
 def test_host_vmm_region_requires_host_numa_vmm():
