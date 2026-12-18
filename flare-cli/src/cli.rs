@@ -737,6 +737,7 @@ impl OrbitPush {
             host: "127.0.0.1".parse().unwrap(),
             port: 8000,
             served_model_name: None,
+            core_parameter: Vec::new(),
             no_advertise: false,
             roce_ring: self.roce_ring,
             roce_chain: self.roce_chain,
@@ -862,6 +863,16 @@ pub struct OrbitRun {
     #[arg(long, value_name = "ALIAS", value_parser = served_model_name, help_heading = "Serving options")]
     pub served_model_name: Option<String>,
 
+    /// Override the default value of a core-declared parameter for requests that omit it (repeatable; last wins).
+    #[arg(
+        long,
+        value_name = "NAME=VALUE",
+        value_parser = core_parameter,
+        action = clap::ArgAction::Append,
+        help_heading = "Serving options"
+    )]
+    pub core_parameter: Vec<(String, f32)>,
+
     /// Do not advertise rank zero's HTTP server over mDNS; a non-loopback --host is
     /// advertised unless rank zero's server.advertise is false.
     #[arg(long, help_heading = "Serving options")]
@@ -931,6 +942,9 @@ impl OrbitRun {
         if let Some(name) = &self.served_model_name {
             options.extend(["--served-model-name".into(), name.clone()]);
         }
+        for (name, value) in core_parameter_map(&self.core_parameter) {
+            options.extend(["--core-parameter".into(), format!("{name}={value}")]);
+        }
         if self.no_advertise {
             options.push("--no-advertise".into());
         }
@@ -967,6 +981,7 @@ impl OrbitRun {
             host: self.host.unwrap_or_else(|| "127.0.0.1".parse().unwrap()),
             port: self.port.unwrap_or(8000),
             served_model_name: self.served_model_name.clone(),
+            core_parameter: self.core_parameter.clone(),
             no_advertise: self.no_advertise,
             roce_ring: self.roce_ring,
             roce_chain: self.roce_chain,
@@ -1044,6 +1059,16 @@ pub struct Run {
     /// Replace the core's serving alias; the canonical model ID remains accepted.
     #[arg(long, value_name = "ALIAS", value_parser = served_model_name, help_heading = "Serving options")]
     pub served_model_name: Option<String>,
+
+    /// Override the default value of a core-declared parameter for requests that omit it (repeatable; last wins).
+    #[arg(
+        long,
+        value_name = "NAME=VALUE",
+        value_parser = core_parameter,
+        action = clap::ArgAction::Append,
+        help_heading = "Serving options"
+    )]
+    pub core_parameter: Vec<(String, f32)>,
 
     /// Do not advertise the HTTP server over mDNS; a non-loopback --host is advertised
     /// unless server.advertise is false.
@@ -1495,6 +1520,28 @@ fn served_model_name(value: &str) -> Result<String, String> {
     }
 }
 
+fn core_parameter(value: &str) -> Result<(String, f32), String> {
+    let Some((name, raw)) = value.split_once('=') else {
+        return Err(format!(
+            "invalid core parameter '{value}'; expected NAME=VALUE"
+        ));
+    };
+    if name.is_empty() {
+        return Err("core parameter name must not be empty".into());
+    }
+    let wide = raw.parse::<f64>().map_err(|_| {
+        format!("core parameter '{name}' value '{raw}' must be a finite FP32 number")
+    })?;
+    let narrowed = flare_helios::model::contract::narrow_core_parameter(wide).ok_or_else(|| {
+        format!("core parameter '{name}' value '{raw}' must be a finite FP32 number")
+    })?;
+    Ok((name.to_owned(), narrowed))
+}
+
+fn core_parameter_map(entries: &[(String, f32)]) -> std::collections::BTreeMap<String, f32> {
+    entries.iter().cloned().collect()
+}
+
 fn deployment_id(value: &str) -> Result<String, String> {
     if value.trim().is_empty() {
         Err("deployment ID must not be empty".into())
@@ -1512,6 +1559,11 @@ impl std::ops::Deref for Run {
 }
 
 impl Run {
+    /// Core-parameter default overrides keyed by name; later occurrences win.
+    pub fn core_parameter_defaults(&self) -> std::collections::BTreeMap<String, f32> {
+        core_parameter_map(&self.core_parameter)
+    }
+
     /// Default `Run` arguments used by `flare orbit apply` when resolving saved group cores.
     pub fn orbit_defaults() -> Self {
         Self {
@@ -1519,6 +1571,7 @@ impl Run {
             host: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             port: 8000,
             served_model_name: None,
+            core_parameter: Vec::new(),
             no_advertise: false,
             roce_ring: false,
             roce_chain: false,
@@ -2679,6 +2732,113 @@ mod tests {
                     name
                 ])
                 .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn core_parameter_flag_parses_repeats_last_wins_and_forwards_to_rank_zero() {
+        use clap::{CommandFactory, FromArgMatches};
+        use std::collections::BTreeMap;
+
+        assert!(run(&["flare", "run", "model.safetensors"]).core_parameter_defaults().is_empty());
+
+        let args = run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--core-parameter",
+            "gain=0.5",
+            "--core-parameter=bias=-1.25",
+            "--core-parameter",
+            "zero=-0.0",
+            "--core-parameter",
+            "gain=1.5",
+            "--core-parameter",
+            "tiny=1e-45",
+        ]);
+        let defaults = args.core_parameter_defaults();
+        assert_eq!(defaults.get("gain"), Some(&1.5));
+        assert_eq!(defaults.get("bias"), Some(&-1.25));
+        assert_eq!(defaults["zero"].to_bits(), 0.0f32.to_bits());
+        assert_eq!(defaults.get("tiny"), Some(&1e-45f32));
+
+        let matches = Cli::command()
+            .try_get_matches_from([
+                "flare",
+                "orbit",
+                "run",
+                "model.safetensors",
+                "--core-parameter",
+                "gain=0.5",
+                "--core-parameter",
+                "bias=2.0",
+                "--core-parameter",
+                "gain=0.75",
+            ])
+            .unwrap();
+        let Command::Orbit(OrbitArgs {
+            command: OrbitCommand::Run(orbit),
+            ..
+        }) = Cli::from_arg_matches(&matches).unwrap().command
+        else {
+            panic!("expected orbit run");
+        };
+        let run_matches = matches
+            .subcommand_matches("orbit")
+            .unwrap()
+            .subcommand_matches("run")
+            .unwrap();
+        let rank_zero = orbit.rank_zero_options();
+        assert!(rank_zero.windows(2).any(|w| w == ["--core-parameter", "bias=2"]));
+        assert!(rank_zero.windows(2).any(|w| w == ["--core-parameter", "gain=0.75"]));
+        assert!(!orbit.rank_options(run_matches).iter().any(|arg| arg.contains("core-parameter")));
+
+        // Saved group defaults precede a later launch's overrides.
+        let mut combined = vec![
+            "flare".to_owned(),
+            "run".into(),
+            "model.safetensors".into(),
+            "--core-parameter".into(),
+            "gain=0.25".into(),
+            "--core-parameter".into(),
+            "keep=3".into(),
+        ];
+        combined.extend(rank_zero);
+        let combined_refs: Vec<_> = combined.iter().map(String::as_str).collect();
+        assert_eq!(
+            run(&combined_refs).core_parameter_defaults(),
+            BTreeMap::from([
+                ("bias".into(), 2.0),
+                ("gain".into(), 0.75),
+                ("keep".into(), 3.0),
+            ])
+        );
+
+        for bad in [
+            "gain",
+            "=1.0",
+            "gain=",
+            "gain=abc",
+            "gain=true",
+            "gain=NaN",
+            "gain=inf",
+            "gain=-inf",
+            "gain=1e100",
+            "gain=1e-100",
+            "gain= 1.0",
+            "gain=1.0 ",
+        ] {
+            assert!(
+                Cli::try_parse_from([
+                    "flare",
+                    "run",
+                    "model.safetensors",
+                    "--core-parameter",
+                    bad,
+                ])
+                .is_err(),
+                "expected rejection for --core-parameter {bad:?}"
             );
         }
     }

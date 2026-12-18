@@ -76,7 +76,7 @@ See `flare-cli/src/cli.rs` for the full `flare` subcommand and flag grammar:
 rank 0's local `[memory] limit` and `[memory] reserve`) to paired peers; when `--hosts` is omitted on
 a multi-host core, `flare run` auto-targets a sole matching saved Orbit cluster
 or paired peer set. `flare orbit run` applies serving flags to all ranks and
-rank-0 flags (`--host`, `--port`, `--served-model-name`, `--no-advertise`,
+rank-0 flags (`--host`, `--port`, `--served-model-name`, `--core-parameter`, `--no-advertise`,
 `--scheduler-policy`, `--sleep-on-idle`, `--sleep-on-idle-level`,
 `--wake-on-request`, `--no-wake-on-request`, and `--api-key-file` read on rank
 0) to rank 0. Retired scheduler/MTP flags found in saved `orbit.toml` groups are
@@ -277,7 +277,14 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
 - **Served names, listener, video/audio storage, and mDNS.** Cores embed the
   recipe's canonical name; `--served-model-name` (`[models.<name>]
   served_model_name`) replaces advertised aliases while keeping the canonical ID
-  accepted and exposed as `root`. `--host` accepts numeric IPv4 or unbracketed
+  accepted and exposed as `root`. `--core-parameter NAME=VALUE` (repeatable;
+  last occurrence per name wins) overrides the default FP32 value of a
+  core-declared parameter for requests that omit it across all generation
+  endpoints and in `/v1/models` `flare.core_parameters[].default`. Values are
+  parsed as finite FP32 numbers (canonicalizing `-0.0` to `+0.0`), validated
+  against the core's declared names and inclusive ranges before loading GPU
+  resources (rejecting undeclared names and out-of-range values), and remain
+  overridden by explicit per-request `core_parameters`. `--host` accepts numeric IPv4 or unbracketed
   IPv6 (`::1`). `--api-key-file` (`[server] api_key_file`, exclusive with
   `[server] api_key`) loads the bearer key from a file. `--video-dir PATH` sets
   the directory storing `/v1/videos` job records and completed MP4 files

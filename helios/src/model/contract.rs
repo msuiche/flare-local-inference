@@ -851,6 +851,17 @@ pub fn canonical_core_parameter(value: f32) -> f32 {
     if value == 0. { 0. } else { value }
 }
 
+pub fn narrow_core_parameter(value: f64) -> Option<f32> {
+    if !value.is_finite() || value.abs() > f32::MAX as f64 {
+        return None;
+    }
+    let narrowed = value as f32;
+    if !narrowed.is_finite() || (value != 0. && narrowed == 0.) {
+        return None;
+    }
+    Some(canonical_core_parameter(narrowed))
+}
+
 impl CoreParameter {
     pub fn validate(&self) -> Result<()> {
         if self.name.is_empty()
@@ -894,6 +905,56 @@ pub fn validate_core_parameter_declarations(parameters: &[CoreParameter]) -> Res
         if !names.insert(parameter.name.as_str()) {
             return Err("duplicate core-parameter declaration".into());
         }
+    }
+    Ok(())
+}
+
+pub fn apply_core_parameter_defaults(
+    parameters: &mut [CoreParameter],
+    overrides: &crate::model::CoreParameters,
+) -> Result<()> {
+    let mut updates = Vec::with_capacity(overrides.len());
+    for (name, &value) in overrides {
+        if name.is_empty() {
+            return Err("core parameter names must be nonempty".into());
+        }
+        let Some(index) = parameters.iter().position(|parameter| parameter.name == *name) else {
+            if parameters.is_empty() {
+                return Err(format!(
+                    "core parameter '{name}' is not declared by this model core (the core declares no core parameters)"
+                )
+                .into());
+            }
+            let declared = parameters
+                .iter()
+                .map(|parameter| parameter.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!(
+                "core parameter '{name}' is not declared by this model core (declared: {declared})"
+            )
+            .into());
+        };
+        if !value.is_finite() {
+            return Err(
+                format!("core parameter '{name}' default must be a finite FP32 number").into(),
+            );
+        }
+        let value = canonical_core_parameter(value);
+        if let Some(range) = parameters[index].range
+            && !(range.min..=range.max).contains(&value)
+        {
+            return Err(format!(
+                "core parameter '{name}' default {value} is outside declared range [{}, {}]",
+                canonical_core_parameter(range.min),
+                canonical_core_parameter(range.max),
+            )
+            .into());
+        }
+        updates.push((index, value));
+    }
+    for (index, value) in updates {
+        parameters[index].default_value = value;
     }
     Ok(())
 }

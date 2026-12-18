@@ -702,7 +702,11 @@ empty summary; opaque encrypted-only histories are rejected. Plaintext
   canonicalizes `-0.0` to `+0.0`, and hashes name + FP32 bits in declaration
   order into the prefix root so distinct values never share checkpoints (cores
   without declared core parameters hash only domain tag and core identity;
-  tracked items in [TODO.txt](TODO.txt)).
+  tracked items in [TODO.txt](TODO.txt)). Starting `flare run` (or
+  `flare orbit run`) with repeatable `--core-parameter NAME=VALUE` replaces the
+  default applied when a request omits `NAME` (and reported by
+  `flare.core_parameters[].default`); explicit per-request values still win and
+  clamp to the declared `range`.
 - **Prefix-cache namespace isolation (`cache_salt`).** Optional top-level
   `cache_salt` accepts a UTF-8 string across Chat, Completions, Messages, and
   Responses requests (HTTP 400 on non-string; `null` and `""` normalize to

@@ -117,6 +117,54 @@ fn generic_core_parameters_resolve_pack_and_enforce_text_forward_contracts() {
     unknown.insert("unknown".into(), 1.);
     assert!(config.contract.resolve_core_parameters(&unknown).is_err());
 
+    let mut defaults = config.contract.core_parameters.clone();
+    let original = defaults.clone();
+    let mut mixed_invalid = std::collections::BTreeMap::from([
+        ("gain".into(), 0.75),
+        ("missing".into(), 1.0),
+    ]);
+    let err = contract::apply_core_parameter_defaults(&mut defaults, &mixed_invalid)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("missing") && err.contains("gain") && err.contains("offset"), "{err}");
+    assert_eq!(defaults, original, "rejection must not mutate earlier parameters");
+
+    mixed_invalid = std::collections::BTreeMap::from([
+        ("offset".into(), -2.0),
+        ("gain".into(), 1.5),
+    ]);
+    let err = contract::apply_core_parameter_defaults(&mut defaults, &mixed_invalid)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("gain") && err.contains("[0, 1]"), "{err}");
+    assert_eq!(defaults, original, "out-of-range rejection must not mutate earlier parameters");
+
+    let empty_err = contract::apply_core_parameter_defaults(
+        &mut [],
+        &std::collections::BTreeMap::from([("gain".into(), 0.5)]),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(empty_err.contains("no core parameters"), "{empty_err}");
+
+    for bad in [
+        std::collections::BTreeMap::from([(String::new(), 0.0)]),
+        std::collections::BTreeMap::from([("gain".into(), f32::NAN)]),
+        std::collections::BTreeMap::from([("gain".into(), f32::INFINITY)]),
+        std::collections::BTreeMap::from([("gain".into(), -0.001)]),
+    ] {
+        assert!(contract::apply_core_parameter_defaults(&mut defaults, &bad).is_err());
+        assert_eq!(defaults, original);
+    }
+
+    contract::apply_core_parameter_defaults(
+        &mut defaults,
+        &std::collections::BTreeMap::from([("gain".into(), -0.0), ("offset".into(), -3.5)]),
+    )
+    .unwrap();
+    assert_eq!(defaults[0].default_value.to_bits(), 0.0f32.to_bits());
+    assert_eq!(defaults[1].default_value, -3.5);
+
     let mut scheduler = RequestScheduler::new(
         config.identity,
         config.limits,

@@ -235,6 +235,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     let key = configuration
         .api_key_with_home(args.api_key_file.as_deref(), Some(&home))
         .map_err(|error| error.to_string())?;
+    let core_parameter_defaults = args.core_parameter_defaults();
     let mut progress = StartupProgress::stderr();
     #[cfg(unix)]
     let mut launched = None;
@@ -254,6 +255,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     } else {
         let (root, authorized, publisher, lease, rank0_capability, probed_topology) =
             load_core_with_config(&mut args, &configuration, &mut progress)?;
+        validate_core_parameter_defaults(&authorized, &core_parameter_defaults)?;
         configuration
             .apply_model(
                 &mut args.serving,
@@ -351,6 +353,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     ) = {
         let (_, authorized, _, lease, _, probed_topology) =
             load_core_with_config(&mut args, &configuration, &mut progress)?;
+        validate_core_parameter_defaults(&authorized, &core_parameter_defaults)?;
         configuration
             .apply_model(
                 &mut args.serving,
@@ -453,6 +456,9 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     if let Some(name) = args.served_model_name {
         config["served_names"] = serde_json::json!([name]);
     }
+    if !core_parameter_defaults.is_empty() {
+        config["core_parameter_defaults"] = serde_json::json!(core_parameter_defaults);
+    }
     config["api_key"] = key.into();
     config["thinking_token_budget"] = serde_json::json!(configuration.thinking_token_budget());
     if let Some(dir) = &args.video_dir {
@@ -468,6 +474,21 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         peers.finish().map_err(|e| e.to_string())?;
     }
     Ok(std::process::ExitCode::SUCCESS)
+}
+
+fn validate_core_parameter_defaults(
+    authorized: &flare_helios::runtime_core::AuthorizedCore,
+    overrides: &std::collections::BTreeMap<String, f32>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if overrides.is_empty() {
+        return Ok(());
+    }
+    let mut declared = authorized
+        .core_parameters()
+        .map_err(|error| error.to_string())?;
+    flare_helios::model::contract::apply_core_parameter_defaults(&mut declared, overrides)
+        .map_err(|error| error.to_string())?;
+    Ok(())
 }
 
 #[cfg(unix)]

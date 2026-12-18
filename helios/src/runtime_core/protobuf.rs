@@ -51,7 +51,9 @@ pub(super) fn size(value: u64) -> Result<usize> {
     usize::try_from(value).map_err(|_| invalid("resource size exceeds host address space"))
 }
 
-pub(super) fn validate_core_parameter_declarations(contract: &wire::ModelContract) -> Result<()> {
+pub(super) fn parse_core_parameter_declarations(
+    contract: &wire::ModelContract,
+) -> Result<Vec<crate::model::contract::CoreParameter>> {
     let mut parsed = Vec::with_capacity(contract.core_parameters.len());
     for parameter in &contract.core_parameters {
         let default_value = required(parameter.default_value, "core parameter default_value")?;
@@ -69,7 +71,12 @@ pub(super) fn validate_core_parameter_declarations(contract: &wire::ModelContrac
         });
     }
     crate::model::contract::validate_core_parameter_declarations(&parsed)
-        .map_err(|error| invalid(error.to_string()))
+        .map_err(|error| invalid(error.to_string()))?;
+    Ok(parsed)
+}
+
+pub(super) fn validate_core_parameter_declarations(contract: &wire::ModelContract) -> Result<()> {
+    parse_core_parameter_declarations(contract).map(|_| ())
 }
 
 pub(super) fn serving_contract(

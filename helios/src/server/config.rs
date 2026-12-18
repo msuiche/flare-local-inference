@@ -391,6 +391,16 @@ impl Bootstrap {
             .retain(|g| manifest.graphs.iter().any(|m| m.name == g.graph));
         model.fit_context();
         crate::model::catalog::validate(&model, manifest)?;
+        if let Some(value) = object
+            .get("core_parameter_defaults")
+            .filter(|value| !value.is_null())
+        {
+            let overrides = parse_core_parameter_defaults(value)?;
+            crate::model::contract::apply_core_parameter_defaults(
+                &mut model.contract.core_parameters,
+                &overrides,
+            )?;
+        }
         let frontend = match preloaded {
             Some(preloaded) if preloaded.key == frontend_cache_key(object) => preloaded.frontend,
             _ => load_frontend_inner(
@@ -674,6 +684,32 @@ impl Bootstrap {
             server,
         })
     }
+}
+
+fn parse_core_parameter_defaults(value: &Value) -> Result<crate::model::CoreParameters> {
+    let object = value
+        .as_object()
+        .ok_or("server configuration core_parameter_defaults must be a JSON object")?;
+    let mut result = crate::model::CoreParameters::new();
+    for (name, value) in object {
+        if name.is_empty() {
+            return Err(
+                "server configuration core_parameter_defaults names must be nonempty".into(),
+            );
+        }
+        let wide = value.as_f64().ok_or_else(|| {
+            format!(
+                "server configuration core_parameter_defaults.{name} must be a finite FP32 number"
+            )
+        })?;
+        let narrowed = crate::model::contract::narrow_core_parameter(wide).ok_or_else(|| {
+            format!(
+                "server configuration core_parameter_defaults.{name} must be a finite FP32 number"
+            )
+        })?;
+        result.insert(name.clone(), narrowed);
+    }
+    Ok(result)
 }
 
 fn reject_for_diffusion(is_diffusion_only: bool, name: &str) -> Result<()> {
@@ -2182,5 +2218,192 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(wrong_proc_err.contains("max-side patch-merge"), "{wrong_proc_err}");
+    }
+
+    #[test]
+    fn bootstrap_applies_and_validates_core_parameter_defaults() {
+        use crate::execution::ExecutionManifest;
+        use crate::model::contract::{
+            CoreParameter, CoreParameterRange, GraphOperation, InputIndexing, ValueSource,
+        };
+        use serde_json::json;
+        use sha2::{Digest, Sha256};
+        use std::collections::BTreeMap;
+        use std::path::PathBuf;
+
+        struct FixtureDirectory(PathBuf);
+        impl Drop for FixtureDirectory {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let directory = FixtureDirectory(std::env::temp_dir().join(format!(
+            "flare-bootstrap-core-params-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )));
+        std::fs::create_dir(&directory.0).unwrap();
+        let vocab: tokenizers::models::bpe::Vocab = (0..128)
+            .map(|id| ((id as u8 as char).to_string(), id))
+            .collect();
+        let tokenizer = tokenizers::Tokenizer::new(
+            tokenizers::models::bpe::BPE::builder()
+                .vocab_and_merges(vocab, vec![])
+                .build()
+                .unwrap(),
+        );
+        let tokenizer_bytes = tokenizer.to_string(false).unwrap().into_bytes();
+        let tokenizer_path = directory.0.join("tokenizer.json");
+        std::fs::write(&tokenizer_path, &tokenizer_bytes).unwrap();
+        let tokenizer_asset = json!({
+            "path": tokenizer_path,
+            "sha256": format!("{:x}", Sha256::digest(&tokenizer_bytes))
+        });
+        let template_bytes = b"{% mark %}{{ messages[0].content }}";
+        let template_path = directory.0.join("chat_template.jinja");
+        std::fs::write(&template_path, template_bytes).unwrap();
+        let template_asset = json!({
+            "path": template_path,
+            "sha256": format!("{:x}", Sha256::digest(template_bytes))
+        });
+
+        let make_fixture = |with_params: bool| {
+            let mut model =
+                crate::frontend::test_support::model_config(crate::model::testing::metadata());
+            model.prepared_sequence_tokens = 2048;
+            model.limits = SchedulerLimits {
+                request_slots: 1,
+                max_active: 1,
+                max_sequence_tokens: 2048,
+                prefill_chunk_size: 512,
+                pages: 64,
+                snapshots: 40,
+            };
+            model.eos_token_ids = vec![0];
+            model.contract.graphs.retain(|graph| {
+                graph.kind != GraphOperation::Speculative
+                    && graph.graph.split('-').nth(1) == Some("1")
+            });
+            if with_params {
+                model.contract.core_parameters = vec![
+                    CoreParameter {
+                        name: "gain".into(),
+                        default_value: 0.25,
+                        range: Some(CoreParameterRange { min: 0.0, max: 2.0 }),
+                    },
+                    CoreParameter {
+                        name: "bias".into(),
+                        default_value: -1.0,
+                        range: None,
+                    },
+                ];
+                for graph in &mut model.contract.graphs {
+                    if !graph.kind.is_text_forward() {
+                        continue;
+                    }
+                    for (buffer, parameter) in [("req_gain", "gain"), ("req_bias", "bias")] {
+                        let mut binding = crate::model::testing::binding(
+                            buffer,
+                            ValueSource::CoreParameter,
+                            InputIndexing::RequestRow,
+                            0,
+                            0,
+                        );
+                        binding.parameter = parameter.into();
+                        graph.inputs.push(binding);
+                    }
+                }
+            }
+            let mut manifest: ExecutionManifest = crate::model::testing::manifest(&model);
+            for (index, graph) in manifest.graphs.iter_mut().enumerate() {
+                graph.handle = index + 1;
+            }
+            let config = json!({
+                "identity": "11".repeat(32),
+                "model_id": "bootstrap-core-params",
+                "max_sequence_tokens": model.prepared_sequence_tokens,
+                "prefill_chunk_size": model.limits.prefill_chunk_size,
+                "pages": model.limits.pages,
+                "snapshots": model.limits.snapshots,
+                "model_contract": model.contract,
+                "sampling_defaults": model.sampling_defaults,
+                "frontend": {"tokenizer": {}, "eos_token_ids": [0]},
+                "assets": {"tokenizer": tokenizer_asset, "chat_template": template_asset}
+            });
+            (config, manifest)
+        };
+
+        let (config, manifest) = make_fixture(true);
+        for unchanged in [None, Some(json!(null)), Some(json!({}))] {
+            let mut configured = config.clone();
+            if let Some(value) = unchanged {
+                configured["core_parameter_defaults"] = value;
+            }
+            let loaded = Bootstrap::load(&configured.to_string(), &manifest).unwrap();
+            assert_eq!(
+                loaded.model.contract.resolve_core_parameters(&BTreeMap::new()).unwrap(),
+                BTreeMap::from([("gain".into(), 0.25), ("bias".into(), -1.0)])
+            );
+        }
+
+        let mut overridden = config.clone();
+        overridden["core_parameter_defaults"] = json!({"gain": -0.0, "bias": 4.5});
+        let loaded = Bootstrap::load(&overridden.to_string(), &manifest).unwrap();
+        assert_eq!(loaded.model.contract.core_parameters[0].default_value.to_bits(), 0.0f32.to_bits());
+        assert_eq!(
+            loaded.model.contract.resolve_core_parameters(&BTreeMap::new()).unwrap(),
+            BTreeMap::from([("gain".into(), 0.0), ("bias".into(), 4.5)])
+        );
+        // Per-request values still override the server default and clamp to the declared range.
+        assert_eq!(
+            loaded
+                .model
+                .contract
+                .resolve_core_parameters(&BTreeMap::from([("gain".into(), 5.0)]))
+                .unwrap(),
+            BTreeMap::from([("gain".into(), 2.0), ("bias".into(), 4.5)])
+        );
+
+        let mut partial = config.clone();
+        partial["core_parameter_defaults"] = json!({"gain": 2.0});
+        let loaded = Bootstrap::load(&partial.to_string(), &manifest).unwrap();
+        assert_eq!(
+            loaded.model.contract.resolve_core_parameters(&BTreeMap::new()).unwrap(),
+            BTreeMap::from([("gain".into(), 2.0), ("bias".into(), -1.0)])
+        );
+
+        for (bad, needle) in [
+            (json!(1), "JSON object"),
+            (json!([]), "JSON object"),
+            (json!({"": 0.5}), "nonempty"),
+            (json!({"gain": null}), "finite FP32"),
+            (json!({"gain": true}), "finite FP32"),
+            (json!({"gain": "0.5"}), "finite FP32"),
+            (json!({"gain": 1e100}), "finite FP32"),
+            (json!({"gain": 1e-100}), "finite FP32"),
+            (json!({"unknown": 0.5}), "unknown"),
+            (json!({"gain": -0.1}), "outside declared range"),
+            (json!({"gain": 2.5}), "outside declared range"),
+        ] {
+            let mut configured = config.clone();
+            configured["core_parameter_defaults"] = bad;
+            let error = Bootstrap::load(&configured.to_string(), &manifest)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(error.contains(needle), "expected '{needle}' in '{error}'");
+        }
+
+        let (plain_config, plain_manifest) = make_fixture(false);
+        let mut with_override = plain_config;
+        with_override["core_parameter_defaults"] = json!({"gain": 0.5});
+        let error = Bootstrap::load(&with_override.to_string(), &plain_manifest)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("no core parameters"), "{error}");
     }
 }

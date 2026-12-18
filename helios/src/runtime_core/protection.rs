@@ -243,13 +243,27 @@ impl AuthorizedCore {
 
     /// Canonical model ID followed by serving aliases from the signed serving contract.
     pub fn model_names(&self) -> Result<Vec<&str>> {
-        let contract = match &self.kind {
+        let contract = self.serving_contract()?;
+        Ok(std::iter::once(contract.model_id.as_str())
+            .chain(contract.served_names.iter().map(String::as_str)).collect())
+    }
+
+    /// Validated core parameters declared by the signed serving contract.
+    pub fn core_parameters(&self) -> Result<Vec<crate::model::contract::CoreParameter>> {
+        let contract = self.serving_contract()?;
+        let model_contract = contract.model_contract.as_ref().ok_or_else(|| {
+            invalid("unsupported prepared model contract version; re-export the model core")
+        })?;
+        super::protobuf::parse_core_parameter_declarations(model_contract)
+    }
+
+    fn serving_contract(&self) -> Result<&wire::ServingContract> {
+        match &self.kind {
             AuthorizedKind::Legacy { index, .. } => index.contract.as_ref(),
             AuthorizedKind::Payload(core) => core.source.authorized.verified()
                 .deployment().and_then(|deployment| deployment.contract.as_ref()),
-        }.ok_or_else(|| invalid("core has no serving contract"))?;
-        Ok(std::iter::once(contract.model_id.as_str())
-            .chain(contract.served_names.iter().map(String::as_str)).collect())
+        }
+        .ok_or_else(|| invalid("core has no serving contract"))
     }
 
     /// Authenticated deployment ID for payload-format cores, or `None` for legacy cores.
