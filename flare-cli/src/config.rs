@@ -856,7 +856,7 @@ pool_ca = "~/ca.pem"
 
 [models."recipe"]
 served_model_name = "my-recipe"
-embedding_table_storage = "hybrid"
+embedding_table_storage = "ram"
 "#;
         let (_, run) = configured(text, &["flare", "run", "model"], &["recipe"]);
         assert_eq!(run.scheduler_policy, "throughput");
@@ -868,7 +868,7 @@ embedding_table_storage = "hybrid"
         assert_eq!(run.served_model_name.as_deref(), Some("my-recipe"));
         assert_eq!(
             run.load_options().embedding_table_storage,
-            Some(flare_helios::engram::Storage::Hybrid)
+            Some(flare_helios::engram::Storage::Ram)
         );
         assert_eq!(run.prefix_cache_pool.as_deref(), Some("tls:127.0.0.1:9443"));
         assert_eq!(

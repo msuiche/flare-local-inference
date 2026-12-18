@@ -66,15 +66,19 @@ fn disk_cached_and_resident_tables_feed_native_b12x_graphs() {
         .unwrap_or(0);
     let reference_rows: Vec<usize> =
         serde_json::from_slice(&std::fs::read(root.join("reference_rows.json")).unwrap()).unwrap();
-    for (storage, cache_bytes, fail_read, resident_scales) in [
-        (Storage::Disk, 0, false, false),
-        (Storage::Ram, 0, false, false),
-        (Storage::Disk, 1 << 20, false, false),
-        (Storage::Disk, 0, true, false),
-        (Storage::Disk, 1 << 20, true, false),
-        (Storage::Disk, 0, false, true),
-        (Storage::Disk, 1 << 20, false, true),
-        (Storage::Disk, 1 << 20, true, true),
+    // Keep disk-cached cases below the compact fixture's table size (~310-990 KiB across
+    // `table_world` 1..=2) so row caching and read-failure paths stay on disk, while also
+    // exercising whole-table promotion under `Storage::Disk` when the budget fits the table.
+    for (storage, cache_bytes, expect_cached, fail_read, resident_scales) in [
+        (Storage::Disk, 0, false, false, false),
+        (Storage::Ram, 0, false, false, false),
+        (Storage::Disk, 128 << 10, true, false, false),
+        (Storage::Disk, 2 << 20, false, false, false),
+        (Storage::Disk, 0, false, true, false),
+        (Storage::Disk, 128 << 10, true, true, false),
+        (Storage::Disk, 0, false, false, true),
+        (Storage::Disk, 128 << 10, true, false, true),
+        (Storage::Disk, 128 << 10, true, true, true),
     ] {
         let authorized = test_support::authorize(root.join("core"));
         let AuthorizedKind::Payload(payload) = authorized.kind else {
@@ -168,6 +172,18 @@ fn disk_cached_and_resident_tables_feed_native_b12x_graphs() {
         )
         .unwrap();
         assert!(shared.cache_bytes() <= cache_bytes);
+        if expect_cached {
+            assert!(
+                shared.cache_bytes() > 0,
+                "expected disk row cache for budget {cache_bytes}"
+            );
+        } else {
+            assert_eq!(
+                shared.cache_bytes(),
+                0,
+                "expected zero row cache for {storage:?} budget {cache_bytes}"
+            );
+        }
         let mut manifest = owner.execution_manifest().unwrap();
         let output = manifest.buffer("output").unwrap().clone();
         manifest.engram = Some(Binding {

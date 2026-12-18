@@ -362,7 +362,7 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
         ("defaults", "embedding_table_storage"): '"auto"',
         ("models", "max_concurrency"): "2",
         ("models", "served_model_name"): '"demo-served"',
-        ("models", "embedding_table_storage"): '"hybrid"',
+        ("models", "embedding_table_storage"): '"disk"',
         ("memory", "reserve"): '"4G"',
         ("memory", "limit"): '"48G"',
         ("memory", "kv_cache_limit"): '"auto"',

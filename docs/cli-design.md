@@ -262,16 +262,23 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   device VRAM plus page tables strictly within `--memory-limit`. `auto` is a
   clean no-op on integrated, unsupported, all-pinned, and `zero_kv` cores.
 - **Auxiliary embedding tables (PLE / Engram).** `--embedding-table-storage
-  auto|disk|ram|hybrid` (`[defaults]`/`[models.<name>] embedding_table_storage`,
+  auto|disk|ram` (`[defaults]`/`[models.<name>] embedding_table_storage`,
   default `auto`) selects storage tiering automatically from core table bytes
   and available RAM: on discrete GPUs, after fixed `MappedHost`, guarded host-KV
-  spill, and `HOST_POOL`, `auto` picks `ram` -> `hybrid` -> `disk` + auto-sized
-  cache; on unified-memory GPUs, KV cache receives strict priority up to
-  `concurrency * max_sequence_tokens` inside `--memory-limit` first, and only
-  surplus DRAM promotes tables from `disk` to `hybrid` or `ram` (deferring
-  anonymous row-cache allocation past `cuMemAlloc`). `hybrid` promotes complete
-  logical tables in ascending layer order within `--embedding-table-cache-size`.
-  Low-level `--[no-]embedding-table-resident-scales`,
+  spill, and `HOST_POOL`, `auto` picks `ram` when all tables fit, or `disk` with
+  a whole-table promotion budget or bounded row cache; on unified-memory GPUs,
+  KV cache receives strict priority up to `concurrency * max_sequence_tokens`
+  inside `--memory-limit` first, and only surplus DRAM promotes tables to `ram`
+  or whole-table-promoted `disk` (deferring anonymous row-cache allocation past
+  `cuMemAlloc`). In `disk` mode, complete logical tables promote into host RAM
+  in ascending layer order (atomically across local rank groups on single-host
+  multi-rank cores) while they fit inside `--embedding-table-cache-size`, and
+  any remaining budget backs the disk row cache for tables left on disk (with
+  startup progress reporting promoted counts and the next promotion threshold).
+  When `--embedding-table-resident-scales` is active, scales are budgeted
+  separately and only weight planes count against `--embedding-table-cache-size`;
+  `--embedding-table-cache-size 0` promotes no tables and serves all tables
+  uncached from disk. Low-level `--[no-]embedding-table-resident-scales`,
   `--no-embedding-table-prefetch`, and `--embedding-table-workers` stay hidden
   until auto-derivation is qualified across all hardware.
 - **Served names, listener, video/audio storage, and mDNS.** Cores embed the
@@ -509,7 +516,7 @@ below; additional optional keys are accepted when added manually:
 | --- | --- | --- |
 | `[publishing]` | *(empty table header)* | `signing_key`, `namespace`, `official_source` |
 | `[server]` | `host`, `port`, `api_key`, `thinking_token_budget` | `api_key_file` (exclusive with `api_key`), `advertise` (`flare run` disables mDNS if `false`; desktop advertises only if `true`), `scheduler_policy` (`balanced`, `throughput`, `interactive`), `scheduler_checkpoint_extra_work_fraction` (backward compat), `sleep_on_idle`, `sleep_on_idle_level`, `wake_on_request` |
-| `[defaults]` | `model`, `max_concurrency` | `embedding_table_storage` (`auto`, `ram`, `hybrid`, `disk`) |
+| `[defaults]` | `model`, `max_concurrency` | `embedding_table_storage` (`auto`, `ram`, `disk`) |
 | `[preparation]` | `compile_workers`, `autotune_effort` | `checkpoint_token_file`, `checkout` |
 | `[memory]` | `reserve` | `limit` (full `MemoryLimit`, exclusive with `reserve`), `kv_cache_limit` (`auto`, `memory`, `context`, `concurrency`, or tokens), `pool_vram`, `pool_ram` (`0`, `12G`, `-8G`, `0.25`), `kv_cache_extend` (`off`, `auto`, `ram`, `512k`, `2M`) |
 | `[prefix_cache]` | *(omitted)* | `memory`, `background_batch_bytes` (`1M..=16M`), `disk_limit`, `drain_on_shutdown`, `max_age`, `compression`, `pool`, `pool_ca` (`deny_unknown_fields` in native Flare) |

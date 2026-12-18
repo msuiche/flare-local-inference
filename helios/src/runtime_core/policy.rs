@@ -645,7 +645,7 @@ pub struct EmbeddingProfile {
     pub has_prefetch_mailboxes: bool,
     pub weight_bytes: u64,
     pub scale_bytes: u64,
-    /// Size of the smallest complete logical table (required to make `hybrid` worthwhile).
+    /// Size of the smallest complete logical table eligible for whole-table RAM promotion.
     pub smallest_table_weight_bytes: u64,
     /// Fixed staging and prefetch queue overhead required regardless of tier.
     pub staging_and_queue_bytes: u64,
@@ -682,7 +682,8 @@ impl Default for ResolvedEmbeddingPlan {
     }
 }
 
-/// Choose automatic embedding storage tier (`ram` -> `hybrid` -> `disk`) within `available_budget`.
+/// Choose automatic embedding storage tier (`ram` -> `disk` with whole-table promotion -> `disk`
+/// with bounded row cache) within `available_budget`.
 pub fn resolve_auto_embedding_plan(
     profile: EmbeddingProfile,
     available_budget: u64,
@@ -698,8 +699,9 @@ pub fn resolve_auto_embedding_plan(
 
     // Explicit storage override preserves operator intent.
     if let Some(storage) = explicit_storage {
+        let is_disk = storage == Storage::Disk;
         let resident_scales = profile.has_scale_planes
-            && storage.uses_disk_cache()
+            && is_disk
             && explicit_resident_scales.unwrap_or(!integrated);
         let cache_bytes = if storage == Storage::Ram {
             0
@@ -717,10 +719,10 @@ pub fn resolve_auto_embedding_plan(
             cache_bytes,
             resident_scales,
             prefetch_enabled: cache_bytes != 0
-                && storage.uses_disk_cache()
+                && is_disk
                 && profile.has_prefetch_mailboxes
                 && !no_prefetch,
-            defer_row_cache: integrated && storage.uses_disk_cache() && cache_bytes != 0,
+            defer_row_cache: integrated && is_disk && cache_bytes != 0,
         };
     }
 
@@ -743,27 +745,27 @@ pub fn resolve_auto_embedding_plan(
         DEFAULT_DISCRETE_EMBEDDING_CACHE_CAP
     };
 
-    // 2. Hybrid if at least one complete logical table fits inside the budget.
-    let hybrid_resident_scales =
+    // 2. Disk with whole-table promotion if at least one complete logical table fits inside the budget.
+    let promo_resident_scales =
         profile.has_scale_planes && explicit_resident_scales.unwrap_or(!integrated);
-    let scale_budget = if hybrid_resident_scales {
+    let scale_budget = if promo_resident_scales {
         profile.scale_bytes
     } else {
         0
     };
-    let hybrid_usable = explicit_cache_bytes
+    let promo_usable = explicit_cache_bytes
         .unwrap_or_else(|| budget_after_staging.saturating_sub(scale_budget));
     if profile.smallest_table_weight_bytes > 0
-        && hybrid_usable >= profile.smallest_table_weight_bytes
+        && promo_usable >= profile.smallest_table_weight_bytes
     {
         return ResolvedEmbeddingPlan {
-            storage: Storage::Hybrid,
-            cache_bytes: hybrid_usable,
-            resident_scales: hybrid_resident_scales,
-            prefetch_enabled: hybrid_usable != 0
+            storage: Storage::Disk,
+            cache_bytes: promo_usable,
+            resident_scales: promo_resident_scales,
+            prefetch_enabled: promo_usable != 0
                 && profile.has_prefetch_mailboxes
                 && !no_prefetch,
-            defer_row_cache: integrated && hybrid_usable != 0,
+            defer_row_cache: integrated && promo_usable != 0,
         };
     }
 
@@ -846,7 +848,7 @@ pub struct DiscreteHostMemoryPlan {
 ///    `tokens` up to target tokens; `ram` splitting 50/50 ahead of `HOST_POOL` when `HOST_POOL` is
 ///    present and claiming remaining pinned RAM up to `kv_max_pages`).
 /// 2. `HOST_POOL` (`Execution.async_transfers`), bounded by remaining pinned budget.
-/// 3. `--embedding-table-storage auto` (`ram` -> `hybrid` -> `disk`) from remaining general host RAM.
+/// 3. `--embedding-table-storage auto` (`ram` -> `disk` with promotion or bounded row cache) from remaining general host RAM.
 pub fn plan_discrete_host_memory(req: DiscreteHostMemoryRequest) -> DiscreteHostMemoryPlan {
     let ranks = req.local_ranks.max(1);
     let os_reserve = if req.apply_host_reserve {
@@ -1037,7 +1039,7 @@ pub struct UnifiedMemoryPlan {
 /// Execute the unified-memory DRAM waterfall inside `--memory-limit`:
 /// 1. Fixed weights + headroom / `--memory-limit`.
 /// 2. Mandatory `DEVICE_POOL` minima + strict KV priority up to `concurrency * max_context`.
-/// 3. Surplus DRAM above step 2 promotes `--embedding-table-storage auto` (`ram` -> `hybrid` -> `disk`).
+/// 3. Surplus DRAM above step 2 promotes `--embedding-table-storage auto` (`ram` -> `disk` with promotion or bounded row cache).
 /// 4. Warm DRAM prefix cache is always `0` (disk-only) and `--kv-cache-extend` is always `off`.
 pub fn plan_unified_memory(req: UnifiedMemoryRequest) -> Result<UnifiedMemoryPlan, String> {
     let budget_after_fixed = limited_budget(
@@ -1779,8 +1781,10 @@ mod tests {
         assert_eq!(plan.kv_extend_target_pages, floor);
         // WDDM 32 GiB - 12 GiB KV spill = 20 GiB left for HOST_POOL.
         assert_eq!(plan.async_host_pool_budget_bytes, 20 * GIB);
-        // General RAM (~56 GiB) - 12 GiB KV - 20 GiB HOST_POOL = ~24 GiB < 32.5 GiB full RAM -> Hybrid!
-        assert_eq!(plan.embedding.storage, Storage::Hybrid);
+        // Remaining general RAM above 12 GiB KV + 20 GiB HOST_POOL fits >= 8 GiB smallest table
+        // but < 32.5 GiB full RAM -> Disk with whole-table promotion budget.
+        assert_eq!(plan.embedding.storage, Storage::Disk);
+        assert!(plan.embedding.cache_bytes >= 8 * GIB && plan.embedding.cache_bytes < 32 * GIB);
     }
 
     #[test]
@@ -1842,8 +1846,12 @@ mod tests {
         assert_eq!(tokens_plan.kv_extend_host_bytes, 12 * GIB);
         assert_eq!(tokens_plan.kv_extend_target_pages, 4_096);
         assert_eq!(tokens_plan.async_host_pool_budget_bytes, 52 * GIB);
-        // 64 GiB - 12 GiB KV - 40 GiB HOST_POOL = 12 GiB left for embeddings -> Hybrid (not Ram).
-        assert_eq!(tokens_plan.embedding.storage, Storage::Hybrid);
+        // 64 GiB - 12 GiB KV - 40 GiB HOST_POOL = 12 GiB left for embeddings -> Disk with promotion budget (not Ram).
+        assert_eq!(tokens_plan.embedding.storage, Storage::Disk);
+        assert!(
+            tokens_plan.embedding.cache_bytes >= 4 * GIB
+                && tokens_plan.embedding.cache_bytes <= 12 * GIB
+        );
     }
 
     // -------------------------------------------------------------------------
@@ -1902,8 +1910,8 @@ mod tests {
         .unwrap();
         assert_eq!(tight_unlimited.embedding.storage, Storage::Disk);
 
-        // Case 2: Tight --memory-limit 80G leaves 8 GiB above 40 GiB weights + 32 GiB KV -> Hybrid!
-        let hybrid = plan_unified_memory(UnifiedMemoryRequest {
+        // Case 2: Tight --memory-limit 80G leaves 8 GiB above 40 GiB weights + 32 GiB KV -> Disk with promotion budget!
+        let promoted = plan_unified_memory(UnifiedMemoryRequest {
             memory: spark_mem,
             memory_limit: Some(MemoryLimit::Bytes(80 * GIB)),
             default_headroom: 64 * MIB,
@@ -1917,9 +1925,9 @@ mod tests {
             no_embedding_prefetch: false,
         })
         .unwrap();
-        assert_eq!(hybrid.embedding.storage, Storage::Hybrid);
-        assert!(hybrid.embedding.cache_bytes <= 8 * GIB);
-        assert!(hybrid.embedding.defer_row_cache);
+        assert_eq!(promoted.embedding.storage, Storage::Disk);
+        assert!(promoted.embedding.cache_bytes >= 3 * GIB && promoted.embedding.cache_bytes <= 8 * GIB);
+        assert!(promoted.embedding.defer_row_cache);
 
         // Case 3: Tight --memory-limit 74G leaves only 2 GiB (< 3 GiB table) -> Disk (capped, scales on disk)!
         let disk = plan_unified_memory(UnifiedMemoryRequest {
@@ -2265,7 +2273,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_embedding_waterfall_covers_ram_hybrid_disk_and_zero_budget() {
+    fn auto_embedding_waterfall_covers_ram_promoted_disk_row_cache_and_zero_budget() {
         let profile = EmbeddingProfile {
             has_tables: true,
             has_scale_planes: true,
@@ -2281,11 +2289,11 @@ mod tests {
         assert_eq!(full.storage, Storage::Ram);
         assert_eq!(full.cache_bytes, 0);
 
-        // 2. Partial RAM (10 GiB) -> `Hybrid` bounded within the budget.
-        let hybrid = resolve_auto_embedding_plan(profile, 10 << 30, false, None, None, None, false);
-        assert_eq!(hybrid.storage, Storage::Hybrid);
-        assert!(hybrid.cache_bytes >= 4 << 30 && hybrid.cache_bytes <= 10 << 30);
-        assert!(hybrid.prefetch_enabled);
+        // 2. Partial RAM (10 GiB) -> `Disk` with promotion budget bounded within the budget.
+        let promoted = resolve_auto_embedding_plan(profile, 10 << 30, false, None, None, None, false);
+        assert_eq!(promoted.storage, Storage::Disk);
+        assert!(promoted.cache_bytes >= 4 << 30 && promoted.cache_bytes <= 10 << 30);
+        assert!(promoted.prefetch_enabled);
 
         // 3. Modest RAM (2 GiB, smaller than smallest 4 GiB table) -> `Disk` with bounded row cache.
         let disk = resolve_auto_embedding_plan(profile, 2 << 30, false, None, None, None, false);
@@ -2452,7 +2460,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_embedding_hybrid_respects_explicit_resident_scales_in_scale_budget() {
+    fn auto_embedding_promotion_respects_explicit_resident_scales_in_scale_budget() {
         let profile = EmbeddingProfile {
             has_tables: true,
             has_scale_planes: true,
@@ -2464,7 +2472,7 @@ mod tests {
         };
 
         // Unified memory + explicit resident_scales = Some(true) with 5 GiB budget:
-        // deducting 2 GiB scale_bytes leaves 3 GiB < 4 GiB smallest table -> Disk (not over-budget Hybrid).
+        // deducting 2 GiB scale_bytes leaves 3 GiB < 4 GiB smallest table -> Disk capped at 1 GiB row cache.
         let unified_with_scales =
             resolve_auto_embedding_plan(profile, 5 * GIB, true, None, None, Some(true), false);
         assert_eq!(unified_with_scales.storage, Storage::Disk);
@@ -2472,18 +2480,18 @@ mod tests {
         assert_eq!(unified_with_scales.cache_bytes, 1 * GIB);
 
         // Unified memory + explicit resident_scales = Some(true) with 7 GiB budget:
-        // deducting 2 GiB scale_bytes leaves 5 GiB >= 4 GiB -> Hybrid with cache_bytes == 5 GiB.
-        let unified_hybrid =
+        // deducting 2 GiB scale_bytes leaves 5 GiB >= 4 GiB -> Disk with 5 GiB promotion budget.
+        let unified_promoted =
             resolve_auto_embedding_plan(profile, 7 * GIB, true, None, None, Some(true), false);
-        assert_eq!(unified_hybrid.storage, Storage::Hybrid);
-        assert!(unified_hybrid.resident_scales);
-        assert_eq!(unified_hybrid.cache_bytes, 5 * GIB);
+        assert_eq!(unified_promoted.storage, Storage::Disk);
+        assert!(unified_promoted.resident_scales);
+        assert_eq!(unified_promoted.cache_bytes, 5 * GIB);
 
         // Discrete memory + explicit resident_scales = Some(false) with 5 GiB budget:
-        // scale_budget is 0, so full 5 GiB >= 4 GiB -> Hybrid without resident scales.
+        // scale_budget is 0, so full 5 GiB >= 4 GiB -> Disk with 5 GiB promotion budget and no resident scales.
         let discrete_no_scales =
             resolve_auto_embedding_plan(profile, 5 * GIB, false, None, None, Some(false), false);
-        assert_eq!(discrete_no_scales.storage, Storage::Hybrid);
+        assert_eq!(discrete_no_scales.storage, Storage::Disk);
         assert!(!discrete_no_scales.resident_scales);
         assert_eq!(discrete_no_scales.cache_bytes, 5 * GIB);
     }

@@ -25,7 +25,9 @@ pub struct LoadOptions {
     pub pool_ram_limit: Option<super::PoolMemoryLimit>,
     /// Auxiliary embedding-table storage; defaults to disk when absent.
     pub embedding_table_storage: Option<crate::engram::Storage>,
-    /// Per-host RAM bytes for disk-backed embedding rows; zero disables, absent selects by memory topology.
+    /// Per-host RAM budget for disk-backed embedding tables: complete tables promote to host RAM
+    /// in ascending layer order while they fit, and remaining budget backs the disk row cache;
+    /// zero disables, absent selects by memory topology.
     pub embedding_table_cache_bytes: Option<u64>,
     /// Keep original scale-plane bytes in host RAM while embedding weights remain on disk.
     /// When absent, enabled for disk tables on discrete GPUs.
@@ -81,20 +83,22 @@ impl LoadOptions {
     #[cfg(test)]
     pub(super) fn embedding_resident_scales(&self, has_scale_planes: bool, integrated: bool) -> bool {
         has_scale_planes
-            && self.embedding_table_storage.unwrap_or_default().uses_disk_cache()
+            && self.embedding_table_storage.unwrap_or_default() == crate::engram::Storage::Disk
             && self.embedding_table_resident_scales.unwrap_or(!integrated)
     }
 
     #[cfg(test)]
     pub(super) fn embedding_prefetch(&self, cache_bytes: u64) -> bool {
         cache_bytes != 0
-            && self.embedding_table_storage.unwrap_or_default().uses_disk_cache()
+            && self.embedding_table_storage.unwrap_or_default() == crate::engram::Storage::Disk
             && !self.no_embedding_table_prefetch
     }
 
     pub(super) fn embedding_cache_bytes(&self, has_tables: bool, integrated: bool) -> u64 {
         self.embedding_table_cache_bytes.unwrap_or_else(|| {
-            if has_tables && self.embedding_table_storage.unwrap_or_default().uses_disk_cache() {
+            if has_tables
+                && self.embedding_table_storage.unwrap_or_default() == crate::engram::Storage::Disk
+            {
                 if integrated { 1 << 30 } else { 4 << 30 }
             } else {
                 0

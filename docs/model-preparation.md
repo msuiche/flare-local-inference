@@ -157,10 +157,10 @@ SM121 core on Spark (SM120 cores fail architecture validation). Weights, KV,
 registered host buffers, resident embedding tables, compiler workers, and the OS
 share DRAM, so reserve host headroom via `[memory] reserve` (for example,
 `reserve = "4G"` leaves 4 GiB outside the cache budget). RAM embedding tables
-load before cache sizing; disk tables default to a 1 GiB host-RAM row cache
+load before cache sizing; disk tables default to a 1 GiB host-RAM budget
 (`--embedding-table-cache-size`, `0` disables) and optionally pin scales with
-`--embedding-table-resident-scales`. `--embedding-table-storage hybrid` promotes
-complete tables in ascending layer order within `--embedding-table-cache-size`
+`--embedding-table-resident-scales`. Within `--embedding-table-cache-size`,
+`disk` storage promotes complete tables in ascending layer order into host RAM
 before KV sizing and defers only the remaining disk row-cache allocation past
 KV, prefix-cache offload, and async-transfer allocations so unified-memory
 `cuMemAlloc` does not push an already pre-faulted row cache into Linux swap.

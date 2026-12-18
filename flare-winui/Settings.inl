@@ -158,7 +158,7 @@
         control<Slider>(L"RuntimeDraftTokens").IsEnabled(editing);
         text(L"RuntimePrefixMemoryLabel",runtime_decimal(control<Slider>(L"RuntimePrefixMemoryValue").Value())+L" GiB RAM retention");
         text(L"RuntimePrefixDiskLimitLabel",runtime_decimal(control<Slider>(L"RuntimePrefixDiskLimitValue").Value())+L" GiB on disk");
-        text(L"RuntimeEmbeddingCacheLabel",runtime_decimal(control<Slider>(L"RuntimeEmbeddingCacheValue").Value())+L" GiB row cache");
+        text(L"RuntimeEmbeddingCacheLabel",runtime_decimal(control<Slider>(L"RuntimeEmbeddingCacheValue").Value())+L" GiB embedding RAM budget");
         text(L"RuntimeDraftLabel",runtime_decimal(control<Slider>(L"RuntimeDraftTokens").Value())+L" draft tokens per round");
         text(L"RuntimePrefixDisk",runtime_prefix_directory_.empty()?L"Default cache directory":runtime_prefix_directory_);
         control<Button>(L"RuntimeSettingsSave").IsEnabled(runtime_settings_dirty_&&!runtime_settings_operation_&&!runtime_settings_busy_);
@@ -223,7 +223,7 @@
             budget(L"embedding",L"RuntimeEmbeddingCacheMode",L"RuntimeEmbeddingCacheValue",64,1);
             runtime_duration(L"RuntimePrefixMaxAge",runtime_original_[L"age"],{L"off",L"1h",L"24h",L"168h"});
             runtime_duration(L"RuntimePrefixDrain",runtime_original_[L"drain"],{L"off",L"30s",L"2m",L"on"});
-            auto storage=runtime_original_[L"storage"];control<ComboBox>(L"RuntimeEmbeddingStorage").SelectedIndex(storage==L"disk"?1:storage==L"ram"?2:storage==L"hybrid"?3:0);
+            auto storage=runtime_original_[L"storage"];control<ComboBox>(L"RuntimeEmbeddingStorage").SelectedIndex(storage==L"disk"?1:storage==L"ram"?2:0);
             control<ComboBox>(L"RuntimeDraftMode").SelectedIndex(!value.has_mtp_draft_tokens?0:value.mtp_draft_tokens==0?1:2);
             runtime_slider(L"RuntimeDraftTokens",value.has_mtp_draft_tokens&&value.mtp_draft_tokens?static_cast<double>(value.mtp_draft_tokens):1,1,64,1);
             control<ComboBox>(L"RuntimeAdaptiveVerification").SelectedIndex(value.adaptive_verification);
@@ -273,7 +273,7 @@
             std::vector<std::wstring> drains{L"off",L"30s",L"2m",L"on"};
             value.prefix_cache_drain_on_shutdown=store(runtime_preserve(L"drain",drain>=0&&drain<4?drains[drain]:runtime_original_[L"drain"]));
             int storage=control<ComboBox>(L"RuntimeEmbeddingStorage").SelectedIndex();
-            value.embedding_table_storage=store(runtime_preserve(L"storage",storage==1?L"disk":storage==2?L"ram":storage==3?L"hybrid":L"auto"));
+            value.embedding_table_storage=store(runtime_preserve(L"storage",storage==1?L"disk":storage==2?L"ram":L"auto"));
             value.embedding_table_cache_size=store(runtime_preserve(L"embedding",runtime_budget_value(L"RuntimeEmbeddingCacheMode",L"RuntimeEmbeddingCacheValue")));
             value.adaptive_verification=control<ComboBox>(L"RuntimeAdaptiveVerification").SelectedIndex();
             runtime_settings_operation_=flare_app_set_runtime_settings(app_,&value);

@@ -1249,13 +1249,12 @@ impl SchedulerOptions {
     }
 }
 
-/// CLI selector for auxiliary embedding table storage (`auto`, `disk`, `ram`, or `hybrid`).
+/// CLI selector for auxiliary embedding table storage (`auto`, `disk`, or `ram`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EmbeddingStorageArg {
     Auto,
     Disk,
     Ram,
-    Hybrid,
 }
 
 impl EmbeddingStorageArg {
@@ -1264,7 +1263,6 @@ impl EmbeddingStorageArg {
             Self::Auto => None,
             Self::Disk => Some(Storage::Disk),
             Self::Ram => Some(Storage::Ram),
-            Self::Hybrid => Some(Storage::Hybrid),
         }
     }
 
@@ -1273,7 +1271,6 @@ impl EmbeddingStorageArg {
             None => Self::Auto,
             Some(Storage::Disk) => Self::Disk,
             Some(Storage::Ram) => Self::Ram,
-            Some(Storage::Hybrid) => Self::Hybrid,
         }
     }
 
@@ -1282,7 +1279,6 @@ impl EmbeddingStorageArg {
             Self::Auto => "auto",
             Self::Disk => "disk",
             Self::Ram => "ram",
-            Self::Hybrid => "hybrid",
         }
     }
 }
@@ -1392,21 +1388,23 @@ pub struct ServingOptions {
     #[arg(long, value_name = "N", help_heading = "Serving options")]
     pub max_concurrency: Option<NonZeroUsize>,
 
-    /// Storage for auxiliary embedding tables (PLE/Engram): auto, disk, ram, or hybrid
+    /// Storage for auxiliary embedding tables (PLE/Engram): auto, disk, or ram
     /// [default: model/default configuration, else auto].
+    /// `disk` promotes complete tables to RAM in ascending layer order while they fit inside
+    /// `--embedding-table-cache-size` and serves remaining tables from disk.
     #[arg(long, value_name = "MODE", help_heading = "Serving options",
-        value_parser = PossibleValuesParser::new(["auto", "disk", "ram", "hybrid"])
+        value_parser = PossibleValuesParser::new(["auto", "disk", "ram"])
             .map(|value| match value.as_str() {
                 "auto" => EmbeddingStorageArg::Auto,
                 "disk" => EmbeddingStorageArg::Disk,
-                "ram" => EmbeddingStorageArg::Ram,
-                _ => EmbeddingStorageArg::Hybrid,
+                _ => EmbeddingStorageArg::Ram,
             }))]
     pub embedding_table_storage: Option<EmbeddingStorageArg>,
 
-    /// Per-host RAM budget for disk-backed embedding rows (and promoted resident tables under
-    /// `--embedding-table-storage hybrid`), including index, counters and miss workspace; 0
-    /// disables [default: derived from available host RAM, capped at 4 GiB discrete / 1 GiB unified].
+    /// Per-host RAM budget in `disk` mode: whole embedding tables promote to RAM while they fit
+    /// and any remaining budget backs the row cache for tables left on disk (including index,
+    /// counters, and miss workspace; 0 disables) [default: derived from available host RAM,
+    /// capped at 4 GiB discrete / 1 GiB unified].
     #[arg(long, value_name = "SIZE", value_parser = parse_size, help_heading = "Serving options")]
     pub embedding_table_cache_size: Option<u64>,
 
@@ -2354,24 +2352,35 @@ mod tests {
         assert_eq!(options.max_concurrency, Some(3));
         assert_eq!(options.mtp_draft_tokens, Some(0));
 
-        let hybrid = run(&[
+        let disk = run(&[
             "flare",
             "run",
             "model.safetensors",
             "--embedding-table-storage",
-            "hybrid",
+            "disk",
             "--embedding-table-cache-size",
             "23GiB",
         ]);
-        let hybrid_opts = hybrid.load_options();
-        assert_eq!(hybrid_opts.embedding_table_storage, Some(Storage::Hybrid));
-        assert_eq!(hybrid_opts.embedding_table_cache_bytes, Some(23 << 30));
-        let forwarded = hybrid.serving.rank_options(Shape::Mesh);
+        let disk_opts = disk.load_options();
+        assert_eq!(disk_opts.embedding_table_storage, Some(Storage::Disk));
+        assert_eq!(disk_opts.embedding_table_cache_bytes, Some(23 << 30));
+        let forwarded = disk.serving.rank_options(Shape::Mesh);
         assert!(
             forwarded
                 .windows(2)
-                .any(|w| w[0] == "--embedding-table-storage" && w[1] == "hybrid"),
-            "forwarded args missing hybrid storage: {forwarded:?}"
+                .any(|w| w[0] == "--embedding-table-storage" && w[1] == "disk"),
+            "forwarded args missing disk storage: {forwarded:?}"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "flare",
+                "run",
+                "model.safetensors",
+                "--embedding-table-storage",
+                "hybrid",
+            ])
+            .is_err(),
+            "unsupported embedding table storage value must be rejected by CLI parsing"
         );
         assert_eq!(
             options.prefix_cache,

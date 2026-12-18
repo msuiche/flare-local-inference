@@ -286,7 +286,6 @@ impl Settings {
             embedding_table_storage: match default_embedding_table_storage {
                 Some(Some(flare_helios::engram::Storage::Disk)) => "disk".into(),
                 Some(Some(flare_helios::engram::Storage::Ram)) => "ram".into(),
-                Some(Some(flare_helios::engram::Storage::Hybrid)) => "hybrid".into(),
                 Some(None) | None => "auto".into(),
             },
             prefix_cache_disk_enabled: prefix_cache.disk.is_some(),

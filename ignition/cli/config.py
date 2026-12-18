@@ -278,8 +278,8 @@ class Configuration:
                 raise UsageError(f"{path}: {key} in [{section}] must be {name}")
             if key == "scheduler_policy" and value.strip() not in ("", "balanced", "throughput", "interactive"):
                 raise UsageError(f"{path}: scheduler_policy in [{section}] must be balanced, throughput, or interactive")
-            if key == "embedding_table_storage" and value.strip().lower() not in ("", "auto", "disk", "ram", "hybrid"):
-                raise UsageError(f"{path}: embedding_table_storage in [{section}] must be auto, disk, ram, or hybrid")
+            if key == "embedding_table_storage" and value.strip().lower() not in ("", "auto", "disk", "ram"):
+                raise UsageError(f"{path}: embedding_table_storage in [{section}] must be auto, disk, or ram")
             if key == "served_model_name" and not value.strip():
                 raise UsageError(f"{path}: served_model_name in [{section}] must not be empty")
             if key == "scheduler_checkpoint_extra_work_fraction" and not (0 <= value <= 1 and math.isfinite(value)):

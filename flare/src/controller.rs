@@ -345,7 +345,12 @@ impl Persistent {
         if value.appearance.theme > 2 {
             return Err("Application appearance is invalid".into());
         }
-        if let Some(runtime) = &value.runtime { runtime.validate()?; }
+        if let Some(runtime) = &mut value.runtime {
+            if runtime.embedding_table_storage.trim() == "hybrid" {
+                runtime.embedding_table_storage = "disk".into();
+            }
+            runtime.validate()?;
+        }
         let mut keys = std::collections::HashSet::new();
         for profile in &value.publisher_profiles {
             profile.validate().map_err(|error| error.to_string())?;
@@ -2213,6 +2218,32 @@ mod tests {
         assert_eq!(restored.downloads[0].id, 17);
         state.save(&path).unwrap();
         assert!(Persistent::load(&path).is_ok());
+
+        // Persisted desktop state containing `"hybrid"` storage normalizes to `"disk"` on load
+        // while invalid storage values still fail validation.
+        let legacy_hybrid = Persistent {
+            runtime: Some(RuntimeSettings {
+                embedding_table_storage: "hybrid".into(),
+                embedding_table_cache_size: "23G".into(),
+                ..Default::default()
+            }),
+            ..Persistent::default()
+        };
+        legacy_hybrid.save(&path).unwrap();
+        let migrated = Persistent::load(&path).unwrap();
+        let runtime = migrated.runtime.expect("runtime settings present");
+        assert_eq!(runtime.embedding_table_storage, "disk");
+        assert_eq!(runtime.embedding_table_cache_size, "23G");
+
+        let invalid_storage = Persistent {
+            runtime: Some(RuntimeSettings {
+                embedding_table_storage: "invalid".into(),
+                ..Default::default()
+            }),
+            ..Persistent::default()
+        };
+        invalid_storage.save(&path).unwrap();
+        assert!(Persistent::load(&path).is_err());
     }
     #[test]
     fn clear_failed_downloads_preserves_other_entries_files_and_preferences() {

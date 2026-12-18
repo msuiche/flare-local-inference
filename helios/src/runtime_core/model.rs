@@ -888,6 +888,65 @@ impl LoadCatalog {
     }
 }
 
+struct EngramStartupSummary {
+    storage: crate::engram::Storage,
+    resident_scales: bool,
+    promotion: crate::engram::EngramPromotionSummary,
+    resident_bytes: u64,
+    cache_bytes: u64,
+    prefetch_active: bool,
+}
+
+fn format_engram_startup_summary(summary: &EngramStartupSummary) -> String {
+    let resident_tables = summary.promotion.resident_tables;
+    let total_tables = summary.promotion.total_tables;
+    let label = match summary.storage {
+        crate::engram::Storage::Ram => "RAM".to_string(),
+        crate::engram::Storage::Disk if total_tables > 0 && resident_tables == total_tables => {
+            "disk (all tables RAM)".to_string()
+        }
+        crate::engram::Storage::Disk if resident_tables > 0 && summary.resident_scales => {
+            format!("disk ({resident_tables}/{total_tables} tables RAM, disk+RAM scales)")
+        }
+        crate::engram::Storage::Disk if resident_tables > 0 => {
+            format!("disk ({resident_tables}/{total_tables} tables RAM)")
+        }
+        crate::engram::Storage::Disk if summary.resident_scales => {
+            "disk weights, RAM scales".to_string()
+        }
+        crate::engram::Storage::Disk => "disk".to_string(),
+    };
+    let prefetch_note = if summary.prefetch_active {
+        " · lookahead prefetch"
+    } else {
+        ""
+    };
+    let resident_detail = if summary.resident_bytes == 0 {
+        String::new()
+    } else {
+        format!(
+            "{:.1} GiB · ",
+            summary.resident_bytes as f64 / (1u64 << 30) as f64
+        )
+    };
+    let threshold_note = match (summary.storage, summary.promotion.next_promotion_bytes) {
+        (crate::engram::Storage::Disk, Some(next_bytes)) => {
+            format!(
+                " · next RAM table at {}",
+                crate::engram::format_promotion_threshold(next_bytes)
+            )
+        }
+        _ => String::new(),
+    };
+    if summary.cache_bytes == 0 {
+        format!("{resident_detail}{label}{threshold_note}")
+    } else {
+        format!(
+            "{resident_detail}{label} · {:.0} MiB row cache{prefetch_note}{threshold_note}",
+            summary.cache_bytes as f64 / (1u64 << 20) as f64
+        )
+    }
+}
 impl NativeModel {
     /// Load as [`NativeModel::load`] does, sizing caches through `agree`.
     ///
@@ -1308,12 +1367,12 @@ impl NativeModel {
                     .map(|rank| rank.memory_snapshot())
                     .collect::<Result<Vec<_>>>()?,
             };
-            let hybrid_resident_scales = has_scale_planes
+            let disk_resident_scales = has_scale_planes
                 && options
                     .embedding_table_resident_scales
                     .unwrap_or(!any_integrated);
             let smallest_table_weight_bytes =
-                crate::engram::smallest_logical_table_promo_bytes(&engram, hybrid_resident_scales)?;
+                crate::engram::smallest_logical_table_promo_bytes(&engram, disk_resident_scales)?;
             let embedding_profile = super::policy::EmbeddingProfile {
                 has_tables: has_engram,
                 has_scale_planes,
@@ -1614,15 +1673,16 @@ impl NativeModel {
                 staging_bytes,
                 engram_prefetch_queue_bytes,
             )?;
-            let (engram_plan, hybrid_resident_tables, hybrid_total_tables, engram_group_plans) =
-                super::memory::refine_hybrid_engram_plan(
-                    base_engram_plan,
-                    &engram,
-                    &engram_tokens,
-                    any_integrated,
-                    options,
-                )?;
+            let (engram_plan, engram_storage_plan) = super::memory::refine_engram_plan(
+                base_engram_plan,
+                &engram,
+                &engram_tokens,
+                any_integrated,
+                options,
+            )?;
             let embedding_table_storage = engram_plan.storage;
+            let engram_promotion = engram_storage_plan.promotion;
+            let engram_group_plans = engram_storage_plan.group_plans;
             let embedding_table_resident_scales = engram_plan.resident_scales;
             let embedding_table_prefetch = engram_plan.prefetch_enabled;
             let embedding_table_prefetch_queue_bytes = engram_plan.prefetch_queue_bytes;
@@ -2035,48 +2095,20 @@ impl NativeModel {
                     .into_iter()
                     .map(|(_, shared, rank)| (shared, rank))
                     .collect();
-                let label = match embedding_table_storage {
-                    crate::engram::Storage::Disk if embedding_table_resident_scales => {
-                        "disk weights, RAM scales".to_string()
-                    }
-                    crate::engram::Storage::Disk => "disk".to_string(),
-                    crate::engram::Storage::Ram => "RAM".to_string(),
-                    crate::engram::Storage::Hybrid
-                        if embedding_table_resident_scales
-                            && hybrid_resident_tables < hybrid_total_tables =>
-                    {
-                        format!(
-                            "hybrid ({hybrid_resident_tables}/{hybrid_total_tables} tables RAM, disk+RAM scales)"
-                        )
-                    }
-                    crate::engram::Storage::Hybrid => {
-                        format!("hybrid ({hybrid_resident_tables}/{hybrid_total_tables} tables RAM)")
-                    }
-                };
                 let cache_bytes: u64 = model
                     .engram
                     .iter()
                     .filter(|(_, rank)| *rank == 0)
                     .map(|(shared, _)| shared.cache_bytes())
                     .sum();
-                let prefetch_note = if embedding_table_prefetch_queue_bytes > 0 {
-                    " · lookahead prefetch"
-                } else {
-                    ""
-                };
-                let resident_detail = if resident_bytes == 0 {
-                    String::new()
-                } else {
-                    format!("{:.1} GiB · ", resident_bytes as f64 / (1u64 << 30) as f64)
-                };
-                phase.finish(if cache_bytes == 0 {
-                    format!("{resident_detail}{label}")
-                } else {
-                    format!(
-                        "{resident_detail}{label} · {:.0} MiB row cache{prefetch_note}",
-                        cache_bytes as f64 / (1u64 << 20) as f64
-                    )
-                });
+                phase.finish(format_engram_startup_summary(&EngramStartupSummary {
+                    storage: embedding_table_storage,
+                    resident_scales: embedding_table_resident_scales,
+                    promotion: engram_promotion,
+                    resident_bytes,
+                    cache_bytes,
+                    prefetch_active: embedding_table_prefetch_queue_bytes > 0,
+                }));
                 Ok(())
             };
             let selected = std::cell::Cell::new(ControlFlow::Break(active));
@@ -2090,8 +2122,10 @@ impl NativeModel {
                         }
                         if defer_engram_row_cache {
                             let loaded_groups = if resident_bytes != 0 {
+                                let resident_tables = engram_promotion.resident_tables;
+                                let total_tables = engram_promotion.total_tables;
                                 let phase = stage_progress.phase(
-                                    if hybrid_resident_tables > 0 {
+                                    if resident_tables > 0 {
                                         "Load resident embedding tables"
                                     } else {
                                         "Load embedding scales"
@@ -2105,15 +2139,15 @@ impl NativeModel {
                                 let final_loaded = engram_loaded_bytes
                                     .load(std::sync::atomic::Ordering::Relaxed);
                                 phase.advance_bytes(final_loaded.saturating_sub(initial_loaded));
-                                phase.finish(if hybrid_resident_tables > 0 {
+                                phase.finish(if resident_tables > 0 {
                                     if embedding_table_resident_scales {
                                         format!(
-                                            "{:.1} GiB · {hybrid_resident_tables}/{hybrid_total_tables} tables RAM + scales",
+                                            "{:.1} GiB · {resident_tables}/{total_tables} tables RAM + scales",
                                             resident_bytes as f64 / (1u64 << 30) as f64
                                         )
                                     } else {
                                         format!(
-                                            "{:.1} GiB · {hybrid_resident_tables}/{hybrid_total_tables} tables RAM",
+                                            "{:.1} GiB · {resident_tables}/{total_tables} tables RAM",
                                             resident_bytes as f64 / (1u64 << 30) as f64
                                         )
                                     }
@@ -5353,7 +5387,7 @@ mod identity_tests {
 
         // Feeding `plan_unified_memory` with 50 GiB available after fixed weights and 48 GiB
         // embedding tables keeps 32 GiB reserved for KV under `--kv-cache-limit memory` (18 GiB
-        // surplus -> Hybrid, not Ram), matching `--kv-cache-limit auto`.
+        // surplus -> Disk with promotion budget, not Ram), matching `--kv-cache-limit auto`.
         let embedding = EmbeddingProfile {
             has_tables: true,
             has_scale_planes: false,
@@ -5381,7 +5415,11 @@ mod identity_tests {
         })
         .unwrap();
         assert_eq!(mem_plan.surplus_above_kv, 18 * gib);
-        assert_eq!(mem_plan.embedding.storage, crate::engram::Storage::Hybrid);
+        assert_eq!(mem_plan.embedding.storage, crate::engram::Storage::Disk);
+        assert!(
+            mem_plan.embedding.cache_bytes >= 4 * gib
+                && mem_plan.embedding.cache_bytes <= 18 * gib
+        );
 
         // `Tokens(128)` (2 pages) fails at `prepared_active = 4` but succeeds at `active = 1`
         // when `max_concurrency` is omitted (automatic step-down) -> reserves exact 2-page cost.
@@ -5457,6 +5495,116 @@ mod identity_tests {
                 0,
             ),
             0
+        );
+    }
+
+    #[test]
+    fn engram_startup_summary_formats_promotion_states_and_thresholds() {
+        use crate::engram::{EngramPromotionSummary, Storage};
+
+        // Pure RAM storage omits cache and promotion hints.
+        assert_eq!(
+            format_engram_startup_summary(&EngramStartupSummary {
+                storage: Storage::Ram,
+                resident_scales: false,
+                promotion: EngramPromotionSummary {
+                    resident_tables: 2,
+                    total_tables: 2,
+                    next_promotion_bytes: None,
+                    all_tables_ram_bytes: 47 << 30,
+                },
+                resident_bytes: 47 << 30,
+                cache_bytes: 0,
+                prefetch_active: false,
+            }),
+            "47.0 GiB · RAM"
+        );
+
+        // Disk storage with 0 tables promoted keeps the established label and appends the next
+        // promotion threshold rounded up so copying the value reaches promotion.
+        assert_eq!(
+            format_engram_startup_summary(&EngramStartupSummary {
+                storage: Storage::Disk,
+                resident_scales: true,
+                promotion: EngramPromotionSummary {
+                    resident_tables: 0,
+                    total_tables: 2,
+                    next_promotion_bytes: Some((22 << 30) + (920 << 20)),
+                    all_tables_ram_bytes: 46 << 30,
+                },
+                resident_bytes: 1500 << 20,
+                cache_bytes: 8192 << 20,
+                prefetch_active: true,
+            }),
+            "1.5 GiB · disk weights, RAM scales · 8192 MiB row cache · lookahead prefetch · next RAM table at 22.90 GiB"
+        );
+        assert_eq!(
+            format_engram_startup_summary(&EngramStartupSummary {
+                storage: Storage::Disk,
+                resident_scales: false,
+                promotion: EngramPromotionSummary {
+                    resident_tables: 0,
+                    total_tables: 2,
+                    next_promotion_bytes: Some((23 << 30) + 1),
+                    all_tables_ram_bytes: 47 << 30,
+                },
+                resident_bytes: 0,
+                cache_bytes: 0,
+                prefetch_active: false,
+            }),
+            "disk · next RAM table at 23.01 GiB"
+        );
+
+        // Partial promotion reports promoted count and next threshold.
+        assert_eq!(
+            format_engram_startup_summary(&EngramStartupSummary {
+                storage: Storage::Disk,
+                resident_scales: true,
+                promotion: EngramPromotionSummary {
+                    resident_tables: 1,
+                    total_tables: 2,
+                    next_promotion_bytes: Some(46 << 30),
+                    all_tables_ram_bytes: 46 << 30,
+                },
+                resident_bytes: 24 << 30,
+                cache_bytes: 114 << 20,
+                prefetch_active: true,
+            }),
+            "24.0 GiB · disk (1/2 tables RAM, disk+RAM scales) · 114 MiB row cache · lookahead prefetch · next RAM table at 46.00 GiB"
+        );
+        assert_eq!(
+            format_engram_startup_summary(&EngramStartupSummary {
+                storage: Storage::Disk,
+                resident_scales: false,
+                promotion: EngramPromotionSummary {
+                    resident_tables: 1,
+                    total_tables: 2,
+                    next_promotion_bytes: Some(47 << 30),
+                    all_tables_ram_bytes: 47 << 30,
+                },
+                resident_bytes: 23 << 30,
+                cache_bytes: 0,
+                prefetch_active: false,
+            }),
+            "23.0 GiB · disk (1/2 tables RAM) · next RAM table at 47.00 GiB"
+        );
+
+        // All tables promoted under disk omits row cache, prefetch, and threshold hint.
+        assert_eq!(
+            format_engram_startup_summary(&EngramStartupSummary {
+                storage: Storage::Disk,
+                resident_scales: true,
+                promotion: EngramPromotionSummary {
+                    resident_tables: 2,
+                    total_tables: 2,
+                    next_promotion_bytes: None,
+                    all_tables_ram_bytes: 46 << 30,
+                },
+                resident_bytes: 47 << 30,
+                cache_bytes: 0,
+                prefetch_active: false,
+            }),
+            "47.0 GiB · disk (all tables RAM)"
         );
     }
 }

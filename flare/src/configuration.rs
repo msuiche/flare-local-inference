@@ -411,8 +411,7 @@ pub fn parse_embedding_storage(value: &str, key: &str) -> Result<Option<Storage>
         "auto" => Ok(None),
         "disk" => Ok(Some(Storage::Disk)),
         "ram" => Ok(Some(Storage::Ram)),
-        "hybrid" => Ok(Some(Storage::Hybrid)),
-        _ => Err(format!("{key} must be auto, disk, ram, or hybrid").into()),
+        _ => Err(format!("{key} must be auto, disk, or ram").into()),
     }
 }
 
@@ -480,7 +479,7 @@ pool_ca = "~/ca.pem"
 
 [models."demo"]
 served_model_name = "demo-alias"
-embedding_table_storage = "hybrid"
+embedding_table_storage = "disk"
 "#,
                 key_file.display()
             ),
@@ -506,7 +505,7 @@ embedding_table_storage = "hybrid"
         );
         assert_eq!(
             cfg.model_embedding_table_storage("demo").unwrap(),
-            Some(Some(Storage::Hybrid))
+            Some(Some(Storage::Disk))
         );
         assert_eq!(cfg.served_model_name("demo"), Some("demo-alias"));
         let pool = cfg.prefix_cache_pool(dir.path()).unwrap().unwrap();
@@ -528,6 +527,10 @@ embedding_table_storage = "hybrid"
             (
                 "ca_without_tls.toml",
                 "[prefix_cache]\npool = \"unix:/tmp/selene.sock\"\npool_ca = \"/tmp/ca.pem\"\n",
+            ),
+            (
+                "hybrid_embedding_storage.toml",
+                "[defaults]\nembedding_table_storage = \"hybrid\"\n",
             ),
         ] {
             let path = dir.path().join(name);

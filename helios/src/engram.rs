@@ -316,19 +316,57 @@ flare_engram_gather_nanoseconds_total {total_gather_ns}"
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Storage {
+    /// Serve embedding tables from disk, greedily retaining complete logical tables in host RAM
+    /// in ascending `(layer, event)` order while they fit inside the embedding cache budget and
+    /// using any remaining budget for the disk row cache.
     #[default]
     Disk,
     Ram,
-    /// Greedily retain complete embedding tables in host RAM in ascending layer order while they
-    /// fit inside the embedding cache budget, and serve remaining tables from disk using the
-    /// leftover cache budget.
-    Hybrid,
 }
 
-impl Storage {
-    pub(crate) const fn uses_disk_cache(self) -> bool {
-        matches!(self, Self::Disk | Self::Hybrid)
+/// Format a byte threshold rounded up to display precision so copying the printed size into
+/// `--embedding-table-cache-size` is accepted by `parse_size` and guaranteed to meet or exceed
+/// `bytes`.
+pub fn format_promotion_threshold(bytes: u64) -> String {
+    const KIB: u128 = 1 << 10;
+    const MIB: u128 = 1 << 20;
+    const GIB: u128 = 1 << 30;
+    let value = bytes as u128;
+    if value >= GIB {
+        let hundredths = (value * 100).div_ceil(GIB);
+        format!("{}.{:02} GiB", hundredths / 100, hundredths % 100)
+    } else if value >= MIB {
+        let tenths = (value * 10).div_ceil(MIB);
+        if tenths >= 10_240 {
+            "1.00 GiB".to_string()
+        } else {
+            format!("{}.{} MiB", tenths / 10, tenths % 10)
+        }
+    } else if value >= KIB {
+        let kib = value.div_ceil(KIB);
+        if kib >= 1024 {
+            "1.0 MiB".to_string()
+        } else {
+            format!("{kib} KiB")
+        }
+    } else {
+        bytes.to_string()
     }
+}
+
+/// Summary of whole-table RAM promotion across local auxiliary embedding rank groups.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EngramPromotionSummary {
+    /// Number of auxiliary embedding tables kept fully in RAM across local rank groups.
+    pub resident_tables: usize,
+    /// Total auxiliary embedding tables across local rank groups (`0` when the core has none).
+    pub total_tables: usize,
+    /// Next `--embedding-table-cache-size` budget threshold that promotes strictly more tables
+    /// into RAM under the current scale-residency setting, or `None` when all tables are resident.
+    pub next_promotion_bytes: Option<u64>,
+    /// Minimum `--embedding-table-cache-size` budget needed to promote every local embedding table
+    /// into RAM under the current scale-residency setting (`0` when the core has none).
+    pub all_tables_ram_bytes: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -337,11 +375,10 @@ pub(crate) struct TableStoragePlan {
     pub(crate) cache_bytes: usize,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct GroupsStoragePlan {
     pub(crate) group_plans: Vec<Vec<TableStoragePlan>>,
-    pub(crate) resident_tables: usize,
-    pub(crate) total_tables: usize,
+    pub(crate) promotion: EngramPromotionSummary,
     pub(crate) resident_bytes: u64,
     pub(crate) cache_bytes: u64,
 }
@@ -436,8 +473,12 @@ pub(crate) fn plan_groups_storage(
             .collect::<Result<Vec<_>>>()?;
         return Ok(GroupsStoragePlan {
             group_plans,
-            resident_tables: total_tables,
-            total_tables,
+            promotion: EngramPromotionSummary {
+                resident_tables: total_tables,
+                total_tables,
+                next_promotion_bytes: None,
+                all_tables_ram_bytes: resident_bytes,
+            },
             resident_bytes,
             cache_bytes: 0,
         });
@@ -456,78 +497,81 @@ pub(crate) fn plan_groups_storage(
         })
         .collect();
 
-    if storage == Storage::Disk {
-        let group_budget = if groups.is_empty() {
-            0
-        } else {
-            cache_bytes / groups.len() as u64
-        };
-        let mut resident_bytes = 0u64;
-        let mut total_cache_bytes = 0u64;
-        for ((index, _), plans) in groups.iter().zip(&mut group_plans) {
-            let disk_total: u128 = index
-                .tables
-                .iter()
-                .map(|table| table.planes.total_nbytes())
-                .sum::<u128>()
-                .max(1);
-            for (table, plan) in index.tables.iter().zip(plans.iter_mut()) {
-                if resident_scales
-                    && let Some(scale_plane) = &table.planes.scales
-                {
-                    resident_bytes = resident_bytes
-                        .checked_add(scale_plane.resident_bytes()? as u64)
-                        .ok_or("resident embedding tables exceed the memory budget")?;
-                }
-                let share = usize::try_from(
-                    group_budget as u128 * table.planes.total_nbytes() / disk_total,
-                )
-                .map_err(|_| "embedding row cache exceeds host address range")?;
-                plan.cache_bytes = share;
-                total_cache_bytes = total_cache_bytes
-                    .checked_add(share as u64)
-                    .ok_or("embedding row cache exceeds the memory budget")?;
-            }
+    // Storage::Disk: greedily promote complete logical tables atomically across all local
+    // groups in ascending `(layer, event)` order while they fit inside `cache_bytes`, so
+    // partitioned TP ranks stay symmetric and no surplus is stranded across unequal shards.
+    let mut logical_tables: std::collections::BTreeMap<(u32, &str), Vec<(usize, usize)>> =
+        std::collections::BTreeMap::new();
+    for (group_idx, (index, _)) in groups.iter().enumerate() {
+        for (table_idx, table) in index.tables.iter().enumerate() {
+            logical_tables
+                .entry((table.layer, table.event.as_str()))
+                .or_default()
+                .push((group_idx, table_idx));
         }
-        return Ok(GroupsStoragePlan {
-            group_plans,
-            resident_tables: 0,
-            total_tables,
-            resident_bytes,
-            cache_bytes: total_cache_bytes,
-        });
+    }
+    let mut logical_entries: Vec<(Vec<(usize, usize)>, u64)> =
+        Vec::with_capacity(logical_tables.len());
+    let mut all_tables_ram_bytes = 0u64;
+    for slots in logical_tables.into_values() {
+        let slot_promo = logical_table_promo_bytes(groups, &slots, resident_scales)?;
+        all_tables_ram_bytes = all_tables_ram_bytes
+            .checked_add(slot_promo)
+            .ok_or("resident embedding tables exceed the memory budget")?;
+        logical_entries.push((slots, slot_promo));
     }
 
-    // Storage::Hybrid: greedily promote complete logical tables atomically across all local
-    // groups in ascending `(layer, event)` order so partitioned TP ranks stay symmetric and
-    // no surplus is stranded across unequal shards.
     let mut remaining = cache_bytes;
     let mut resident_tables = 0usize;
-    if remaining > 0 {
-        let mut logical_tables: std::collections::BTreeMap<(u32, &str), Vec<(usize, usize)>> =
-            std::collections::BTreeMap::new();
-        for (group_idx, (index, _)) in groups.iter().enumerate() {
-            for (table_idx, table) in index.tables.iter().enumerate() {
-                logical_tables
-                    .entry((table.layer, table.event.as_str()))
-                    .or_default()
-                    .push((group_idx, table_idx));
+    let mut promoted_logical = 0usize;
+    let mut promoted_promo_bytes = 0u64;
+    let mut unpromoted_promos = Vec::new();
+    for (slots, slot_promo) in &logical_entries {
+        if *slot_promo > 0 && remaining >= *slot_promo {
+            for &(group_idx, table_idx) in slots {
+                group_plans[group_idx][table_idx].resident = true;
+                resident_tables += 1;
             }
-        }
-        for slots in logical_tables.values() {
-            let slot_promo = logical_table_promo_bytes(groups, slots, resident_scales)?;
-            if slot_promo > 0 && remaining >= slot_promo {
-                for &(group_idx, table_idx) in slots {
-                    group_plans[group_idx][table_idx].resident = true;
-                    resident_tables += 1;
-                }
-                remaining -= slot_promo;
-            }
+            promoted_logical += 1;
+            promoted_promo_bytes = promoted_promo_bytes
+                .checked_add(*slot_promo)
+                .ok_or("resident embedding tables exceed the memory budget")?;
+            remaining -= *slot_promo;
+        } else if *slot_promo > 0 {
+            unpromoted_promos.push(*slot_promo);
         }
     }
     if let Some(cap) = max_disk_row_cache_bytes {
         remaining = remaining.min(cap);
     }
+
+    let next_promotion_bytes = if unpromoted_promos.is_empty() {
+        None
+    } else {
+        unpromoted_promos.sort_unstable();
+        unpromoted_promos.dedup();
+        let mut found = None;
+        for extra in unpromoted_promos {
+            let Some(candidate) = promoted_promo_bytes.checked_add(extra) else {
+                continue;
+            };
+            let mut sim_remaining = candidate;
+            let mut sim_logical = 0usize;
+            let mut sim_shards = 0usize;
+            for (slots, slot_promo) in &logical_entries {
+                if *slot_promo > 0 && sim_remaining >= *slot_promo {
+                    sim_logical += 1;
+                    sim_shards += slots.len();
+                    sim_remaining -= *slot_promo;
+                }
+            }
+            if sim_logical > promoted_logical && sim_shards > resident_tables {
+                found = Some(candidate);
+                break;
+            }
+        }
+        found
+    };
 
     // Distribute leftover budget proportionally across unpromoted disk tables. When at least one
     // table was promoted, drop any unpromoted table whose proportional leftover falls below
@@ -618,8 +662,12 @@ pub(crate) fn plan_groups_storage(
 
     Ok(GroupsStoragePlan {
         group_plans,
-        resident_tables,
-        total_tables,
+        promotion: EngramPromotionSummary {
+            resident_tables,
+            total_tables,
+            next_promotion_bytes,
+            all_tables_ram_bytes,
+        },
         resident_bytes,
         cache_bytes: total_cache_bytes,
     })
@@ -6065,7 +6113,9 @@ mod tests {
 
     #[test]
     fn deferred_row_cache_loads_scales_before_materialization_and_serves_cached_gathers() {
-        let rows = 64usize;
+        // Each table's weight plane (512 KiB) exceeds the 256 KiB cache budget so neither table
+        // promotes to RAM and both remain disk-backed with deferred row caches.
+        let rows = 8192usize;
         let w_row = 64usize;
         let s_row = 16usize;
         let row_bytes = w_row + s_row;
@@ -6267,7 +6317,7 @@ mod tests {
     }
 
     #[test]
-    fn hybrid_storage_promotes_earliest_layers_to_ram_and_caches_remaining_disk_tables() {
+    fn disk_storage_promotes_earliest_layers_to_ram_and_caches_remaining_disk_tables() {
         let small_rows = 64usize;
         let large_rows = 4096usize;
         let w_row = 64usize;
@@ -6278,7 +6328,7 @@ mod tests {
         let large_w = large_rows * w_row;
         let large_s = large_rows * s_row;
         let path = std::env::temp_dir().join(format!(
-            "helios-engram-hybrid-storage-{}.bin",
+            "helios-engram-disk-promotion-{}.bin",
             std::process::id()
         ));
         let _cleanup = TempFile(path.clone());
@@ -6335,7 +6385,7 @@ mod tests {
         let small_res = planes_small.weights.resident_bytes().unwrap() as u64;
         // Budget fits layer 1 weights plus 128 KiB leftover row cache (smaller than layer 14's 256 KiB).
         let budget = small_res + 128 * 1024;
-        let plans = plan_table_storage(&index.tables, 8, Storage::Hybrid, budget, true).unwrap();
+        let plans = plan_table_storage(&index.tables, 8, Storage::Disk, budget, true).unwrap();
         assert!(!plans[0].resident, "later layer 14 should remain on disk");
         assert!(plans[1].resident, "earlier layer 1 should promote to RAM");
         assert_eq!(plans[0].cache_bytes, 128 * 1024);
@@ -6346,7 +6396,7 @@ mod tests {
         // failing startup inside `CachedReader::new` / `materialize_deferred_caches`.
         let tiny_leftover = small_res + 1024;
         let clamped_plans =
-            plan_table_storage(&index.tables, 8, Storage::Hybrid, tiny_leftover, true).unwrap();
+            plan_table_storage(&index.tables, 8, Storage::Disk, tiny_leftover, true).unwrap();
         assert!(clamped_plans[1].resident);
         assert!(!clamped_plans[0].resident);
         assert_eq!(clamped_plans[0].cache_bytes, 0);
@@ -6354,7 +6404,7 @@ mod tests {
             index.clone(),
             std::slice::from_ref(&file),
             8,
-            Storage::Hybrid,
+            Storage::Disk,
             tiny_leftover,
             true,
             1,
@@ -6379,7 +6429,7 @@ mod tests {
             index.clone(),
             std::slice::from_ref(&file),
             8,
-            Storage::Hybrid,
+            Storage::Disk,
             1024,
             false,
             1,
@@ -6398,7 +6448,7 @@ mod tests {
             index,
             std::slice::from_ref(&file),
             8,
-            Storage::Hybrid,
+            Storage::Disk,
             budget,
             true,
             1,
@@ -6466,5 +6516,247 @@ mod tests {
         assert_eq!(out_disk, expected);
         assert_eq!(prepared.stats.gathers_disk.load(Ordering::Relaxed), 1);
         assert_eq!(prepared.stats.gathers_cache.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn plan_groups_storage_reports_exact_promotion_thresholds() {
+        let make_table = |layer: u32, w_bytes: usize, s_bytes: usize| Table {
+            layer,
+            planes: Planes::two(Plane::single(0, 0, w_bytes, 64), Plane::single(0, 0, s_bytes, 8)),
+            partition: None,
+            heads: 1,
+            per_rank: false,
+            weights: format!("w{layer}"),
+            scales: Some(format!("s{layer}")),
+            hashes: format!("h{layer}"),
+            event: format!("e{layer}"),
+            request: None,
+            prefetch: None,
+        };
+        let group = (
+            Index {
+                tables: vec![
+                    make_table(1, 100 << 20, 5 << 20),
+                    make_table(15, 200 << 20, 10 << 20),
+                ],
+            },
+            vec![0usize],
+        );
+
+        // 0/2 promoted with resident_scales=true (including zero budget).
+        for budget in [0u64, 50 << 20] {
+            let plan = plan_groups_storage(
+                std::slice::from_ref(&group),
+                &[64],
+                Storage::Disk,
+                budget,
+                true,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                (plan.promotion.resident_tables, plan.promotion.total_tables),
+                (0, 2)
+            );
+            assert_eq!(plan.promotion.next_promotion_bytes, Some(100 << 20));
+            assert_eq!(plan.promotion.all_tables_ram_bytes, 300 << 20);
+        }
+
+        // 0/2 promoted with resident_scales=false: weights + scales both count toward promotion.
+        let plan_no_rs = plan_groups_storage(
+            std::slice::from_ref(&group),
+            &[64],
+            Storage::Disk,
+            100 << 20,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                plan_no_rs.promotion.resident_tables,
+                plan_no_rs.promotion.total_tables
+            ),
+            (0, 2)
+        );
+        assert_eq!(plan_no_rs.promotion.next_promotion_bytes, Some(105 << 20));
+        assert_eq!(plan_no_rs.promotion.all_tables_ram_bytes, 315 << 20);
+
+        // 1/2 promoted -> next promotion brings all 2/2 into RAM.
+        let plan_one = plan_groups_storage(
+            std::slice::from_ref(&group),
+            &[64],
+            Storage::Disk,
+            150 << 20,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                plan_one.promotion.resident_tables,
+                plan_one.promotion.total_tables
+            ),
+            (1, 2)
+        );
+        assert_eq!(plan_one.promotion.next_promotion_bytes, Some(300 << 20));
+        assert_eq!(plan_one.promotion.all_tables_ram_bytes, 300 << 20);
+
+        // 2/2 promoted -> next_promotion_bytes is None.
+        let plan_all = plan_groups_storage(
+            std::slice::from_ref(&group),
+            &[64],
+            Storage::Disk,
+            300 << 20,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                plan_all.promotion.resident_tables,
+                plan_all.promotion.total_tables
+            ),
+            (2, 2)
+        );
+        assert_eq!(plan_all.promotion.next_promotion_bytes, None);
+        assert_eq!(plan_all.promotion.all_tables_ram_bytes, 300 << 20);
+
+        // Storage::Ram has all tables resident and no next promotion threshold.
+        let plan_ram = plan_groups_storage(
+            std::slice::from_ref(&group),
+            &[64],
+            Storage::Ram,
+            0,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                plan_ram.promotion.resident_tables,
+                plan_ram.promotion.total_tables
+            ),
+            (2, 2)
+        );
+        assert_eq!(plan_ram.promotion.next_promotion_bytes, None);
+        assert_eq!(plan_ram.promotion.all_tables_ram_bytes, 315 << 20);
+
+        // Multi-group local TP atomicity: promoting L1 requires both ranks' L1 shards (200 MiB);
+        // promoting L15 as well requires all 4 shards (600 MiB).
+        let groups = vec![group.clone(), group];
+        let tp_zero =
+            plan_groups_storage(&groups, &[64, 64], Storage::Disk, 150 << 20, true, None).unwrap();
+        assert_eq!(
+            (
+                tp_zero.promotion.resident_tables,
+                tp_zero.promotion.total_tables
+            ),
+            (0, 4)
+        );
+        assert_eq!(tp_zero.promotion.next_promotion_bytes, Some(200 << 20));
+        assert_eq!(tp_zero.promotion.all_tables_ram_bytes, 600 << 20);
+
+        let tp_one =
+            plan_groups_storage(&groups, &[64, 64], Storage::Disk, 250 << 20, true, None).unwrap();
+        assert_eq!(
+            (
+                tp_one.promotion.resident_tables,
+                tp_one.promotion.total_tables
+            ),
+            (2, 4)
+        );
+        assert_eq!(tp_one.promotion.next_promotion_bytes, Some(600 << 20));
+        assert_eq!(tp_one.promotion.all_tables_ram_bytes, 600 << 20);
+
+        let tp_all =
+            plan_groups_storage(&groups, &[64, 64], Storage::Disk, 600 << 20, true, None).unwrap();
+        assert_eq!(
+            (
+                tp_all.promotion.resident_tables,
+                tp_all.promotion.total_tables
+            ),
+            (4, 4)
+        );
+        assert_eq!(tp_all.promotion.next_promotion_bytes, None);
+        assert_eq!(tp_all.promotion.all_tables_ram_bytes, 600 << 20);
+
+        // Decreasing table sizes [300, 200, 100] at 150 MiB promote L3 (100 MiB). A naive
+        // `100 + 200 = 300 MiB` threshold would only promote L1 (still 1/3); the reported threshold
+        // must actually increase promoted table count when fed back into `plan_groups_storage`.
+        let dec_group = (
+            Index {
+                tables: vec![
+                    make_table(1, 300 << 20, 1 << 20),
+                    make_table(2, 200 << 20, 1 << 20),
+                    make_table(3, 100 << 20, 1 << 20),
+                ],
+            },
+            vec![0usize],
+        );
+        let dec = plan_groups_storage(
+            std::slice::from_ref(&dec_group),
+            &[64],
+            Storage::Disk,
+            150 << 20,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            (dec.promotion.resident_tables, dec.promotion.total_tables),
+            (1, 3)
+        );
+        let next = dec.promotion.next_promotion_bytes.unwrap();
+        assert_eq!(next, 400 << 20);
+        let dec_next = plan_groups_storage(
+            std::slice::from_ref(&dec_group),
+            &[64],
+            Storage::Disk,
+            next,
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(dec_next.promotion.resident_tables > dec.promotion.resident_tables);
+
+        // Threshold formatter rounds up to display precision across unit boundaries and every
+        // formatted value round-trips through `parse_size` with parsed bytes >= exact input.
+        assert_eq!(format_promotion_threshold(0), "0");
+        assert_eq!(format_promotion_threshold(512), "512");
+        assert_eq!(format_promotion_threshold(1024), "1 KiB");
+        assert_eq!(format_promotion_threshold(1025), "2 KiB");
+        assert_eq!(format_promotion_threshold((1 << 20) - 1), "1.0 MiB");
+        assert_eq!(format_promotion_threshold(100 << 20), "100.0 MiB");
+        assert_eq!(format_promotion_threshold((100 << 20) + 1), "100.1 MiB");
+        assert_eq!(format_promotion_threshold((1 << 30) - 1), "1.00 GiB");
+        assert_eq!(format_promotion_threshold(22 << 30), "22.00 GiB");
+        assert_eq!(format_promotion_threshold((22 << 30) + 1), "22.01 GiB");
+        for sample in [
+            0u64,
+            1,
+            512,
+            1023,
+            1024,
+            1025,
+            (1 << 20) - 1,
+            1 << 20,
+            100 << 20,
+            (100 << 20) + 1,
+            (1 << 30) - 1,
+            1 << 30,
+            22 << 30,
+            (22 << 30) + 1,
+            (22 << 30) + (920 << 20),
+            (22 << 30) + (1 << 28) + 1,
+        ] {
+            let formatted = format_promotion_threshold(sample);
+            let parsed = crate::offload::parse_size(&formatted)
+                .unwrap_or_else(|e| panic!("parse_size rejected {formatted:?} for {sample}: {e}"));
+            assert!(
+                parsed >= sample,
+                "formatted {formatted:?} parsed as {parsed} < {sample}"
+            );
+        }
     }
 }
