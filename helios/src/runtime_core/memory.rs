@@ -8580,4 +8580,145 @@ Threads:\t48
         assert_eq!(plan_ample.kv_extend_host_bytes, 0);
         assert_eq!(plan_ample.async_host_pool_budget_bytes, 64 * gib);
     }
+
+    #[test]
+    fn dcp3_superpage_384_geometry_and_context_limits() {
+        use super::super::policy::{ResolvedKvLimit, resolve_kv_cache_limit};
+
+        // DCP=3 superpage geometry: 3 ranks * 128 local page tokens = 384 logical page tokens.
+        let physical_page_tokens = 128u64;
+        let logical_page_tokens = 384u64;
+        let active = 16u64;
+        let draft_offset = 1u64;
+
+        for (context, expected_seq_pages, expected_ctx_max) in [
+            (261_888u64, 682u64, 698u64),
+            (1_048_320u64, 2_730u64, 2_746u64),
+        ] {
+            let ctx_nz = std::num::NonZeroU64::new(context).unwrap();
+            assert_eq!(
+                max_sequence_pages(ctx_nz, logical_page_tokens as usize)
+                    .unwrap()
+                    .get(),
+                expected_seq_pages
+            );
+
+            // Policy resolves the 8,192-token/slot minimum floor in 384-token logical superpages:
+            // 16 * ceil(8192 / 384) = 16 * 22 = 352 logical pages.
+            assert_eq!(
+                resolve_kv_cache_limit(
+                    KvCacheLimit::Memory,
+                    false,
+                    false,
+                    context,
+                    active,
+                    logical_page_tokens,
+                    draft_offset,
+                )
+                .unwrap(),
+                ResolvedKvLimit::Uncapped { minimum_pages: 352 }
+            );
+
+            // Page ceiling uses logical_page_tokens=384 superpages.
+            let ceiling_mem = page_ceiling_for_draft(
+                KvCacheLimit::Memory,
+                false,
+                context,
+                active,
+                logical_page_tokens,
+                draft_offset,
+            )
+            .unwrap();
+            assert!(ceiling_mem.is_none());
+            let ceiling_ctx = page_ceiling_for_draft(
+                KvCacheLimit::Context,
+                false,
+                context,
+                active,
+                logical_page_tokens,
+                draft_offset,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(ceiling_ctx.maximum, expected_ctx_max);
+
+            // Online L0 reserve uses logical_page_tokens=384 for full logical context + draft:
+            // act=1 -> expected_seq_pages + 1 (683 / 2_731); with an explicit Context ceiling,
+            // act=16 resolves cleanly to expected_ctx_max (698 / 2_746).
+            let reserved_act1 = online_l0_reserve_pages(OnlineL0Reserve {
+                extend: KvCacheExtend::Auto,
+                eligible: true,
+                context,
+                active: 1,
+                physical_page_tokens,
+                logical_page_tokens,
+                draft_page_offset: draft_offset,
+                virtual_pages: expected_seq_pages * 4,
+                ceiling: None,
+            })
+            .unwrap();
+            assert_eq!(reserved_act1, expected_seq_pages + draft_offset);
+
+            let reserved_with_ceiling = online_l0_reserve_pages(OnlineL0Reserve {
+                extend: KvCacheExtend::Auto,
+                eligible: true,
+                context,
+                active,
+                physical_page_tokens,
+                logical_page_tokens,
+                draft_page_offset: draft_offset,
+                virtual_pages: expected_seq_pages * 4,
+                ceiling: Some(ceiling_ctx),
+            })
+            .unwrap();
+            assert_eq!(reserved_with_ceiling, expected_ctx_max);
+
+            // Tight virtual_pages clamps the logical context reserve cleanly.
+            let tight_cap = expected_seq_pages / 2;
+            let reserved_clamped = online_l0_reserve_pages(OnlineL0Reserve {
+                extend: KvCacheExtend::Auto,
+                eligible: true,
+                context,
+                active: 1,
+                physical_page_tokens,
+                logical_page_tokens,
+                draft_page_offset: draft_offset,
+                virtual_pages: tight_cap,
+                ceiling: None,
+            })
+            .unwrap();
+            assert_eq!(reserved_clamped, tight_cap);
+
+            // KvCacheExtend::Off falls back to the ceiling minimum rather than reserving full context.
+            let reserved_off = online_l0_reserve_pages(OnlineL0Reserve {
+                extend: KvCacheExtend::Off,
+                eligible: true,
+                context,
+                active,
+                physical_page_tokens,
+                logical_page_tokens,
+                draft_page_offset: draft_offset,
+                virtual_pages: expected_seq_pages * 4,
+                ceiling: Some(ceiling_ctx),
+            })
+            .unwrap();
+            assert_eq!(reserved_off, ceiling_ctx.minimum);
+        }
+
+        // At 1_048_320 context with active=16 and uncapped ceiling=None, logical context reserve
+        // governs directly at 2_730 + 16 = 2_746 logical superpages.
+        let reserved_1m_act16 = online_l0_reserve_pages(OnlineL0Reserve {
+            extend: KvCacheExtend::Auto,
+            eligible: true,
+            context: 1_048_320,
+            active,
+            physical_page_tokens,
+            logical_page_tokens,
+            draft_page_offset: draft_offset,
+            virtual_pages: 2_730 * 4,
+            ceiling: None,
+        })
+        .unwrap();
+        assert_eq!(reserved_1m_act16, 2_746);
+    }
 }

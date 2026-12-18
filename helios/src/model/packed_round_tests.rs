@@ -244,3 +244,40 @@ fn loaded_round_row_budget_can_be_smaller_than_verification_width() {
         assert!(catalog::validate(&config, &manifest).is_err());
     }
 }
+
+#[test]
+fn dcp3_superpage_384_context_alignment_validation() {
+    // Decode-context-parallelism degree 3 (DCP=3) requires context (prepared_sequence_tokens and
+    // max_sequence_tokens) to be a multiple of logical page_tokens = 384 (3 * 128). Powers of two
+    // like 262144 and 1048576 fail.
+    for aligned_context in [261_888usize, 1_048_320usize] {
+        let mut cfg = config();
+        cfg.contract.cache.page_tokens = 384;
+        cfg.prepared_sequence_tokens = aligned_context;
+        cfg.limits.max_sequence_tokens = aligned_context;
+        cfg.limits.pages = (aligned_context / 384 + 64) as u32;
+        let value = packed_round_manifest(&mut cfg);
+        catalog::validate(&cfg, &value).unwrap();
+    }
+
+    for (prepared_tokens, max_seq_tokens) in [
+        (131_072usize, 131_072usize),
+        (262_144usize, 262_144usize),
+        (1_048_576usize, 1_048_576usize),
+        // Asymmetric cases isolating prepared_sequence_tokens vs max_sequence_tokens alignment
+        // while satisfying max_sequence_tokens <= prepared_sequence_tokens.
+        (262_144usize, 261_888usize),
+        (262_272usize, 262_144usize),
+    ] {
+        let mut cfg = config();
+        cfg.contract.cache.page_tokens = 384;
+        cfg.prepared_sequence_tokens = prepared_tokens;
+        cfg.limits.max_sequence_tokens = max_seq_tokens;
+        cfg.limits.pages = (prepared_tokens / 384 + 64) as u32;
+        let value = packed_round_manifest(&mut cfg);
+        assert!(
+            catalog::validate(&cfg, &value).is_err(),
+            "unaligned (prepared={prepared_tokens}, max={max_seq_tokens}) must be rejected for page_tokens=384"
+        );
+    }
+}

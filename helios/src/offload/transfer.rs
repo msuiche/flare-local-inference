@@ -1226,6 +1226,68 @@ mod tests {
     }
 
     #[test]
+    fn dcp3_non_replicated_host_offload_disjoint_rank_offsets() {
+        // DCP=3 has 3 ranks with distinct per-rank KV page shards: replication.pages MUST be false
+        // so host offload/restore transfers each rank's own disjoint slab slice (never rank 0's).
+        let world_size = 3usize;
+        let geometry = vec![geometry(384, &[("latent_l20", 36_864), ("index_l20", 8_704)], 24_576); world_size];
+        let layout = Layout::new(&geometry).unwrap();
+        let pool = flare_selene::slab::SlabPool::new(layout.page_record_bytes, 8, 0).unwrap();
+        let host0 = pool.slot_address(flare_selene::slab::Slot(0));
+        let host1 = pool.slot_address(flare_selene::slab::Slot(1));
+
+        // Verify all 3 ranks occupy exact BLOCK_BYTES-padded disjoint shares inside each slab record:
+        // 36_864 (aligned) + 12_288 (8_704 padded to 4096) = 49_152 bytes per rank.
+        let offsets: Vec<u64> = layout.ranks.iter().map(|r| r.page_offset).collect();
+        let rank_shares: Vec<u64> = (0..world_size).map(|rank| layout.page_share(rank)).collect();
+        assert_eq!(offsets, vec![0, 49_152, 98_304]);
+        assert_eq!(rank_shares, vec![49_152, 49_152, 49_152]);
+        assert_eq!(layout.page_record_bytes, 147_456);
+
+        for direction in [Direction::Out, Direction::In] {
+            let job = Job {
+                codec: None,
+                replication: flare_selene::record::Replication {
+                    pages: false,
+                    row: false,
+                },
+                id: JobId(7),
+                window: 0,
+                direction,
+                pages: vec![(PageId(3), host0), (PageId(9), host1)],
+                row: None,
+            };
+
+            let mut host_ranges_p0: Vec<(u64, u64)> = Vec::new();
+            let mut host_ranges_p1: Vec<(u64, u64)> = Vec::new();
+            for rank in 0..world_size {
+                let mut descriptors = Vec::new();
+                expand(&geometry[rank], &layout.ranks[rank], None, &job, &mut descriptors).unwrap();
+                // 2 planes * 2 pages = 4 DMA descriptors per rank.
+                assert_eq!(descriptors.len(), 4);
+                let host_addr = |d: &Descriptor| match direction {
+                    Direction::Out => d.destination,
+                    Direction::In => d.source,
+                };
+                let expected_base0 = (host0 as u64) + layout.ranks[rank].page_offset;
+                let expected_base1 = (host1 as u64) + layout.ranks[rank].page_offset;
+                // Plane 0 and plane 1 for PageId(3), then plane 0 and plane 1 for PageId(9).
+                assert_eq!(host_addr(&descriptors[0]), expected_base0);
+                assert_eq!(host_addr(&descriptors[1]), expected_base0 + 36_864);
+                assert_eq!(host_addr(&descriptors[2]), expected_base1);
+                assert_eq!(host_addr(&descriptors[3]), expected_base1 + 36_864);
+                host_ranges_p0.push((expected_base0, expected_base0 + rank_shares[rank]));
+                host_ranges_p1.push((expected_base1, expected_base1 + rank_shares[rank]));
+            }
+            // Confirm zero overlap among the 3 ranks' host slab regions for both pages.
+            assert_eq!(host_ranges_p0[0].1, host_ranges_p0[1].0);
+            assert_eq!(host_ranges_p0[1].1, host_ranges_p0[2].0);
+            assert_eq!(host_ranges_p1[0].1, host_ranges_p1[1].0);
+            assert_eq!(host_ranges_p1[1].1, host_ranges_p1[2].0);
+        }
+    }
+
+    #[test]
     fn registered_parts_use_device_aliases_with_cross_rank_record_strides() {
         let ranks = [
             geometry(64, &[("kv", 8192), ("selector", 100)], 10_000),

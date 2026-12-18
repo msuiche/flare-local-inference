@@ -2203,3 +2203,67 @@ fn pinned_and_idle_cached_pages_track_pins_compaction_and_eviction() {
     assert_eq!(st.pinned_cached_pages, 0);
     assert_eq!(st.idle_cached_pages, 5);
 }
+
+#[test]
+fn dcp3_superpage_384_mid_superpage_resume_and_checkpoint_alignment() {
+    // 384 = 6 * 64 hash blocks; mid-superpage positions pos % 384 in {128, 256} must preserve
+    // exact superpage ownership without premature page publication or misaligned resume.
+    let mut cache = PrefixCheckpointCache::new([7; 32], 32, 32, 384).unwrap();
+    // 14 blocks * 64 tokens = 896 tokens (> 2 full 384-token superpages).
+    let full = history(14, 0);
+
+    // Mid-superpage positions before the first full 384-token superpage cannot own PageId(0).
+    for mid_pos in [128u64, 256u64] {
+        assert!(
+            cache
+                .publish(&full, &proposal(None, mid_pos, &[0], 0, 0))
+                .is_err(),
+            "position {mid_pos} (< 384) must not claim ownership of a full 384-token superpage"
+        );
+    }
+
+    // Publishing mid-superpage checkpoints at 128 and 256 without full pages succeeds cleanly.
+    let cp_128 = created(&mut cache, &full, &proposal(None, 128, &[], 0, 0));
+    let cp_256 = created(&mut cache, &full, &proposal(Some(cp_128), 256, &[], 1, 0));
+    assert_eq!(cache.page_chain(cp_128).unwrap(), vec![]);
+    assert_eq!(cache.page_chain(cp_256).unwrap(), vec![]);
+
+    // Completing the first 384-token superpage attaches PageId(0).
+    let cp_384 = created(&mut cache, &full, &proposal(Some(cp_256), 384, &[0], 2, 0));
+    assert_eq!(cache.page_chain(cp_384).unwrap(), vec![PageId(0)]);
+
+    // Mid-superpage checkpoints inside superpage 1 (pos = 512 -> mod 384 = 128; pos = 640 -> mod 384 = 256)
+    // must inherit [PageId(0)] without claiming PageId(1) prematurely.
+    assert!(
+        cache
+            .publish(&full, &proposal(Some(cp_384), 512, &[1], 3, 0))
+            .is_err()
+    );
+    assert!(
+        cache
+            .publish(&full, &proposal(Some(cp_384), 640, &[1], 3, 0))
+            .is_err()
+    );
+    let cp_512 = created(&mut cache, &full, &proposal(Some(cp_384), 512, &[], 3, 0));
+    let cp_640 = created(&mut cache, &full, &proposal(Some(cp_512), 640, &[], 4, 0));
+    let cp_768 = created(&mut cache, &full, &proposal(Some(cp_640), 768, &[1], 5, 0));
+
+    assert_eq!(cache.page_chain(cp_512).unwrap(), vec![PageId(0)]);
+    assert_eq!(cache.page_chain(cp_640).unwrap(), vec![PageId(0)]);
+    assert_eq!(cache.page_chain(cp_768).unwrap(), vec![PageId(0), PageId(1)]);
+
+    // Verify mid-superpage prefix lookup/resume at both pos % 384 == 128 (512) and == 256 (640).
+    let prefix_512 = history(8, 0); // 8 * 64 = 512 tokens
+    let hit_512 = cache.lookup(&prefix_512).unwrap();
+    assert_eq!(hit_512.consumed_tokens, 512);
+    assert_eq!(hit_512.pages, vec![PageId(0)]);
+
+    let prefix_640 = history(10, 0); // 10 * 64 = 640 tokens
+    let hit_640 = cache.lookup(&prefix_640).unwrap();
+    assert_eq!(hit_640.consumed_tokens, 640);
+    assert_eq!(hit_640.pages, vec![PageId(0)]);
+
+    let hit_full = cache.lookup(&full).unwrap();
+    assert_eq!(hit_full.consumed_tokens, 768);
+    assert_eq!(hit_full.pages, vec![PageId(0), PageId(1)]);
+}
