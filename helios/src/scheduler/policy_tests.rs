@@ -3012,6 +3012,89 @@ fn acceptance_learning_escapes_width_one_and_pays_for_complete_rounds() {
 }
 
 #[test]
+fn width_one_wakeup_probe_ranks_by_optimistic_value_rate_and_respects_guards() {
+    let mut s = engine(1, true);
+    s.configure_policy(PolicyConfig::throughput()).unwrap();
+    let handle = add(&mut s, 1, 64, 4096);
+    ready(&mut s, &[handle]);
+    let generated = s.request(handle).unwrap().generated_tokens;
+    for _ in 0..256 {
+        s.request_mut(handle)
+            .unwrap()
+            .acceptance
+            .observe(generated, 7, 0, true, None);
+    }
+
+    // Width 1 wins both ordinary and optimistic selection so the UCB branch returns None.
+    // Width 4 has strictly higher optimistic ValueRate than narrower width 2.
+    set_cost(&mut s, GraphKind::Speculative, 1, 1, 10 * MS);
+    set_cost(&mut s, GraphKind::Speculative, 1, 2, 18 * MS);
+    set_cost(&mut s, GraphKind::Speculative, 1, 4, 15 * MS);
+    for width in [3, 5, 6, 7, 8] {
+        set_cost(&mut s, GraphKind::Speculative, 1, width, 30 * MS);
+    }
+
+    let (values, age_price, _) = s.lane_values(s.window_remaining().unwrap());
+    let mut ordinary_candidates = Vec::new();
+    s.candidates(&mut ordinary_candidates, &values, age_price);
+    let ordinary_count = s.prune_padding(&mut ordinary_candidates);
+    let ordinary = ordinary_candidates[..ordinary_count]
+        .iter()
+        .copied()
+        .max_by(|a, b| a.rate.compare(b.rate))
+        .unwrap();
+    assert_eq!(ordinary.kind, GraphKind::Speculative);
+    assert_eq!((ordinary.draft_tokens, ordinary.capacity), (0, 1));
+
+    let mut optimistic_candidates = Vec::new();
+    s.packed_round_candidates(&mut optimistic_candidates, &values, age_price, true);
+    assert!(
+        optimistic_candidates
+            .iter()
+            .filter(|c| c.kind == GraphKind::Speculative && c.capacity > 1)
+            .all(|c| !c.rate.compare(ordinary.rate).is_gt()),
+        "precondition: all wider speculative candidates must have optimistic rate <= ordinary"
+    );
+
+    // Fallback selects width 4 over narrower width 2 because width 4 has higher optimistic ValueRate.
+    let probe = s.acceptance_probe(ordinary, &values, age_price).unwrap();
+    assert_eq!(probe.capacity, 4);
+
+    // Non-speculative or non-width-one ordinary winners must not enter the wakeup fallback.
+    let decode_ordinary = Candidate { kind: GraphKind::Decode, ..ordinary };
+    assert!(s.acceptance_probe(decode_ordinary, &values, age_price).is_none());
+    let wide_ordinary = Candidate { draft_tokens: 1, capacity: 2, ..ordinary };
+    assert!(s.acceptance_probe(wide_ordinary, &values, age_price).is_none());
+
+    // eligible_probe requires strictly more remaining output tokens than the probe width.
+    let orig_max_new = s.request(handle).unwrap().max_new_tokens;
+    s.request_mut(handle).unwrap().max_new_tokens = generated + 4;
+    assert_eq!(s.acceptance_probe(ordinary, &values, age_price).unwrap().capacity, 2);
+    s.request_mut(handle).unwrap().max_new_tokens = generated + 2;
+    assert!(s.acceptance_probe(ordinary, &values, age_price).is_none());
+    s.request_mut(handle).unwrap().max_new_tokens = orig_max_new;
+
+    // eligible_probe requires strictly more remaining sequence tokens than the probe width.
+    let orig_max_seq = s.limits.max_sequence_tokens;
+    let consumed = s.request(handle).unwrap().scheduled_consumed as usize;
+    s.limits.max_sequence_tokens = consumed + 4;
+    assert_eq!(s.acceptance_probe(ordinary, &values, age_price).unwrap().capacity, 2);
+    s.limits.max_sequence_tokens = consumed + 2;
+    assert!(s.acceptance_probe(ordinary, &values, age_price).is_none());
+    s.limits.max_sequence_tokens = orig_max_seq;
+
+    // Reversing the duration advantage selects width 2 over width 4.
+    set_cost(&mut s, GraphKind::Speculative, 1, 2, 13 * MS);
+    set_cost(&mut s, GraphKind::Speculative, 1, 4, 25 * MS);
+    assert_eq!(s.acceptance_probe(ordinary, &values, age_price).unwrap().capacity, 2);
+
+    // Verify exact ValueRate::compare score tie prefers shorter duration under max_by.
+    let shorter = ValueRate { duration_ns: 13 * MS, score: 0.08 };
+    let longer = ValueRate { duration_ns: 16 * MS, score: 0.08 };
+    assert!(shorter.compare(longer).is_gt());
+}
+
+#[test]
 fn host_rounds_move_the_population_and_seed_later_requests() {
     let mut s = engine(2, true);
     s.fixed_speculative_width(Some(4)).unwrap();

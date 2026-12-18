@@ -114,10 +114,12 @@ The population prior starts at `0.5^d` (weight `4.0`, EWMA cap `64.0`) and
 updates once per round: from completed sidecars on models with any
 GPU-allocating graph, or along the survival-weighted conditional chain rule
 (`w_0 = 1.0`, `w_d > 1e-6`, live non-error lanes) otherwise. Per-request step
-estimates seed at weight `2` (population without GPU confidence; conditional
-`0.5` with it), cap at `128`, age with a 128-token half-life, and keep
-unobserved suffixes at conditional means. On GPU-confidence models (`rounds.rs`),
-two completed-round corrections adjust pricing:
+estimates (`PrefixEstimate` in `speculation.rs`, shared by host
+`AcceptanceProfile` and GPU-confidence `Forecast::prefixes`) seed at weight `2`
+(population without GPU confidence; conditional `0.5` with it), cap at `40`,
+age with a 32-token half-life, and keep unobserved suffixes at conditional
+means. On GPU-confidence models (`rounds.rs`), two completed-round corrections
+adjust pricing:
 
 - **Hierarchical calibration (`DepthCalibration` + `RequestCalibration`):**
   models per-step conditional ratio `clamp(realized / predicted, 0.0, 4.0)`
@@ -127,7 +129,9 @@ two completed-round corrections adjust pricing:
   `DepthCalibration` (unobserved `0.5`, prior `4.0`, cap `64.0`) updates once
   per round with weight `clamp(sum(w_d)/count, 0, 1)`; per-request
   `RequestCalibration` seeds at `anchor = max(cond_pred, 0.05)` (decayed prior
-  `2.0`, cap `32.0`, 128-token half-life). Unobserved depths fall back to
+  `2.0`, cap `32.0`, 128-token half-life, retaining a longer window than
+  `PrefixEstimate` because it estimates systematic confidence-head bias rather
+  than short-term acceptance shifts). Unobserved depths fall back to
   observed global depth, then deepest observed shallower depth (local over
   global), else `1.0`; pricing applies the cumulative product, clamps `[0, 1]`,
   and enforces nonincreasing survival.
@@ -142,7 +146,12 @@ two completed-round corrections adjust pricing:
 
 Ordinary selection uses calibrated means plus surplus; funded acceptance
 learning adds Hoeffding UCB `min(1, calibrated_mean + sqrt(ln(20) / (2 *
-aged_weight)))` using the minimum aged weight of forecast and calibration.
+aged_weight)))` (using the minimum aged weight of forecast and calibration on
+the GPU-confidence path). On the host-estimated path (`AcceptanceProfile::curve`),
+each depth's optimistic conditional is clamped by the running minimum of
+shallower raw UCB values and floored at its own clamped conditional mean
+(`max(min(cond_cap, upper), mean)`), preventing unobserved deeper steps from
+flatlining at `1.0` while keeping `optimistic >= mean` at every depth.
 Traces record `B/D/W/P`, duration, age, reason, and exploration credit;
 `flare_speculative_*` counters cover complete speculative programs.
 
@@ -429,7 +438,13 @@ timing refresh takes precedence; one active probe total) offering at least one
 lane depth beyond the ordinary choice, beating it under Hoeffding optimistic
 yield, and leaving output and context to use the observation; probes rank by
 optimistic gain per physical duration, then least-informed added prefix,
-shorter duration, and smaller geometry. A probe pays incremental duration
+shorter duration, and smaller geometry. When no candidate beats a width-one
+ordinary speculative choice (`draft_tokens == 0`) under optimistic yield, the
+wakeup fallback selects the eligible measured speculative candidate
+(`draft_tokens > 0`, `capacity > 1`) for the same cohort with the highest
+optimistic `ValueRate` (breaking ties by shorter duration via
+`ValueRate::compare`, larger capacity, larger packed token capacity, and
+smaller batch) within the same funded budget. A probe pays incremental duration
 beyond the displaced ordinary baseline, floored at `min(duration, 5 ms)`:
 `charge = max(duration - ordinary_duration, min(duration, 5 ms))` (including
 readiness stalls), bounding cumulative charges by

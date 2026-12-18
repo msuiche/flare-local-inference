@@ -43,6 +43,9 @@ pub fn validate_widths(widths: &[usize]) -> Result<()> {
     Ok(())
 }
 
+const PREFIX_ESTIMATE_HALF_LIFE: f64 = 32.0;
+const PREFIX_ESTIMATE_MAX_WEIGHT: f64 = 40.0;
+
 /// A bounded observation mean whose information ages as the request advances.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PrefixEstimate {
@@ -56,7 +59,9 @@ impl PrefixEstimate {
     }
 
     pub fn weight_at(&self, generated: u32) -> f64 {
-        self.weight * (-f64::from(generated.saturating_sub(self.observed_at)) / 128.0).exp2()
+        self.weight
+            * (-f64::from(generated.saturating_sub(self.observed_at)) / PREFIX_ESTIMATE_HALF_LIFE)
+                .exp2()
     }
 
     pub fn mean(&self) -> f64 { self.mean }
@@ -75,7 +80,7 @@ impl PrefixEstimate {
         if sample_weight <= 1e-6 {
             return;
         }
-        self.weight = (self.weight_at(generated) + sample_weight).min(128.0);
+        self.weight = (self.weight_at(generated) + sample_weight).min(PREFIX_ESTIMATE_MAX_WEIGHT);
         self.mean += sample_weight * (value - self.mean) / self.weight;
         self.observed_at = generated;
     }
@@ -129,9 +134,18 @@ impl AcceptanceProfile {
 
     pub(super) fn curve(&self, generated: u32, optimistic: bool) -> Vec<f64> {
         let mut survival = 1.0f64;
+        let mut cond_cap = 1.0f64;
         self.steps.iter().map(|step| {
-            let conditional = if optimistic { step.upper(generated) } else { step.mean() };
-            survival *= conditional.clamp(0.0, 1.0);
+            let mean = step.mean().clamp(0.0, 1.0);
+            let conditional = if optimistic {
+                // Bound deeper optimistic conditionals by shallower UCBs while flooring at the
+                // conditional mean so optimistic survival never drops below mean survival.
+                cond_cap = cond_cap.min(step.upper(generated));
+                cond_cap.max(mean)
+            } else {
+                mean
+            };
+            survival *= conditional;
             survival
         }).collect()
     }
@@ -191,6 +205,8 @@ mod tests {
         for _ in 0..256 { estimate.observe(0.0, 0); }
         let mean = estimate.mean();
         let upper = estimate.upper(0);
+        let saturated_radius = (20.0f64.ln() / (2.0 * PREFIX_ESTIMATE_MAX_WEIGHT)).sqrt();
+        assert!((upper - (mean + saturated_radius)).abs() < 1e-12);
         assert!(upper < 0.2);
         assert_eq!(estimate.mean(), mean);
         assert!(estimate.upper(128) > upper);
@@ -268,6 +284,90 @@ mod tests {
             let ratio_after = after[depth] / after[depth - 1];
             assert!((ratio_after - ratio_before).abs() < 1e-12, "depth {depth}");
         }
+    }
+
+    #[test]
+    fn optimistic_curve_bounds_deeper_conditionals_monotonically() {
+        let mut profile = AcceptanceProfile::new(8);
+        // Observe 16 rejections at depth 0 only (depths 1..6 remain at the 0.5 prior).
+        for g in 0..16u32 {
+            profile.observe(g, 1, 0, true, None);
+        }
+        let ucb = profile.curve(16, true);
+        let mean = profile.curve(16, false);
+        assert!(ucb[0] < 0.5, "depth 0 UCB should drop after 16 rejections: {ucb:?}");
+        // Unobserved deeper steps decay at max(cond_cap, prior_mean) rather than flatlining at 1.0.
+        assert!(ucb[1] <= ucb[0] * 0.5 + 1e-12, "depth 1 must not compound to 1.0: {ucb:?}");
+        assert!(ucb[6] < 0.02, "deep tail UCB must decay geometrically: {ucb:?}");
+        for depth in 0..ucb.len() {
+            assert!(ucb[depth] >= mean[depth], "depth {depth}: ucb={} < mean={}", ucb[depth], mean[depth]);
+        }
+
+        // When depth-0 UCB sits above the deeper conditional prior, cond_cap actively tightens it.
+        let mut seeded = AcceptanceProfile::seeded(
+            8,
+            &[0.5, 0.15, 0.045, 0.0135, 0.00405, 0.001215, 0.0003645],
+        );
+        for g in 0..6u32 {
+            seeded.observe(g, 1, 0, true, None);
+        }
+        let seeded_ucb = seeded.curve(6, true);
+        assert!(seeded_ucb[0] > 0.3 && seeded_ucb[0] < 0.9, "unexpected depth 0 UCB: {seeded_ucb:?}");
+        assert!(
+            seeded_ucb[1] <= seeded_ucb[0] * seeded_ucb[0] + 1e-12,
+            "depth 1 must be capped by shallower UCB when above mean: {seeded_ucb:?}"
+        );
+    }
+
+    #[test]
+    fn optimistic_curve_never_drops_below_mean_curve() {
+        // Shallow-rejection-only profile at token_capacity = 16 for both 16 and 40 rejections.
+        for rejections in [16u32, 40] {
+            let mut profile = AcceptanceProfile::new(16);
+            for g in 0..rejections {
+                profile.observe(g, 1, 0, true, None);
+            }
+            let mean = profile.curve(rejections, false);
+            let ucb = profile.curve(rejections, true);
+            for depth in 0..mean.len() {
+                assert!(
+                    ucb[depth] >= mean[depth],
+                    "rejections={rejections} depth={depth}: ucb={} < mean={}",
+                    ucb[depth],
+                    mean[depth]
+                );
+            }
+            let mean_tokens = 1.0 + mean.iter().sum::<f64>();
+            let ucb_tokens = 1.0 + ucb.iter().sum::<f64>();
+            assert!(ucb_tokens >= mean_tokens, "rejections={rejections}: {ucb_tokens} < {mean_tokens}");
+        }
+
+        // High-tail-conditional mixture profile: low saturated depth 0 (0.30) with high deeper means (0.90).
+        let mut population = Vec::with_capacity(7);
+        let mut prev = 0.30f32;
+        population.push(prev);
+        for _ in 1..7 {
+            prev *= 0.90;
+            population.push(prev);
+        }
+        let mut mixture = AcceptanceProfile::seeded(8, &population);
+        let survival_depth0 = [0.30f32];
+        for _ in 0..256 {
+            mixture.observe(0, 1, 0, true, Some(&survival_depth0));
+        }
+        let mean = mixture.curve(0, false);
+        let ucb = mixture.curve(0, true);
+        for depth in 0..mean.len() {
+            assert!(
+                ucb[depth] >= mean[depth],
+                "mixture depth={depth}: ucb={} < mean={}",
+                ucb[depth],
+                mean[depth]
+            );
+        }
+        let mean_tokens = 1.0 + mean.iter().sum::<f64>();
+        let ucb_tokens = 1.0 + ucb.iter().sum::<f64>();
+        assert!(ucb_tokens >= mean_tokens, "mixture: {ucb_tokens} < {mean_tokens}");
     }
 }
 

@@ -71,8 +71,9 @@ impl RequestScheduler {
         }
         // Width-one ordinary rounds produce zero draft observations, so stale high-information
         // failure history can keep UCB below ordinary.rate for hundreds of tokens. Once the
-        // funded acceptance budget is ready, allow the smallest measured speculative width (> 1)
-        // for the same cohort to probe draft survival without exceeding the 1% acceptance budget.
+        // funded acceptance budget is ready, allow the highest-optimistic-value-rate measured
+        // speculative width (> 1) for the same cohort to probe draft survival without exceeding
+        // the 1% acceptance budget.
         candidates[..count].iter().copied()
             .filter(|candidate| {
                 candidate.kind == GraphKind::Speculative
@@ -83,14 +84,12 @@ impl RequestScheduler {
             })
             .map(|candidate| (candidate, widths(candidate, true)))
             .filter(|(candidate, widths)| eligible_probe(*candidate, widths))
-            .min_by_key(|(candidate, _)| {
-                (
-                    candidate.capacity,
-                    candidate.packed_token_capacity,
-                    candidate.batch,
-                    candidate.rate.duration_ns,
-                    candidate.mask,
-                )
+            .max_by(|(a, _), (b, _)| {
+                a.rate
+                    .compare(b.rate)
+                    .then(a.capacity.cmp(&b.capacity))
+                    .then(a.packed_token_capacity.cmp(&b.packed_token_capacity))
+                    .then(b.batch.cmp(&a.batch))
             })
             .map(|(candidate, _)| candidate)
     }
