@@ -17,17 +17,20 @@ breadth is the number of ranks holding an address on it: two for a direct cable,
 a switch.
 
 ``plan_routes`` uses index pairing (rail ``h`` on device ``h`` at both ends) when every pair of ranks
-shares a subnet on each such pair and every subnet joining two or more ranks joins all of them, which
-every purely switched fabric satisfies. Otherwise it pairs devices per peer by subnet. A device without
-an IPv4 GID cannot be checked, so both modes trust the caller's device order for it: index pairing
-skips the check, and per-peer pairing uses a same-index pair with such a device only when no choice of
-verified same-subnet links fills every rail. Per-peer pairing picks the device-disjoint set of links
-with the most verified ones and, among those, the narrowest subnets, so a peer with a direct cable is
-reached over that cable's functions rather than over a switch. IPv4 link-local subnets
-(169.254.0.0/16) count as world-wide: every host using link-local addressing shares that subnet
-whether or not its ports are cabled together, so it never identifies a direct link. Every rank runs
-the planner over the same exchanged endpoint list, and rails are ordered by subnet breadth and then by
-link network address, so both ends of a link always agree on which rail it carries.
+shares a subnet on each such pair, every subnet joining two or more ranks joins all of them, and no
+rank's rail device carries an IPv4 link-local address, which every purely switched fabric with
+configured subnets satisfies. Otherwise it pairs devices per peer by subnet. A device without an IPv4
+GID cannot be checked, so both modes trust the caller's device order for it: index pairing skips the
+check, and per-peer pairing uses a same-index pair with such a device only when no choice of verified
+same-subnet links fills every rail. Per-peer pairing picks the device-disjoint set of links with the
+most verified ones and, among those, the narrowest subnets, so a peer with a direct cable is reached
+over that cable's functions rather than over a switch. IPv4 link-local subnets (169.254.0.0/16) count
+as world-wide and carry a link only between LLDP neighbors: every host using link-local addressing
+shares that subnet whether or not its ports are cabled together, so unverified link-local pairs are
+excluded from both index pairing and per-peer pairing. Every rank runs the planner over the complete
+exchanged endpoint list, including in ring and open-chain modes, and rails are ordered by subnet
+breadth and then by link network address, so both ends of a link always agree on which rail it
+carries.
 
 A DGX Spark exposes each ConnectX-7 port as two PCIe functions, one behind each of its two PCIe x4
 links, and the two functions of one link share its bandwidth. An endpoint records its PCIe link (the
@@ -286,8 +289,9 @@ def _index_pairing_valid(
     breadths: dict[ipaddress.IPv4Network, int],
 ) -> bool:
     """True when rail ``h`` can pair device ``h`` with device ``h`` between every pair of ranks, no
-    subnet links some ranks but not all of them and no devices of two ranks are LLDP neighbors (a
-    direct cable that per-peer pairing would prefer), and no rank's rail devices share a PCIe link."""
+    subnet links some ranks but not all of them, no devices of two ranks are LLDP neighbors (a
+    direct cable that per-peer pairing would prefer), no rank's rail devices share a PCIe link, and
+    no rank's rail device carries an IPv4 link-local address."""
     world = len(endpoints)
     if any(2 <= breadth < world for breadth in breadths.values()):
         return False
@@ -296,6 +300,12 @@ def _index_pairing_valid(
     if any(len(devices) < rails for devices in endpoints):
         return False
     if any(_shared_links(devices[:rails]) for devices in endpoints):
+        return False
+    if any(
+        device.ipv4 is not None and device.ipv4.network.is_link_local
+        for devices in endpoints
+        for device in devices[:rails]
+    ):
         return False
     for a in range(len(endpoints)):
         for b in range(a + 1, len(endpoints)):
@@ -360,57 +370,72 @@ def plan_routes(
     ring: bool = False,
     ring_open: bool = False,
 ) -> list[list[tuple[int, int]]]:
-    """Per peer, the ``(local_device, remote_device)`` index pair carrying each rail; ``[]`` for ``rank``.
+    """Per peer, the ``(local_device, remote_device)`` index pair carrying each rail; ``[]`` for
+    ``rank`` and for unlinked peers.
 
-    ``ring`` connects rank-order neighbors on a cycle; ``ring_open`` on a line, where rank 0 and
-    rank ``world - 1`` have one neighbor each and the proxy relays through the ranks between."""
+    ``ring`` connects rank-order neighbors on a cycle; ``ring_open`` connects rank-order neighbors
+    on a line, where rank 0 and rank ``world - 1`` have one neighbor each and the proxy relays
+    through the ranks between. ``ring`` and ``ring_open`` exclude each other. Routes are planned
+    over every rank's endpoints so both ends of an edge see the same subnet breadths and
+    index-pairing validity."""
     if not 1 <= rails <= MAX_RAILS:
         raise ValueError(f"rails must be 1..{MAX_RAILS}, got {rails}")
+    if ring and ring_open:
+        raise ValueError("ring and ring_open exclude each other")
     world = len(endpoints)
     if (ring or ring_open) and not 2 <= world <= 16:
         raise ValueError("experimental ring requires 2..16 ranks")
     if not 0 <= rank < world:
         raise ValueError("rank outside the endpoint list")
-    if ring or ring_open:
-        # Rank order defines the cycle, or the line; the proxy relays all non-neighbors.
-        neighbors = neighbor_ranks(rank, world, ring_open=ring_open) | {rank}
-        peers = [p for p in range(world) if p in neighbors]
-        subset = [endpoints[p] for p in peers]
-        planned = plan_routes(subset, peers.index(rank), rails)
-        return [planned[peers.index(p)] if p in peers else [] for p in range(world)]
+    linked = (
+        neighbor_ranks(rank, world, ring_open=ring_open)
+        if (ring or ring_open)
+        else None
+    )
     breadths = _breadths(endpoints)
     if _index_pairing_valid(endpoints, rails, breadths):
         return [
-            [] if p == rank else [(h, h) for h in range(rails)] for p in range(world)
+            [(h, h) for h in range(rails)]
+            if p != rank and (linked is None or p in linked)
+            else []
+            for p in range(world)
         ]
     local = endpoints[rank]
     routes: list[list[tuple[int, int]]] = []
     for peer in range(world):
-        if peer == rank:
+        if peer == rank or (linked is not None and peer not in linked):
             routes.append([])
             continue
         remote = endpoints[peer]
-        # Candidates: verified same-subnet links, keyed by LLDP adjacency and subnet breadth (a direct
-        # cable precedes a switch), network and the link's two addresses; and same-index pairs with no
-        # IPv4 GID on either end, which cannot be checked and are trusted in caller order, as index
-        # pairing would. Every key is symmetric between the two ranks.
-        verified = [
-            (
-                (
-                    0,
-                    0 if _lldp_adjacent(local[l], remote[r]) else 1,
-                    breadths[local[l].ipv4.network],
-                    int(local[l].ipv4.network.network_address),
-                    min(int(local[l].ipv4.ip), int(remote[r].ipv4.ip)),
-                    max(int(local[l].ipv4.ip), int(remote[r].ipv4.ip)),
-                ),
-                l,
-                r,
-            )
-            for l in range(len(local))
-            for r in range(len(remote))
-            if _same_link(local[l], remote[r])
-        ]
+        # Candidates: verified same-subnet links, keyed by LLDP adjacency and subnet breadth (a
+        # direct cable precedes a switch), network and the link's two addresses; and same-index
+        # pairs with no IPv4 GID on either end, which cannot be checked and are trusted in caller
+        # order, as index pairing would. A link-local pair (169.254.0.0/16) is a link only when
+        # its devices are LLDP neighbors. Every key is symmetric between the two ranks.
+        verified = []
+        unverified_link_local = False
+        for l, x in enumerate(local):
+            for r, y in enumerate(remote):
+                if not _same_link(x, y):
+                    continue
+                adjacent = _lldp_adjacent(x, y)
+                if x.ipv4.network.is_link_local and not adjacent:
+                    unverified_link_local = True
+                    continue
+                verified.append(
+                    (
+                        (
+                            0,
+                            0 if adjacent else 1,
+                            breadths[x.ipv4.network],
+                            int(x.ipv4.network.network_address),
+                            min(int(x.ipv4.ip), int(y.ipv4.ip)),
+                            max(int(x.ipv4.ip), int(y.ipv4.ip)),
+                        ),
+                        l,
+                        r,
+                    )
+                )
         unverifiable = [
             ((1, 1, 0, h, 0, 0), h, h)
             for h in range(min(len(local), len(remote)))
@@ -422,8 +447,13 @@ def plan_routes(
             reach = next(
                 (k for k in range(rails - 1, 0, -1) if _best_matching(candidates, k)), 0
             )
+            hint = (
+                "; link-local addresses link only devices that are LLDP neighbors"
+                if unverified_link_local
+                else ""
+            )
             raise RuntimeError(
-                f"rank {rank}: {reach} of {rails} RoCE rails have a link to rank {peer}; "
+                f"rank {rank}: {reach} of {rails} RoCE rails have a link to rank {peer}{hint}; "
                 f"local {[(e.name, str(e.ipv4)) for e in local]}, "
                 f"remote {[(e.name, str(e.ipv4)) for e in remote]}"
             )
