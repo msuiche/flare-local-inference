@@ -1369,6 +1369,17 @@ impl DiskReader {
         })
     }
 
+    pub(super) fn workers(&self) -> usize {
+        #[cfg(unix)]
+        {
+            self.lanes.len()
+        }
+        #[cfg(windows)]
+        {
+            self.windows.workers()
+        }
+    }
+
     /// Preallocate bounded scratch buffers for uncached coalesced multi-lane disk gathers
     /// (`Data::Disk`) so hot-path batches perform zero heap allocations and stay memory-bounded.
     fn enable_batch_scratch(&mut self, max_rows: usize, row_bytes: usize) -> Result<()> {
@@ -3272,6 +3283,29 @@ impl Reader {
 
     pub(super) fn has_row_cache(&self) -> bool {
         matches!(self.data, Data::Cached(_))
+    }
+
+    pub(super) fn row_cache_bytes(&self) -> u64 {
+        match &self.data {
+            Data::Cached(cached) => cached.cache.bytes() as u64,
+            Data::Ram(_, _) | Data::Disk(_) => 0,
+        }
+    }
+
+    pub(super) fn has_resident_disk_scales(&self) -> bool {
+        match &self.data {
+            Data::Disk(disk) => disk.resident_scales.is_some(),
+            Data::Cached(cached) => cached.disk.resident_scales.is_some(),
+            Data::Ram(_, _) => false,
+        }
+    }
+
+    pub(super) fn disk_workers(&self) -> usize {
+        match &self.data {
+            Data::Disk(disk) => disk.workers(),
+            Data::Cached(cached) => cached.disk.workers(),
+            Data::Ram(_, _) => 0,
+        }
     }
 
     pub(super) fn resident(

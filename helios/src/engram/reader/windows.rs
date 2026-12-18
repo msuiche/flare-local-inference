@@ -80,6 +80,10 @@ impl Readers {
         Ok(Self { lanes })
     }
 
+    pub(super) fn workers(&self) -> usize {
+        self.lanes.len()
+    }
+
     pub(super) fn gather(
         &mut self,
         reads: &[Read],

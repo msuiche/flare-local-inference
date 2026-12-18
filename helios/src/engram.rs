@@ -2562,6 +2562,7 @@ pub(crate) struct Shared {
     ranks: usize,
     max_tokens: usize,
     stats: Arc<Stats>,
+    storage_scope: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2705,6 +2706,7 @@ impl Shared {
             ranks,
             max_tokens: 4096,
             stats: Arc::new(Stats::default()),
+            storage_scope: String::new(),
         })
     }
 
@@ -2938,6 +2940,7 @@ impl Shared {
         if ranks == 0 || ranks > 16 || max_tokens == 0 || readers.len() != index.tables.len() {
             return Err("invalid embedding delivery geometry".into());
         }
+        let storage_scope = storage_scope_for_readers(&index.tables, &readers, prefetch);
         let stream = Stream::open(context, device)?;
         let mut layers = Vec::new();
         let mut next_pin_cpu = pin_cpu_base;
@@ -3076,6 +3079,7 @@ impl Shared {
             ranks,
             max_tokens,
             stats,
+            storage_scope,
         }))
     }
 
@@ -3192,11 +3196,66 @@ impl Shared {
     }
 }
 
+/// Quantize total materialized row-cache bytes into power-of-two tiers so small
+/// free-memory fluctuations under automatic tiering do not invalidate persisted
+/// scheduler cost priors across restarts, while ceiling bucketing keeps default
+/// power-of-two caps minus workspace inside their own tier.
+fn quantize_cache_scope_bytes(bytes: u64) -> u64 {
+    const MIN_BUCKET_BYTES: u64 = 64 * 1024 * 1024;
+    if bytes == 0 {
+        0
+    } else {
+        bytes
+            .max(MIN_BUCKET_BYTES)
+            .checked_next_power_of_two()
+            .unwrap_or(1u64 << 63)
+    }
+}
+
+/// Canonical scope string derived from materialized readers after deferred row
+/// caches are allocated, reflecting effective residency, quantized cache tier,
+/// disk-backed resident scale planes, active prefetch, and disk worker count.
+fn storage_scope_for_readers(tables: &[Table], readers: &[reader::Reader], prefetch: bool) -> String {
+    let resident_tables = readers
+        .iter()
+        .filter(|reader| reader.ram_planes().is_some())
+        .count();
+    let total_cache_bytes: u64 = readers.iter().map(reader::Reader::row_cache_bytes).sum();
+    let disk_resident_scales = readers
+        .iter()
+        .any(reader::Reader::has_resident_disk_scales);
+    let prefetch_active = prefetch
+        && tables.iter().zip(readers).any(|(table, reader)| {
+            reader.has_row_cache() && table.prefetch.as_ref().is_some_and(|&(_, cap)| cap > 0)
+        });
+    let disk_workers = readers
+        .iter()
+        .map(reader::Reader::disk_workers)
+        .max()
+        .unwrap_or(0);
+    format!(
+        "resident={resident_tables}/{},cache={},scales={},prefetch={},workers={disk_workers}",
+        readers.len(),
+        quantize_cache_scope_bytes(total_cache_bytes),
+        usize::from(disk_resident_scales),
+        usize::from(prefetch_active),
+    )
+}
+
 #[derive(Clone)]
 pub struct Binding {
     pub(crate) shared: Arc<Shared>,
     pub(crate) rank: usize,
     pub(crate) events: Vec<usize>,
+}
+impl Binding {
+    #[cfg_attr(
+        not(all(feature = "runtime-core", feature = "server", target_os = "linux")),
+        allow(dead_code)
+    )]
+    pub(crate) fn storage_scope(&self) -> &str {
+        &self.shared.storage_scope
+    }
 }
 impl std::fmt::Debug for Binding {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -6758,5 +6817,221 @@ mod tests {
                 "formatted {formatted:?} parsed as {parsed} < {sample}"
             );
         }
+    }
+
+    #[test]
+    fn storage_scope_quantizes_cache_bytes_to_power_of_two_tiers() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        assert_eq!(quantize_cache_scope_bytes(0), 0);
+        assert_eq!(quantize_cache_scope_bytes(1), 64 * MIB);
+        assert_eq!(quantize_cache_scope_bytes(64 * 1024), 64 * MIB);
+        assert_eq!(quantize_cache_scope_bytes(64 * MIB), 64 * MIB);
+        assert_eq!(quantize_cache_scope_bytes(64 * MIB + 1), 128 * MIB);
+        // Free-memory drift of a few MiB stays inside the same 1 GiB tier.
+        assert_eq!(quantize_cache_scope_bytes(700 * MIB), GIB);
+        assert_eq!(quantize_cache_scope_bytes(705 * MIB), GIB);
+        // Default 1 GiB and 4 GiB caps minus workspace stay in their own tiers.
+        assert_eq!(quantize_cache_scope_bytes(GIB - 4 * MIB), GIB);
+        assert_eq!(quantize_cache_scope_bytes(4 * GIB - 16 * MIB), 4 * GIB);
+        assert_eq!(quantize_cache_scope_bytes(u64::MAX), 1u64 << 63);
+    }
+
+    #[test]
+    fn storage_scope_reflects_materialized_readers_prefetch_workers_and_scales() {
+        let rows = 64usize;
+        let w_row = 64usize;
+        let s_row = 16usize;
+        let w_bytes = rows * w_row;
+        let s_bytes = rows * s_row;
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-storage-scope-{}.bin",
+            std::process::id()
+        ));
+        let _cleanup = TempFile(path.clone());
+        std::fs::write(&path, vec![0x3cu8; w_bytes + s_bytes]).unwrap();
+        let file = Arc::new(crate::os::direct_file(&path, false).unwrap());
+        let with_scales = Planes::two(
+            Plane::single(0, 0, w_bytes, w_row),
+            Plane::single(0, w_bytes as u64, s_bytes, s_row),
+        );
+        let without_scales = Planes::single(Plane::single(0, 0, w_bytes, w_row));
+        let make_table = |planes: Planes, has_scales: bool, prefetch: Option<(&str, usize)>| Table {
+            layer: 0,
+            planes,
+            partition: None,
+            heads: 1,
+            per_rank: false,
+            weights: "w".into(),
+            scales: has_scales.then(|| "s".into()),
+            hashes: "h".into(),
+            event: "e".into(),
+            request: None,
+            prefetch: prefetch.map(|(name, cap)| (name.into(), cap)),
+        };
+
+        // All-RAM (whether loaded as RAM or promoted from hybrid with resident_scales=true)
+        // and different worker/prefetch flags collapse to the same scope descriptor.
+        let table_scales = make_table(with_scales.clone(), true, Some(("p", 8)));
+        let ram_reader = reader::Reader::from_files(
+            std::slice::from_ref(&file),
+            &with_scales,
+            true,
+            0,
+            8,
+            Arc::new(Stats::default()),
+            1,
+            false,
+        )
+        .unwrap();
+        let promoted = Shared::load_readers_with_plans(
+            Index {
+                tables: vec![table_scales.clone()],
+            },
+            std::slice::from_ref(&file),
+            8,
+            &[TableStoragePlan {
+                resident: true,
+                cache_bytes: 0,
+            }],
+            false,
+            4,
+            1,
+            true,
+            ThpAdvice::Default,
+            1,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let expected_ram = "resident=1/1,cache=0,scales=0,prefetch=0,workers=0";
+        assert_eq!(
+            storage_scope_for_readers(
+                std::slice::from_ref(&table_scales),
+                std::slice::from_ref(&ram_reader),
+                false,
+            ),
+            expected_ram,
+        );
+        assert_eq!(
+            storage_scope_for_readers(&promoted.index.tables, &promoted.readers, true),
+            expected_ram,
+        );
+
+        // Disk-backed readers expose worker count and effective resident disk scales
+        // (false when the table has no scale plane), and keep prefetch=0 without a row cache.
+        let disk_w1 = reader::Reader::from_files(
+            std::slice::from_ref(&file),
+            &with_scales,
+            false,
+            0,
+            8,
+            Arc::new(Stats::default()),
+            1,
+            false,
+        )
+        .unwrap();
+        let disk_w4_scales = reader::Reader::from_files(
+            std::slice::from_ref(&file),
+            &with_scales,
+            false,
+            0,
+            8,
+            Arc::new(Stats::default()),
+            4,
+            true,
+        )
+        .unwrap();
+        let disk_no_scale_plane = reader::Reader::from_files(
+            std::slice::from_ref(&file),
+            &without_scales,
+            false,
+            0,
+            8,
+            Arc::new(Stats::default()),
+            2,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            storage_scope_for_readers(
+                std::slice::from_ref(&table_scales),
+                std::slice::from_ref(&disk_w1),
+                true,
+            ),
+            "resident=0/1,cache=0,scales=0,prefetch=0,workers=1",
+        );
+        assert_eq!(
+            storage_scope_for_readers(
+                std::slice::from_ref(&table_scales),
+                std::slice::from_ref(&disk_w4_scales),
+                true,
+            ),
+            "resident=0/1,cache=0,scales=1,prefetch=0,workers=4",
+        );
+        let table_no_scales = make_table(without_scales, false, None);
+        assert_eq!(
+            storage_scope_for_readers(
+                std::slice::from_ref(&table_no_scales),
+                std::slice::from_ref(&disk_no_scale_plane),
+                false,
+            ),
+            "resident=0/1,cache=0,scales=0,prefetch=0,workers=2",
+        );
+
+        // Deferred row cache materialization reflects quantized cache tier and active prefetch
+        // only when both prefetch=true and a nonzero prefetch mailbox cap exist.
+        let deferred = Shared::load_readers_with_plans(
+            Index {
+                tables: vec![table_scales],
+            },
+            std::slice::from_ref(&file),
+            8,
+            &[TableStoragePlan {
+                resident: false,
+                cache_bytes: 64 * 1024,
+            }],
+            true,
+            2,
+            1,
+            false,
+            ThpAdvice::Default,
+            1,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .materialize_deferred_caches()
+        .unwrap();
+        assert_eq!(
+            storage_scope_for_readers(&deferred.index.tables, &deferred.readers, true),
+            "resident=0/1,cache=67108864,scales=0,prefetch=1,workers=2",
+        );
+        assert_eq!(
+            storage_scope_for_readers(&deferred.index.tables, &deferred.readers, false),
+            "resident=0/1,cache=67108864,scales=0,prefetch=0,workers=2",
+        );
+        let table_no_mailbox = make_table(with_scales.clone(), true, None);
+        assert_eq!(
+            storage_scope_for_readers(
+                std::slice::from_ref(&table_no_mailbox),
+                &deferred.readers,
+                true,
+            ),
+            "resident=0/1,cache=67108864,scales=0,prefetch=0,workers=2",
+        );
+        let table_zero_cap = make_table(with_scales, true, Some(("p", 0)));
+        assert_eq!(
+            storage_scope_for_readers(
+                std::slice::from_ref(&table_zero_cap),
+                &deferred.readers,
+                true,
+            ),
+            "resident=0/1,cache=67108864,scales=0,prefetch=0,workers=2",
+        );
     }
 }

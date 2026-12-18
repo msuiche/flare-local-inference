@@ -697,7 +697,8 @@ shallow/deep speculative context bins and prefill/mixed context slopes; solo
 prefill and `MIXED` entries without a near-full observation (`pos_u_max <= 0.85`)
 persist their retained zero-context near-full baseline `last_measured_full_nanos`,
 or `0` when none exists, rather than an extrapolated partial-fill prediction) under
-`~/.cache/flare/scheduler-costs` (disable explicitly via
+`~/.cache/flare/scheduler-costs`, scoped by core digest, GPU topology, executable,
+driver, resolved embedding-table storage, and graph catalog (disable explicitly via
 `--no-scheduler-cost-cache`) and restore them as stale priors across restarts so
 the scheduler avoids cold-start mispredictions.
 

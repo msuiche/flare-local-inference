@@ -23,7 +23,7 @@ use std::{
 };
 
 type CacheResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const SCHEMA: u32 = 3;
+const SCHEMA: u32 = 4;
 const MAX_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,7 +38,13 @@ struct Scope {
     max_sequence_tokens: usize,
     max_active: usize,
     prefill_chunk_size: usize,
+    embedding_table_storage: Option<String>,
     graphs: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Header {
+    schema: u32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -129,6 +135,10 @@ impl Cache {
             max_sequence_tokens: model.limits.max_sequence_tokens,
             max_active: manifest.max_active,
             prefill_chunk_size: model.limits.prefill_chunk_size,
+            embedding_table_storage: manifest
+                .engram
+                .as_ref()
+                .map(|binding| binding.storage_scope().to_owned()),
             graphs,
         };
         // A runtime upgrade replaces the incompatible record instead of
@@ -147,6 +157,10 @@ impl Cache {
         file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
         if bytes.len() as u64 > MAX_BYTES {
             return Err("graph cost cache exceeds size limit".into());
+        }
+        let header: Header = serde_json::from_slice(&bytes)?;
+        if header.schema != SCHEMA {
+            return Ok(None);
         }
         let stored: Stored = serde_json::from_slice(&bytes)?;
         if stored.schema != SCHEMA || stored.scope != self.scope {
@@ -247,6 +261,7 @@ mod tests {
                 max_sequence_tokens: 262144,
                 max_active: 8,
                 prefill_chunk_size: 4096,
+                embedding_table_storage: None,
                 graphs: vec!["Decode:1".into()],
             },
         };
@@ -324,6 +339,10 @@ mod tests {
         cache.scope.graphs.push("Prefill:1".into());
         assert!(cache.read_records().unwrap().is_none());
         cache.scope.graphs.pop();
+        cache.scope.embedding_table_storage =
+            Some("resident=0/1,cache=67108864,scales=0,prefetch=0,workers=1".into());
+        assert!(cache.read_records().unwrap().is_none());
+        cache.scope.embedding_table_storage = None;
         assert_eq!(cache.read_records().unwrap(), Some(costs.clone()));
         let too_large = vec![cost(&"x".repeat(MAX_BYTES as usize), 1)];
         assert!(cache.write_records(&too_large).is_err());
@@ -332,5 +351,40 @@ mod tests {
         assert!(cache.read_records().is_err());
         fs::write(&cache.path, vec![0; MAX_BYTES as usize + 1]).unwrap();
         assert!(cache.read_records().is_err());
+    }
+
+    #[test]
+    fn embedding_table_storage_round_trips_and_rejects_mismatched_or_schema_three_records() {
+        let (_directory, mut cache) = fixture();
+        let costs = vec![cost("Decode:1", 100)];
+        let disk = "resident=0/1,cache=67108864,scales=0,prefetch=0,workers=2".to_owned();
+        let ram = "resident=1/1,cache=0,scales=0,prefetch=0,workers=0".to_owned();
+
+        cache.scope.embedding_table_storage = Some(disk.clone());
+        assert_eq!(cache.write_records(&costs).unwrap(), 1);
+        assert_eq!(cache.read_records().unwrap(), Some(costs.clone()));
+
+        cache.scope.embedding_table_storage = Some(ram);
+        assert!(cache.read_records().unwrap().is_none());
+
+        cache.scope.embedding_table_storage = None;
+        assert!(cache.read_records().unwrap().is_none());
+
+        // Schema-3 payloads omit `embedding_table_storage` and must return Ok(None)
+        // rather than failing full deserialization.
+        let mut schema_three = serde_json::json!({
+            "schema": 3,
+            "scope": &cache.scope,
+            "costs": &costs,
+        });
+        schema_three["scope"]
+            .as_object_mut()
+            .unwrap()
+            .remove("embedding_table_storage");
+        fs::write(&cache.path, serde_json::to_vec(&schema_three).unwrap()).unwrap();
+        assert!(cache.read_records().unwrap().is_none());
+
+        cache.scope.embedding_table_storage = Some(disk);
+        assert!(cache.read_records().unwrap().is_none());
     }
 }
