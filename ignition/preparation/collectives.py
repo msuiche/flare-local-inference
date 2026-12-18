@@ -247,18 +247,18 @@ def _selected_plan_catalog(requests):
 
     entries = []
 
-    def selected(plan, key, name, variant=()):
+    def selected(plan, key, name, request_component, variant=()):
         if is_composite_plan(plan):
             for count, child in plan_variants(plan).items():
-                selected(child, (key, count), name, (*variant, count))
+                selected(child, (key, count), name, request_component, (*variant, count))
         else:
             config = plan.selection.config
-            entries.append((plan, key, (name, variant, plan.component_id),
+            entries.append((plan, key, (name, variant, plan.component_id), request_component,
                             plan.contract.config_payload(config), config))
 
     for request in requests:
         if request.collective is None:
-            selected(request.plan, identity(request.name), request.name)
+            selected(request.plan, identity(request.name), request.name, request.plan.component_id)
     return entries
 
 
@@ -280,6 +280,8 @@ class CollectivePreparation:
         self.ranks = tuple(dist.get_process_group_ranks(group))
         self.control_groups = {self.ranks: group}
         self.operation_ranks = {}
+        self._divergent_decl_cohorts = {}
+        self._decl_key_members = {}
         self.timeout = timeout
         hosts = [None] * len(self.ranks)
         dist.all_gather_object(hosts, host_identity(), group=group)
@@ -417,17 +419,57 @@ class CollectivePreparation:
         gathered = [None] * len(self.ranks)
         dist.all_gather_object(gathered, local, group=self.group)
         operation_ranks = getattr(self, "operation_ranks", {})
+        divergent_decl_cohorts = getattr(self, "_divergent_decl_cohorts", {})
+        decl_key_members = getattr(self, "_decl_key_members", {})
         differing = set()
-        for name in local:
+        cohort_differing = set()
+        for name, (component, _) in local.items():
             ranks = operation_ranks.get(name, self.ranks)
             positions = [index for index, rank in enumerate(self.ranks) if rank in ranks]
-            if not positions:
+            present = [index for index in positions if name in gathered[index]]
+            if not present:
                 continue
-            root = gathered[positions[0]]
-            for index in positions[1:]:
-                other = gathered[index]
-                if name in root and name in other and root[name] != other[name]:
+            cohorts = divergent_decl_cohorts.get((name, component))
+            if cohorts is not None and all(
+                index in cohorts and gathered[index][name][0] == component for index in present
+            ):
+                # Rotated per-rank declarations reconciled by portable `decl_key`: verify every
+                # member sharing each declaration cohort agreed on `(component, config)`.
+                position_set = set(positions)
+                checked_sigs = set()
+                for index in present:
+                    sig = cohorts[index]
+                    if sig in checked_sigs:
+                        continue
+                    checked_sigs.add(sig)
+                    members = [
+                        (pos, member_name)
+                        for pos, member_name, member_comp in decl_key_members.get(sig, ())
+                        if pos in position_set
+                        and member_comp == component
+                        and member_name in gathered[pos]
+                    ]
+                    root_pos, root_name = members[0]
+                    root_selection = gathered[root_pos][root_name]
+                    if any(
+                        root_selection != gathered[other_pos][other_name]
+                        for other_pos, other_name in members[1:]
+                    ):
+                        cohort_differing.add(name)
+                        break
+                continue
+            if len(present) < 2:
+                continue
+            root = gathered[present[0]]
+            for index in present[1:]:
+                if root[name] != gathered[index][name]:
                     differing.add(name)
+        if cohort_differing:
+            all_differing = sorted(differing | cohort_differing)
+            raise RuntimeError(
+                f"{len(all_differing)} kernel selections differ across matching rank cohorts, "
+                f"such as {all_differing[:3]}; preparing again reconciles shared tuning decisions"
+            )
         differing = sorted(differing)
         if differing:
             raise RuntimeError(f"{len(differing)} kernel selections differ from rank zero's, such as "
@@ -438,52 +480,125 @@ class CollectivePreparation:
 
         Unsharded remainder components in unequal catalogs (or catalogs on
         heterogeneous hardware) still need matching scratch layouts before
-        compiled forwards are shared. Matching by request name first ensures
-        rank-divergent declarations for the same request adopt rank zero's
-        configuration, while portable declaration matching covers shared plans
-        whose request names differ across ranks.
+        compiled forwards are shared. Requests whose ranks share a single
+        declaration—or whose declarations include any rank-unique entry absent
+        from other ranks—reconcile by request name so every rank adopts rank
+        zero's configuration. When a request name maps to multiple rotated
+        per-rank declarations that are all shared across ranks (such as
+        layer-rotated attention group partitions), each rank reconciles by its
+        portable declaration key and `agree_selections` validates agreement
+        within each shared declaration cohort.
         """
+        self._divergent_decl_cohorts = {}
+        self._decl_key_members = {}
         entries = _selected_plan_catalog(requests)
-        local = [(decl_key, name_key, payload, config)
-                 for _, decl_key, name_key, payload, config in entries]
+        local = [(decl_key, name_key, request_component, payload, config)
+                 for _, decl_key, name_key, request_component, payload, config in entries]
         gathered = [None] * len(self.ranks)
         dist.all_gather_object(gathered, local, group=self.group)
-        chosen_decl, decl_participants = {}, {}
+        decl_participants = {}
         chosen_name, name_participants = {}, {}
+        name_decls = {}
+        rank_request_decls = []
         for rank_entries in gathered:
             seen_decl, seen_name = set(), set()
-            for decl_key, name_key, payload, config in rank_entries:
-                chosen_decl.setdefault(decl_key, (payload, config))
+            by_request = {}
+            for decl_key, name_key, request_component, payload, config in rank_entries:
                 if decl_key not in seen_decl:
                     seen_decl.add(decl_key)
                     decl_participants[decl_key] = decl_participants.get(decl_key, 0) + 1
                 chosen_name.setdefault(name_key, (payload, config))
+                name_decls.setdefault(name_key, set()).add(decl_key)
                 if name_key not in seen_name:
                     seen_name.add(name_key)
                     name_participants[name_key] = name_participants.get(name_key, 0) + 1
+                name, variant, child_component = name_key
+                by_request.setdefault((name, request_component), []).append(
+                    (variant, child_component, decl_key)
+                )
+            rank_request_decls.append({
+                req_key: tuple(sorted(items, key=lambda item: (item[0], item[1])))
+                for req_key, items in by_request.items()
+            })
         common_decl = {key for key, count in decl_participants.items() if count > 1}
         common_name = {key for key, count in name_participants.items() if count > 1}
 
-        def target_for(decl_key, name_key):
-            if name_key in common_name:
+        request_sigs = {}
+        for by_request in rank_request_decls:
+            for req_key, decl_sig in by_request.items():
+                request_sigs.setdefault(req_key, set()).add(decl_sig)
+
+        divergent_shared_requests = {
+            req_key
+            for req_key, sigs in request_sigs.items()
+            if len(sigs) > 1
+            and all(decl_key in common_decl for sig in sigs for _, _, decl_key in sig)
+        }
+
+        def uses_chosen_name(name_key):
+            if name_key not in common_name:
+                return False
+            decls = name_decls[name_key]
+            return len(decls) == 1 or not (decls <= common_decl)
+
+        chosen_decl = {}
+        for rank_entries in gathered:
+            for decl_key, name_key, request_component, payload, config in rank_entries:
+                if decl_key in chosen_decl:
+                    continue
+                req_key = (name_key[0], request_component)
+                if req_key not in divergent_shared_requests and uses_chosen_name(name_key):
+                    chosen_decl[decl_key] = chosen_name[name_key]
+                else:
+                    chosen_decl[decl_key] = (payload, config)
+
+        def target_for(decl_key, name_key, req_key):
+            if req_key not in divergent_shared_requests and uses_chosen_name(name_key):
                 return chosen_name[name_key]
             if decl_key in common_decl:
                 return chosen_decl[decl_key]
             return None
 
+        divergent_decl_cohorts = {}
+        for rank_pos, by_request in enumerate(rank_request_decls):
+            for req_key, decl_sig in by_request.items():
+                if req_key in divergent_shared_requests:
+                    divergent_decl_cohorts.setdefault(req_key, {})[rank_pos] = decl_sig
+        divergent_sigs = {
+            decl_sig
+            for cohorts in divergent_decl_cohorts.values()
+            for decl_sig in cohorts.values()
+        }
+        decl_key_members = {}
+        for rank_pos, by_request in enumerate(rank_request_decls):
+            for req_key, decl_sig in by_request.items():
+                if decl_sig not in divergent_sigs:
+                    continue
+                if req_key in divergent_shared_requests or all(
+                    (target := target_for(decl_key, (req_key[0], variant, child_component), req_key)) is not None
+                    and target[0] == chosen_decl[decl_key][0]
+                    for variant, child_component, decl_key in decl_sig
+                ):
+                    decl_key_members.setdefault(decl_sig, []).append(
+                        (rank_pos, req_key[0], req_key[1])
+                    )
+
         changed = any(
-            (target := target_for(decl_key, name_key)) is not None and payload != target[0]
+            (target := target_for(decl_key, name_key, (name_key[0], request_component))) is not None
+            and payload != target[0]
             for rank_entries in gathered
-            for decl_key, name_key, payload, _ in rank_entries
+            for decl_key, name_key, request_component, payload, _ in rank_entries
         )
         configs = {}
-        for plan, decl_key, name_key, payload, _ in entries:
-            target = target_for(decl_key, name_key)
+        for plan, decl_key, name_key, request_component, payload, _ in entries:
+            target = target_for(decl_key, name_key, (name_key[0], request_component))
             if target is not None and payload != target[0]:
                 target_payload, config = target
                 if plan in configs and plan.contract.config_payload(configs[plan]) != target_payload:
                     raise ValueError("one plan has conflicting rank-shared configurations")
                 configs[plan] = config
+        self._divergent_decl_cohorts = divergent_decl_cohorts
+        self._decl_key_members = decl_key_members
         return configs, changed
 
     def __call__(self, progress):
