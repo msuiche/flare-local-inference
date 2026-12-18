@@ -470,6 +470,11 @@ fn complete_timed(
             s.published_output(token.request, fence).unwrap();
         }
     }
+    finish_idle(s);
+}
+
+/// Retires every request that is finishing with no pending work.
+fn finish_idle(s: &mut RequestScheduler) {
     let finished: Vec<_> = s
         .slots
         .iter()
@@ -5736,11 +5741,27 @@ fn short_prefill_tail_caps_service_price_on_decode_transition() {
     }
     let req = s.request(handle).unwrap();
     assert_eq!(req.phase, RequestPhase::Decode);
-    assert!(req.accounting.service.prefill_rate.is_some());
+    // The stored prefill normalizer is the padded tail's own rate, so entering decode is an
+    // upward rate jump.
+    let tail_rate = req.accounting.service.prefill_rate.unwrap();
+    assert!(
+        (tail_rate - 0.12).abs() < 1e-9,
+        "prefill normalizer should be the 2-token padded tail rate: got {tail_rate}"
+    );
+    // The share accrued before the transition includes the 2 ms the request waited, unserved,
+    // behind its own anchor snapshot, so it can exceed `token_fairness`.
+    let tail_share = req
+        .accounting
+        .service
+        .tokens
+        .unwrap()
+        .log_price(s.policy.token_fairness)
+        .exp()
+        * tail_rate;
     let (decode_rate, _) = s.service_rates(req);
     let decode_rate = decode_rate.unwrap();
     assert!(
-        decode_rate > 0.12,
+        decode_rate > tail_rate,
         "decode feasible rate should exceed 2-token padded tail rate"
     );
     // lane_values must cap upward rate jumps before the first decode commit.
@@ -5750,9 +5771,8 @@ fn short_prefill_tail_caps_service_price_on_decode_transition() {
         * scale.exp();
     let normalized_share = unscaled_token_price * decode_rate;
     assert!(
-        normalized_share <= s.policy.token_fairness + 1e-6,
-        "lane_values decode transition must not inflate normalized token share: got {normalized_share}, limit {}",
-        s.policy.token_fairness
+        normalized_share <= tail_share + 1e-6,
+        "lane_values decode transition must not inflate normalized token share: got {normalized_share}, limit {tail_share}"
     );
 
     // Committing the first decode step rebases upward in service_participants and clears prefill_rate.
@@ -5766,11 +5786,426 @@ fn short_prefill_tail_caps_service_price_on_decode_transition() {
         - s.policy.output_token_value * (-post_scale).exp())
         * post_scale.exp();
     let post_normalized_share = post_unscaled_price * decode_rate;
+    // After the commit the price also carries the committed step's projected service. Service
+    // over `T` ms raises a normalized price by at most `token_fairness * T / adaptation_ms`, the
+    // unserved growth of `ServicePrice::observe`; an uncapped transition would instead multiply
+    // the share by `decode_rate / tail_rate`.
+    let step_ms = decode_plan.estimated_duration_ns() as f64 / 1e6;
+    let limit = tail_share + s.policy.token_fairness * step_ms / s.policy.adaptation_ms;
     assert!(
-        post_normalized_share <= s.policy.token_fairness + 1e-6,
-        "service_participants decode transition must not inflate normalized token share: got {post_normalized_share}, limit {}",
-        s.policy.token_fairness
+        post_normalized_share <= limit + 1e-6,
+        "service_participants decode transition must not inflate normalized token share: got {post_normalized_share}, limit {limit}"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// prefill token-rate normalizer versus padding dominance
+// ---------------------------------------------------------------------------------------------
+
+/// Scheduler under the throughput policy with one plain prefill graph per capacity in `caps`
+/// (estimated at 6 ms plus 1 ms per 64 tokens of capacity) and speculative widths 1 and 8.
+fn normalizer_engine(caps: &[usize]) -> RequestScheduler {
+    let mut s = RequestScheduler::new(
+        [13; 32],
+        SchedulerLimits {
+            max_active: 4,
+            request_slots: 4,
+            max_sequence_tokens: 65536,
+            prefill_chunk_size: *caps.last().unwrap(),
+            pages: 32768,
+            snapshots: 256,
+        },
+        SchedulerCapabilities {
+            completion_token_capacity: 16,
+            vocabulary: 1 << 16,
+            page_tokens: 64,
+            vision: crate::model::VisionCapabilities::disabled(),
+            draft_pages_per_request: 0,
+            completion_inputs: vec![],
+            async_grammar_graphs: vec![],
+            speculative_allocations: vec![],
+            state_rows_per_request: None,
+            core_parameters: vec![],
+        },
+    )
+    .unwrap();
+    s.prefill_graphs(caps).unwrap();
+    s.enable_speculation(&[1, 8]).unwrap();
+    let mut graphs = super::tests::duration_graphs(4);
+    graphs.retain(|g| g.kind != GraphKind::Prefill);
+    for g in &mut graphs {
+        g.estimated_duration_ns = match g.kind {
+            GraphKind::Speculative => {
+                5_500_000 + g.token_capacity as u64 * 225_000 + (g.batch_capacity as u64 - 1) * 350_000
+            }
+            GraphKind::Decode => 5_500_000,
+            GraphKind::Snapshot => 2 * MS,
+            _ => MS,
+        };
+    }
+    for &capacity in caps {
+        graphs.push(crate::execution::GraphDescriptor {
+            grammar_delivery: false,
+            output_bindings: vec![],
+            tuned_bindings: vec![],
+            confidence_width: 0,
+            name: format!("prefill-{capacity}"),
+            kind: GraphKind::Prefill,
+            sampling_mode: SamplingMode::General,
+            draft_tokens: 0,
+            handle: 100 + capacity,
+            batch_capacity: 1,
+            token_capacity: capacity,
+            packed_token_capacity: 0,
+            prefill_capacity: 0,
+            estimated_duration_ns: 6 * MS + capacity as u64 * MS / 64,
+            input_bindings: vec![],
+        });
+    }
+    s.measured_graph_durations(&graphs).unwrap();
+    s.configure_policy(PolicyConfig::throughput()).unwrap();
+    s
+}
+
+fn normalizer_spec(token: u32, prompt: usize, boundaries: &[usize], output: u32) -> RequestSpec {
+    RequestSpec {
+        prompt: vec![token; prompt],
+        message_boundaries: boundaries.to_vec(),
+        conditioning: vec![],
+        max_new_tokens: output,
+        grammar_constrained: false,
+        prompt_logprobs: false,
+        growable_output: true,
+        preserve_message_anchor: !boundaries.is_empty(),
+    }
+}
+
+/// Plans, commits, and completes one step. A prefill launch takes 6 ms plus 1 ms per 64 tokens
+/// of work, except a 15,000-token launch on the 16384 graph, which takes 236.8 ms (1.5% less).
+/// Every other graph takes its estimate, and every speculative lane accepts all of its drafts.
+fn normalizer_step(s: &mut RequestScheduler) -> ScheduledPlan {
+    let plan = s.plan().expect("a runnable step");
+    let fence = Fence(s.submitted.0 + 1);
+    s.commit(&plan, fence).unwrap();
+    let work: usize = plan.lanes.iter().map(|l| l.tokens).sum();
+    let ns = if plan.kind != GraphKind::Prefill {
+        plan.estimated_duration_ns().max(1)
+    } else if plan.token_capacity == 16384 && work == 15_000 {
+        236_800_000
+    } else {
+        6 * MS + work as u64 * MS / 64
+    };
+    s.advance_to(s.now_ns + ns).unwrap();
+    let mut records = completion_records(s, &plan, fence, 7);
+    if plan.kind == GraphKind::Speculative {
+        for lane in &plan.lanes {
+            if let Some(v) = records[lane.request.slot as usize].vector.as_mut() {
+                v.offered_drafts = (lane.tokens as i64 - 1).max(0);
+            }
+        }
+    }
+    let output = s.complete(fence, &records, gpu_time(ns)).unwrap();
+    for token in output {
+        s.published_output(token.request, fence).unwrap();
+    }
+    finish_idle(s);
+    plan
+}
+
+/// Admits a short prompt while one request decodes 20,000 tokens and steps until the prompt's
+/// first output. Returns the milliseconds from admission to first output and the largest ratio,
+/// over the steps where the prompt waits in prefill, of its `service_rates` token normalizer to
+/// the best token rate among the prefill candidates that survive padding pruning.
+///
+/// With `large_graph`, the catalog also holds a 16384 graph that an earlier 31,384-token prompt
+/// measured at fills 1.0 and 0.916 only. Its duration fit keeps no intercept, so it predicts a
+/// few-token launch in tens of microseconds, while padding dominance never offers it for work
+/// that fits a smaller graph.
+fn short_prompt_behind_decoder(large_graph: bool, prompt: usize, boundaries: &[usize]) -> (f64, f64) {
+    let caps: &[usize] = if large_graph { &[128, 2048, 16384] } else { &[128, 2048] };
+    let mut s = normalizer_engine(caps);
+    if large_graph {
+        let warm = s.admit(normalizer_spec(1, 31_384, &[], 1)).unwrap();
+        for _ in 0..1000 {
+            if s.request(warm).is_err() {
+                break;
+            }
+            normalizer_step(&mut s);
+        }
+        assert!(s.request(warm).is_err(), "the long prompt should finish");
+    }
+    let decoder = s.admit(normalizer_spec(3, 256, &[], 20_000)).unwrap();
+    while s.request(decoder).unwrap().generated_tokens < 200 {
+        normalizer_step(&mut s);
+    }
+    let short = s.admit(normalizer_spec(4, prompt, boundaries, 16)).unwrap();
+    let arrived = s.now_ns;
+    let mut worst_ratio = 0.0f64;
+    loop {
+        let r = s.request(short).unwrap();
+        if r.phase == RequestPhase::Prefill && r.pending == 0 {
+            if let Some(normalizer) = s.service_rates(r).0 {
+                let (values, age, _) = s.lane_values(s.window_remaining().unwrap_or(0));
+                let mut candidates = Vec::new();
+                s.candidates(&mut candidates, &values, age);
+                let kept = s.prune_padding(&mut candidates);
+                let offered = candidates[..kept]
+                    .iter()
+                    .filter(|c| c.kind.is_prefill() && c.mask == 1u64 << short.slot)
+                    .map(|c| {
+                        let first_output = r.consumed_tokens as usize + c.work == r.prompt_tokens;
+                        (c.work as f64 + f64::from(first_output)) / (c.duration_ns as f64 / 1e6)
+                    })
+                    .fold(0.0f64, f64::max);
+                assert!(offered > 0.0, "a priced prefill should have an offered prefill candidate");
+                worst_ratio = worst_ratio.max(normalizer / offered);
+            }
+        }
+        normalizer_step(&mut s);
+        if s.request(short).map_or(true, |r| r.generated_tokens > 0) {
+            break;
+        }
+        assert!(s.request(decoder).is_ok(), "the short prompt got no output before the decoder ended");
+    }
+    ((s.now_ns - arrived) as f64 / 1e6, worst_ratio)
+}
+
+#[test]
+fn prefill_normalizer_does_not_exceed_the_rate_of_an_offered_prefill_graph() {
+    // A 2-token tail after an interior message anchor, a prompt one token past the smallest
+    // graph, and a 143-token tail after an anchor.
+    for (prompt, boundaries) in [(1483, &[700usize, 1481][..]), (129, &[][..]), (343, &[200][..])] {
+        for large_graph in [false, true] {
+            let (_, worst_ratio) = short_prompt_behind_decoder(large_graph, prompt, boundaries);
+            assert!(
+                worst_ratio > 0.0 && worst_ratio <= 1.0 + 1e-9,
+                "prompt {prompt}, boundaries {boundaries:?}, large_graph {large_graph}: the normalizer is {worst_ratio}x the best offered prefill rate"
+            );
+        }
+    }
+}
+
+#[test]
+fn larger_unoffered_prefill_graph_does_not_delay_a_short_prompt_behind_a_decoder() {
+    for (prompt, boundaries) in [(343, &[][..]), (343, &[200usize][..])] {
+        let (without, _) = short_prompt_behind_decoder(false, prompt, boundaries);
+        let (with, _) = short_prompt_behind_decoder(true, prompt, boundaries);
+        assert!(
+            with <= 2.0 * without,
+            "prompt {prompt}, boundaries {boundaries:?}: first output after {with} ms with the 16384 graph registered, {without} ms without it"
+        );
+    }
+}
+
+/// Token-rate normalizer of a prompt whose next chunk is 16 tokens up to a message anchor, with
+/// mixed shapes `(rows, decode width, prompt capacity)` registered. Each shape in `small` is
+/// observed running that chunk in 8 ms. Shapes in `unmeasured` are registered without a duration
+/// and never observed. `large`, when given, has prompt capacity 2048 and is observed only at
+/// fill 1.0 (38 ms, position 0) and fill 0.916 (34.78 ms, position 8192), so its duration fit
+/// predicts the 16-token chunk in 0.3 ms. Also asserts that padding dominance offers the prompt a
+/// mixed candidate and does not offer `large`.
+fn mixed_chunk_normalizer(
+    small: &[(usize, usize, usize)],
+    unmeasured: &[(usize, usize, usize)],
+    large: Option<(usize, usize, usize)>,
+) -> f64 {
+    let shapes: Vec<_> = small
+        .iter()
+        .map(|&(b, w, p)| (b, w, p, 8 * MS))
+        .chain(unmeasured.iter().map(|&(b, w, p)| (b, w, p, 0)))
+        .chain(large.map(|(b, w, p)| (b, w, p, 38 * MS)))
+        .collect();
+    let mut s = mixed_engine(4, true, &shapes);
+    let prompt = s
+        .admit(RequestSpec {
+            prompt: vec![1; 300],
+            message_boundaries: vec![16],
+            conditioning: vec![],
+            max_new_tokens: 16,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: true,
+        })
+        .unwrap();
+    initialize(&mut s, prompt);
+    // Startup estimates are constant per graph; once they expire, observations fit each
+    // shape's duration model.
+    s.advance_to(s.now_ns + s.policy.estimate_ttl_ns + 1).unwrap();
+    let mut observe = |(batch, width, capacity): (usize, usize, usize), start_position: u64, tokens: usize, ns: u64| {
+        let observed = ScheduledStep {
+            draft_tokens: 0,
+            kind: GraphKind::Mixed,
+            batch_capacity: batch,
+            token_capacity: width,
+            packed_token_capacity: 0,
+            mixed: Some(MixedStep { prefill_capacity: capacity, prefill_row: Some(0), speculative: false }),
+            lanes: vec![ScheduledLane { request: prompt, start_position, tokens }],
+            requires_feedback: true,
+        };
+        s.costs.observe(&observed, gpu_time(ns));
+    };
+    for &shape in small {
+        observe(shape, 0, 16, 8 * MS);
+    }
+    if let Some(shape) = large {
+        observe(shape, 0, 2048, 38 * MS);
+        observe(shape, 8192, 1876, 34_780_000);
+    }
+    for &(batch, width, capacity) in unmeasured {
+        assert!(
+            s.costs.mixed_entry(batch, width, capacity).flatten().is_none(),
+            "mixed shape ({batch}, {width}, {capacity}) should have no duration estimate"
+        );
+    }
+    let (values, age, _) = s.lane_values(s.window_remaining().unwrap_or(0));
+    let mut candidates = Vec::new();
+    s.candidates(&mut candidates, &values, age);
+    let kept = s.prune_padding(&mut candidates);
+    let offered: Vec<_> = candidates[..kept]
+        .iter()
+        .filter(|c| c.kind == GraphKind::Mixed && c.prefill_slot == Some(prompt.slot as usize))
+        .map(|c| (c.batch, c.capacity, c.prefill_capacity))
+        .collect();
+    assert!(!offered.is_empty(), "the prompt should have an offered mixed candidate");
+    if let Some(shape) = large {
+        assert!(
+            !offered.contains(&shape),
+            "padding dominance should not offer mixed shape {shape:?}; offered {offered:?}"
+        );
+    }
+    s.service_rates(s.request(prompt).unwrap()).0.unwrap()
+}
+
+/// Asserts that registering and observing `large` leaves the normalizer of the 16-token chunk
+/// unchanged: `small` holds a measured shape that padding dominance prefers to `large`.
+fn assert_mixed_normalizer_ignores(
+    small: &[(usize, usize, usize)],
+    unmeasured: &[(usize, usize, usize)],
+    large: (usize, usize, usize),
+) {
+    let without = mixed_chunk_normalizer(small, unmeasured, None);
+    let with = mixed_chunk_normalizer(small, unmeasured, Some(large));
+    assert!(
+        (with - without).abs() < 1e-9,
+        "mixed shape {large:?} changed the 16-token prefill normalizer from {without} to {with} tok/ms"
+    );
+}
+
+#[test]
+fn mixed_prefill_normalizer_counts_the_smallest_measured_capacity_for_equal_work() {
+    // Equal rows and decode width: the 128-token shape does the same work as the 2048 one.
+    assert_mixed_normalizer_ignores(&[(2, 1, 128)], &[], (2, 1, 2048));
+}
+
+#[test]
+fn mixed_prefill_normalizer_ignores_more_rows_behind_an_unmeasured_shape() {
+    // Padding dominance removes both 4-row shapes for a request the 2-row shape can carry.
+    // The unmeasured 4-row, 128-token shape must not let the 2048 one count.
+    assert_mixed_normalizer_ignores(&[(2, 1, 128)], &[(4, 1, 128)], (4, 1, 2048));
+}
+
+#[test]
+fn mixed_prefill_normalizer_ignores_more_rows_at_equal_width_and_capacity() {
+    assert_mixed_normalizer_ignores(&[(2, 8, 2048)], &[], (4, 8, 2048));
+}
+
+#[test]
+fn mixed_prefill_normalizer_ignores_a_wider_decode_shape_for_a_request_alone() {
+    assert_mixed_normalizer_ignores(&[(2, 1, 128)], &[], (2, 8, 2048));
+}
+
+/// Token-rate normalizer of a 300-token prompt with a message anchor at `anchor`, and the mixed
+/// shapes padding dominance offers it. Each entry of `observed` registers a mixed shape
+/// `(rows, decode width, prompt capacity)` and observes it once, running the given number of
+/// prompt tokens from position 0 in the given time.
+fn mixed_normalizer_and_offers(
+    anchor: usize,
+    observed: &[((usize, usize, usize), usize, u64)],
+) -> (f64, Vec<(usize, usize, usize)>) {
+    let shapes: Vec<_> = observed.iter().map(|&((b, w, p), _, ns)| (b, w, p, ns)).collect();
+    let mut s = mixed_engine(4, true, &shapes);
+    let prompt = s
+        .admit(RequestSpec {
+            prompt: vec![1; 300],
+            message_boundaries: vec![anchor],
+            conditioning: vec![],
+            max_new_tokens: 16,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: true,
+        })
+        .unwrap();
+    initialize(&mut s, prompt);
+    s.advance_to(s.now_ns + s.policy.estimate_ttl_ns + 1).unwrap();
+    for &((batch, width, capacity), tokens, ns) in observed {
+        let step = ScheduledStep {
+            draft_tokens: 0,
+            kind: GraphKind::Mixed,
+            batch_capacity: batch,
+            token_capacity: width,
+            packed_token_capacity: 0,
+            mixed: Some(MixedStep { prefill_capacity: capacity, prefill_row: Some(0), speculative: false }),
+            lanes: vec![ScheduledLane { request: prompt, start_position: 0, tokens }],
+            requires_feedback: true,
+        };
+        s.costs.observe(&step, gpu_time(ns));
+    }
+    let (values, age, _) = s.lane_values(s.window_remaining().unwrap_or(0));
+    let mut candidates = Vec::new();
+    s.candidates(&mut candidates, &values, age);
+    let kept = s.prune_padding(&mut candidates);
+    let offered = candidates[..kept]
+        .iter()
+        .filter(|c| c.kind == GraphKind::Mixed && c.prefill_slot == Some(prompt.slot as usize))
+        .map(|c| (c.batch, c.capacity, c.prefill_capacity))
+        .collect();
+    (s.service_rates(s.request(prompt).unwrap()).0.unwrap(), offered)
+}
+
+/// Asserts that padding dominance offers the prompt both mixed shapes and that the normalizer is
+/// the rate of `fast`, which sorts after `slow` in the order the normalizer reads shapes and is
+/// the faster of the two.
+fn assert_mixed_normalizer_counts_both(
+    anchor: usize,
+    slow: ((usize, usize, usize), usize, u64),
+    fast: ((usize, usize, usize), usize, u64),
+) {
+    let (slow_alone, _) = mixed_normalizer_and_offers(anchor, &[slow]);
+    let (fast_alone, _) = mixed_normalizer_and_offers(anchor, &[fast]);
+    let (both, offered) = mixed_normalizer_and_offers(anchor, &[slow, fast]);
+    assert!(
+        offered.contains(&slow.0) && offered.contains(&fast.0),
+        "padding dominance should offer {:?} and {:?}; offered {offered:?}",
+        slow.0,
+        fast.0
+    );
+    let expected = fast.1 as f64 / (fast.2 as f64 / 1e6);
+    assert!(
+        (fast_alone - expected).abs() < 1e-9 && slow_alone < fast_alone,
+        "shape {:?} alone should set the normalizer to {expected} tok/ms above {slow_alone}: got {fast_alone}",
+        fast.0
+    );
+    assert!(
+        (both - fast_alone).abs() < 1e-9,
+        "with {:?} also counted the normalizer should stay {fast_alone} tok/ms: got {both}",
+        slow.0
+    );
+}
+
+#[test]
+fn mixed_prefill_normalizer_counts_shapes_neither_of_which_dominates() {
+    // Two rows with decode width 8 against four rows with decode width 1: neither has at most
+    // the other's rows and decode width, so the planner offers both for the 16-token chunk.
+    assert_mixed_normalizer_counts_both(16, ((2, 8, 128), 16, 8 * MS), ((4, 1, 2048), 16, MS));
+}
+
+#[test]
+fn mixed_prefill_normalizer_counts_a_larger_capacity_that_does_more_work() {
+    // Equal rows and decode width, but the 128-token shape carries 128 tokens toward the
+    // anchor at 200 and the 2048-token shape carries all 200.
+    assert_mixed_normalizer_counts_both(200, ((2, 1, 128), 128, 8 * MS), ((2, 1, 2048), 200, 2 * MS));
 }
 
 #[test]

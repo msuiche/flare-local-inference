@@ -344,6 +344,12 @@ impl RequestScheduler {
             } else {
                 self.prefill_requires_terminal_completion_from(request, start, cut)
             };
+            // Padding dominance offers the planner only the smallest capacity for a given
+            // kind and prefill work, so only the smallest measured capacity may set the
+            // normalizer. A larger graph can predict a much shorter time for the same small
+            // fill than the graph the planner runs. The catalog is ascending and work does not
+            // decrease with capacity, so the last counted work per kind identifies repeats.
+            let mut counted_work = [0usize; 3];
             for &capacity in catalog {
                 let work = self.prefill_work_from(request, start, capacity, cut);
                 if work == 0 {
@@ -354,11 +360,21 @@ impl RequestScheduler {
                 if terminal_only && kind == GraphKind::Prefill {
                     continue;
                 }
+                let counted = &mut counted_work[match kind {
+                    GraphKind::Prefill => 0,
+                    GraphKind::TerminalPrefill => 1,
+                    GraphKind::ScoredPrefill => 2,
+                    _ => unreachable!("resolve_prefill_kind_from returns a prefill kind"),
+                }];
+                if *counted == work {
+                    continue;
+                }
                 if let Some(ns) = self
                     .costs
                     .prefill_duration(kind, capacity, work, request.consumed_tokens)
                     .filter(|n| *n > 0)
                 {
+                    *counted = work;
                     let per_ms = 1e6 / ns as f64;
                     token_rate = token_rate.max((work as f64 + f64::from(first_output)) * per_ms);
                 }
@@ -397,38 +413,62 @@ impl RequestScheduler {
             }
         }
         if !policy::terminal_cleanup(request) {
-            let mut mixed_curve: Option<(u64, Vec<f64>)> = None;
-            for &(batch, width, capacity) in &self.mixed_catalog {
-                let Some(predictor) = self
-                    .costs
-                    .mixed_entry(batch, width, capacity)
-                    .flatten()
-                else {
-                    continue;
-                };
-                if prefill
+            if prefill {
+                let start = request.consumed_tokens as usize;
+                if !self.mixed_prefill_catalog.is_empty()
                     && !request.prompt_logprobs
                     && !request.deferred_prefill
-                    && !self.prefill_requires_terminal_completion_from(
-                        request,
-                        request.consumed_tokens as usize,
-                        cut,
-                    )
+                    && !self.prefill_requires_terminal_completion_from(request, start, cut)
                 {
-                    let start = request.consumed_tokens as usize;
-                    let work = self.prefill_work_from(request, start, capacity, cut);
-                    if work > 0 {
+                    // Mixed shapes follow the same rule. For a request alone, padding dominance
+                    // removes a shape when another with no more rows, no wider decode, and no
+                    // larger prompt capacity does the same prefill work, so a shape counts only if
+                    // no such measured shape was counted. `mixed_prefill_catalog` ascends in prompt
+                    // capacity, then rows, then decode width: shapes with equal work are adjacent
+                    // and each follows every shape that can dominate it. `narrowest[rows]` is the
+                    // narrowest decode width counted with that many rows for the current work.
+                    let mut narrowest = [usize::MAX; REQUEST_LANES + 1];
+                    let mut counted_work = 0;
+                    for &(capacity, batch, width) in &self.mixed_prefill_catalog {
+                        let work = self.prefill_work_from(request, start, capacity, cut);
+                        if work == 0 {
+                            continue;
+                        }
+                        if work != counted_work {
+                            counted_work = work;
+                            narrowest = [usize::MAX; REQUEST_LANES + 1];
+                        }
+                        if narrowest[..=batch].iter().any(|&counted| counted <= width) {
+                            continue;
+                        }
+                        let Some(predictor) = self
+                            .costs
+                            .mixed_entry(batch, width, capacity)
+                            .flatten()
+                        else {
+                            continue;
+                        };
                         let ns = predictor.predict(work, request.consumed_tokens);
                         if ns > 0 {
+                            narrowest[batch] = width;
                             let per_ms = 1e6 / ns as f64;
                             let first = request.prefill_emits_token(start + work);
                             token_rate = token_rate.max((work as f64 + f64::from(first)) * per_ms);
                         }
                     }
-                } else if !prefill
-                    && request.generated_tokens > 0
-                    && request.generated_tokens < request.max_new_tokens
-                {
+                }
+            } else if request.generated_tokens > 0
+                && request.generated_tokens < request.max_new_tokens
+            {
+                let mut mixed_curve: Option<(u64, Vec<f64>)> = None;
+                for &(batch, width, capacity) in &self.mixed_catalog {
+                    let Some(predictor) = self
+                        .costs
+                        .mixed_entry(batch, width, capacity)
+                        .flatten()
+                    else {
+                        continue;
+                    };
                     let ns = predictor.predict(0, 0);
                     let tokens = self.speculative_tokens(request, width);
                     if tokens > 0 && ns > 0 {

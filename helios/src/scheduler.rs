@@ -911,6 +911,9 @@ pub struct RequestScheduler {
     scored_prefill_catalog: Vec<usize>,
     packed_prefill_catalog: Vec<(GraphKind, usize, usize, usize)>,
     mixed_catalog: Vec<(usize, usize, usize)>,
+    /// `mixed_catalog` as (prompt capacity, physical rows, decode width), ascending. Prefill
+    /// normalizers read it in this order to apply padding dominance across shapes.
+    mixed_prefill_catalog: Vec<(usize, usize, usize)>,
     forecasts: rounds::Forecasts,
     costs: cost::ActionCosts,
     snapshot_discovery: Option<RequestHandle>,
@@ -1030,6 +1033,7 @@ impl RequestScheduler {
             scored_prefill_catalog: Vec::new(),
             packed_prefill_catalog: Vec::new(),
             mixed_catalog: Vec::new(),
+            mixed_prefill_catalog: Vec::new(),
             forecasts,
             costs: cost::ActionCosts::default(),
             snapshot_discovery: None,
@@ -1388,6 +1392,9 @@ impl RequestScheduler {
             catalog.retain(|&(batch, width, _)| width == fixed
                 || !shapes.iter().any(|&(b, w, _)| b == batch && w == fixed));
         }
+        self.mixed_prefill_catalog =
+            catalog.iter().map(|&(batch, width, prefill)| (prefill, batch, width)).collect();
+        self.mixed_prefill_catalog.sort_unstable();
         self.mixed_catalog = catalog;
         Ok(())
     }

@@ -923,6 +923,7 @@ impl RequestScheduler {
             scored_prefill_catalog: Vec::new(),
             packed_prefill_catalog: Vec::new(),
             mixed_catalog: Vec::new(),
+            mixed_prefill_catalog: Vec::new(),
             forecasts: rounds::Forecasts::new(1),
             costs: cost::ActionCosts::default(),
             snapshot_discovery: None,
