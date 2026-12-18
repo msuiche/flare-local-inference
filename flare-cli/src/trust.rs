@@ -185,6 +185,76 @@ fn load_with(
     flare_helios::runtime_core::RankCapability,
     Option<flare_helios::runtime_core::policy::GpuTopology>,
 )> {
+    let (review, acceptance, rank0_capability, probed_topology) = review_with(
+        root,
+        args,
+        progress,
+        origin,
+        deployment_id,
+        probe_capabilities,
+        interactive,
+        persist_trust,
+    )?;
+    let first_use = !review.disclosure.remembered;
+    let (authorized, publisher) = if persist_trust {
+        review.accept(
+            &acceptance,
+            args.verify_weights,
+            verify_payloads,
+            Some(progress),
+        )?
+    } else {
+        review.authorize_without_persisting(
+            &acceptance,
+            args.verify_weights,
+            verify_payloads,
+            Some(progress),
+        )?
+    };
+    if persist_trust && first_use {
+        eprintln!("Signing key accepted for {}.\n", acceptance.namespace);
+    }
+    Ok((authorized, publisher, rank0_capability, probed_topology))
+}
+
+#[cfg(unix)]
+pub fn preload_deployment(
+    root: &Path,
+    args: &crate::cli::Run,
+    progress: &mut flare_helios::startup::StartupProgress,
+    deployment_id: &str,
+) -> Result<(AuthorizedCore, flare::trust::PendingAcceptance)> {
+    let (review, acceptance, _, _) = review_with(
+        root,
+        args,
+        progress,
+        None,
+        Some(deployment_id),
+        false,
+        false,
+        false,
+    )?;
+    let (authorized, _, pending) =
+        review.accept_deferred(&acceptance, args.verify_weights, true, Some(progress))?;
+    Ok((authorized, pending))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn review_with(
+    root: &Path,
+    args: &crate::cli::Run,
+    progress: &mut flare_helios::startup::StartupProgress,
+    origin: Option<&str>,
+    deployment_id: Option<&str>,
+    probe_capabilities: bool,
+    interactive: bool,
+    persist_trust: bool,
+) -> Result<(
+    flare::trust::Review,
+    Acceptance,
+    flare_helios::runtime_core::RankCapability,
+    Option<flare_helios::runtime_core::policy::GpuTopology>,
+)> {
     if args.hub.tensor_parallel.len() > 1 {
         return Err("select one tensor-parallel size for a run".into());
     }
@@ -284,31 +354,13 @@ fn load_with(
         }
         response
     };
-    let first_use = !disclosure.remembered;
     let acceptance = Acceptance {
         fingerprint: disclosure.fingerprint.clone(),
         namespace: accepted,
     };
-    let (authorized, publisher) = if persist_trust {
-        review.accept(
-            &acceptance,
-            args.verify_weights,
-            verify_payloads,
-            Some(progress),
-        )?
-    } else {
-        review.authorize_without_persisting(
-            &acceptance,
-            args.verify_weights,
-            verify_payloads,
-            Some(progress),
-        )?
-    };
-    if persist_trust && first_use {
-        eprintln!("Signing key accepted for {}.\n", acceptance.namespace);
-    }
-    Ok((authorized, publisher, rank0_capability, probed_topology))
+    Ok((review, acceptance, rank0_capability, probed_topology))
 }
+
 pub fn revoke(fingerprint: &str, path: Option<&Path>) -> Result<()> {
     flare::trust::revoke(fingerprint, path)?;
     eprintln!("Removed trust for signer {fingerprint}.");

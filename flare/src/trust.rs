@@ -638,6 +638,21 @@ impl Review {
         verify_payloads: bool,
         progress: Option<&flare_helios::startup::StartupProgress>,
     ) -> Result<(AuthorizedCore, Publisher)> {
+        let (authorized, publisher, pending) =
+            self.accept_deferred(acceptance, verify_weights, verify_payloads, progress)?;
+        pending.persist()?;
+        Ok((authorized, publisher))
+    }
+
+    /// Verify the same consent and payloads as `accept`, deferring only the store update.
+    /// Drop the pending acceptance if the rest of the deployment fails validation.
+    pub fn accept_deferred(
+        self,
+        acceptance: &Acceptance,
+        verify_weights: bool,
+        verify_payloads: bool,
+        progress: Option<&flare_helios::startup::StartupProgress>,
+    ) -> Result<(AuthorizedCore, Publisher, PendingAcceptance)> {
         let identity_label = match self.resolved.identity {
             Identity::Verified => "huggingface.co",
             _ => "profile",
@@ -662,8 +677,26 @@ impl Review {
                 && previous.name == entry.name
                 && previous.identity == entry.identity
         });
-        if !current {
-            modify(&store_path, |store| {
+        let pending = PendingAcceptance {
+            store_path,
+            entry: (!current).then_some(entry),
+        };
+        Ok((authorized, publisher, pending))
+    }
+}
+
+/// A verified publisher acceptance bound to its original trust store.
+#[must_use]
+pub struct PendingAcceptance {
+    store_path: PathBuf,
+    entry: Option<Entry>,
+}
+
+impl PendingAcceptance {
+    /// Record the verified acceptance if the store needs an update.
+    pub fn persist(self) -> Result<()> {
+        if let Some(entry) = self.entry {
+            modify(&self.store_path, |store| {
                 store.trusted.retain(|previous| {
                     !(previous.fingerprint == entry.fingerprint
                         && previous.namespace == entry.namespace)
@@ -672,7 +705,7 @@ impl Review {
                 Ok(())
             })?;
         }
-        Ok((authorized, publisher))
+        Ok(())
     }
 }
 
