@@ -114,6 +114,8 @@ struct Usage {
     generated: u32,
     cached: u64,
     reasoning: u32,
+    /// The runtime ended the choice's generation as cancelled.
+    cancelled: bool,
 }
 #[derive(Clone, Copy, Default)]
 pub(crate) struct PromptUsage {
@@ -674,6 +676,7 @@ impl Encoder {
                 }
                 if !self.parallel_tool_calls && self.outputs[index].has_tools() {
                     self.tool_limit_reached[index] = true;
+                    self.usage[index].cancelled = true;
                     break;
                 }
                 if let ToolChoice::Named(selected) = &self.tool_choice {
@@ -773,6 +776,7 @@ impl Encoder {
     ) -> Result<Vec<Frame>> {
         let execution_error = cause == Termination::ExecutionError;
         let tool_limit = self.tool_limit_reached[index];
+        let cancelled = cause == Termination::Cancelled || self.usage[index].cancelled;
         let cause = if tool_limit { Termination::Cancelled } else { cause };
         if execution_error || (!tool_limit && cause == Termination::Cancelled) {
             self.suppress_timings = true;
@@ -828,6 +832,7 @@ impl Encoder {
             generated,
             cached,
             reasoning: self.usage[index].reasoning,
+            cancelled,
         };
         self.stop = stop;
         if matches!(self.protocol, Protocol::Chat | Protocol::Completions) {
@@ -931,6 +936,14 @@ impl Encoder {
         Some(value)
     }
 
+    /// Generated-token count of each finished choice in response order, `None`
+    /// for a choice whose generation the runtime ended as cancelled.
+    pub fn choice_generated_tokens(&self) -> Vec<Option<u32>> {
+        self.usage
+            .iter()
+            .map(|usage| (!usage.cancelled).then_some(usage.generated))
+            .collect()
+    }
     pub fn usage_value(&self) -> Value {
         let prompt_tokens: usize = self.prompts.iter().map(|p| p.tokens).sum();
         let image_tokens: usize = self.prompts.iter().map(|p| p.image_tokens).sum();

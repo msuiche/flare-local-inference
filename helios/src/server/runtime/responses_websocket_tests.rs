@@ -387,6 +387,18 @@ async fn websocket_responses_multi_turn_tool_loop_local_cache_warmup_parity_and_
         receiver.try_recv().is_err(),
         "generate=false must not submit to GPU worker"
     );
+    let warmup_metrics = state.runtime.metrics().render();
+    for expected in [
+        "\nflare_request_e2e_seconds_count 0\n",
+        "\nflare_request_choices_count 0\n",
+        "\nflare_request_max_choice_generated_tokens_count 0\n",
+        "\nflare_time_to_first_response_seconds_count 0\n",
+    ] {
+        assert!(
+            warmup_metrics.contains(expected),
+            "warmup must not enter delivery histograms: missing {expected}"
+        );
+    }
 
     let captured_prompts = Arc::new(Mutex::new(Vec::<Vec<u32>>::new()));
     let worker_prompts = captured_prompts.clone();
@@ -457,6 +469,18 @@ async fn websocket_responses_multi_turn_tool_loop_local_cache_warmup_parity_and_
     let output1 = turn1_resp["output"].as_array().unwrap();
     assert_eq!(output1.len(), 2);
     let call_id = output1[1]["call_id"].as_str().unwrap().to_owned();
+    let turn1_metrics = state.runtime.metrics().render();
+    for expected in [
+        "\nflare_request_e2e_seconds_count 1\n",
+        "\nflare_request_choices_count 1\n",
+        "\nflare_request_max_choice_generated_tokens_count 1\n",
+        "\nflare_time_to_first_response_seconds_count 1\n",
+    ] {
+        assert!(
+            turn1_metrics.contains(expected),
+            "WebSocket turn must record delivery histograms: missing {expected}"
+        );
+    }
 
     // Socket 2 cannot reference socket 1's connection-local state.
     ws2.send(WsMessage::Text(

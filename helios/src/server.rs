@@ -1979,6 +1979,10 @@ fn try_admit_generation(state: &HttpState) -> AdmitOutcome {
             }
         }
         Err((IngressRejection::Full, _)) => {
+            state
+                .runtime
+                .metrics()
+                .admission_rejected(metrics::AdmissionLimit::HttpSlots);
             let mut message = format!(
                 "native HTTP admission is full: {} requests are active or queued",
                 state.ingress_capacity

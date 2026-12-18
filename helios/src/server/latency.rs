@@ -31,7 +31,9 @@ struct Samples {
     dropped_at: Option<Instant>,
 }
 #[derive(Default)]
-pub(super) struct FirstResponseSamples(Mutex<Samples>);
+pub(super) struct FirstResponseSamples {
+    window: Mutex<Samples>,
+}
 impl Samples {
     fn expire(&mut self, now: Instant) {
         while self
@@ -58,16 +60,23 @@ impl Samples {
     }
 }
 impl FirstResponseSamples {
-    pub(super) fn observe(self: &Arc<Self>, started: Instant) -> FirstResponse {
+    /// Starts one response's observation, which records into this window and the
+    /// all-time `flare_time_to_first_response_seconds` histogram of `metrics`.
+    pub(super) fn observe(
+        self: &Arc<Self>,
+        started: Instant,
+        metrics: Arc<super::metrics::Metrics>,
+    ) -> FirstResponse {
         FirstResponse {
             samples: self.clone(),
+            metrics,
             started,
             recorded: false,
         }
     }
     pub(super) fn snapshot(&self) -> FirstResponseSnapshot {
         let (mut seconds, truncated) = {
-            let mut samples = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let mut samples = self.window.lock().unwrap_or_else(|e| e.into_inner());
             samples.expire(Instant::now());
             (
                 samples
@@ -98,14 +107,18 @@ impl FirstResponseSamples {
 }
 pub(super) struct FirstResponse {
     samples: Arc<FirstResponseSamples>,
+    metrics: Arc<super::metrics::Metrics>,
     started: Instant,
     recorded: bool,
 }
 impl FirstResponse {
     pub(super) fn output(&mut self) {
         if !self.recorded {
-            let mut samples = self.samples.0.lock().unwrap_or_else(|e| e.into_inner());
-            samples.record(self.started, Instant::now());
+            let now = Instant::now();
+            let mut samples = self.samples.window.lock().unwrap_or_else(|e| e.into_inner());
+            samples.record(self.started, now);
+            self.metrics
+                .first_response(now.saturating_duration_since(self.started).as_nanos() as u64);
             self.recorded = true;
         }
     }
@@ -176,13 +189,13 @@ mod tests {
         assert_eq!(empty.samples, 0);
         let now = Instant::now();
         {
-            let mut values = samples.0.lock().unwrap();
+            let mut values = samples.window.lock().unwrap();
             for seconds in [4, 1, 2, 3] {
                 values.values.push_back((now, Duration::from_secs(seconds)));
             }
         }
         assert_eq!(samples.snapshot().median_seconds, Some(2.5));
-        samples.0.lock().unwrap().expire(now + WINDOW);
+        samples.window.lock().unwrap().expire(now + WINDOW);
         assert_eq!(samples.snapshot().median_seconds, None);
     }
 
@@ -191,7 +204,7 @@ mod tests {
         let samples = FirstResponseSamples::default();
         let now = Instant::now();
         {
-            let mut values = samples.0.lock().unwrap();
+            let mut values = samples.window.lock().unwrap();
             for _ in 0..=CAPACITY {
                 values.record(now, now);
             }
@@ -200,7 +213,7 @@ mod tests {
         assert_eq!(snapshot.samples, CAPACITY as u64);
         assert_eq!(snapshot.window_seconds, 60);
         assert!(snapshot.truncated);
-        samples.0.lock().unwrap().expire(now + WINDOW);
+        samples.window.lock().unwrap().expire(now + WINDOW);
         let expired = samples.snapshot();
         assert_eq!(expired.samples, 0);
         assert!(!expired.truncated);
@@ -209,13 +222,17 @@ mod tests {
     #[test]
     fn first_response_records_once_and_excludes_unoffered_output() {
         let samples = Arc::new(FirstResponseSamples::default());
-        drop(samples.observe(Instant::now()));
+        let metrics = Arc::new(super::super::metrics::Metrics::default());
+        drop(samples.observe(Instant::now(), metrics.clone()));
         assert_eq!(samples.snapshot().samples, 0);
-        let mut response = samples.observe(Instant::now());
+        let mut response = samples.observe(Instant::now(), metrics.clone());
         response.output();
         response.output();
         assert_eq!(samples.snapshot().samples, 1);
         assert!(samples.snapshot().median_seconds.is_some());
+        assert!(metrics
+            .render()
+            .contains("\nflare_time_to_first_response_seconds_count 1\n"));
     }
 
     #[test]

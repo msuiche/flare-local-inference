@@ -797,6 +797,10 @@ pub(super) async fn generate(
         {
             Ok(permits) => Some(permits),
             Err(_) => {
+                state
+                    .runtime
+                    .metrics()
+                    .admission_rejected(super::metrics::AdmissionLimit::HttpSlots);
                 return with_request_id(
                     http::error(
                         Protocol::Chat,
@@ -1648,6 +1652,10 @@ pub(super) async fn edit(
         {
             Ok(permits) => Some(permits),
             Err(_) => {
+                state
+                    .runtime
+                    .metrics()
+                    .admission_rejected(super::metrics::AdmissionLimit::HttpSlots);
                 return with_request_id(
                     http::error(
                         Protocol::Chat,
@@ -2238,6 +2246,18 @@ mod tests {
         Arc<DiffusionRuntime>,
         Arc<Mutex<Vec<RecordedSubmission>>>,
     ) {
+        diffusion_http_app_with_ingress(core_params, 8).await
+    }
+
+    async fn diffusion_http_app_with_ingress(
+        core_params: Vec<CoreParameter>,
+        ingress_permits: usize,
+    ) -> (
+        SocketAddr,
+        tokio::task::JoinHandle<()>,
+        Arc<DiffusionRuntime>,
+        Arc<Mutex<Vec<RecordedSubmission>>>,
+    ) {
         let (manifest, config) = test_diffusion_manifest_and_config(core_params);
         let recorded = Arc::new(Mutex::new(Vec::new()));
         let recorded_exec = recorded.clone();
@@ -2269,7 +2289,7 @@ mod tests {
             frontend,
             images: None,
             frontend_slots: Arc::new(Semaphore::new(2)),
-            ingress_slots: Arc::new(Semaphore::new(8)),
+            ingress_slots: Arc::new(Semaphore::new(ingress_permits)),
             max_body_bytes: 1024 * 1024,
             frontend_capacity: 2,
             ingress_capacity: 8,
@@ -2591,6 +2611,32 @@ mod tests {
         let info = reader.next_frame(&mut decoded).unwrap();
         assert_eq!(&decoded[..info.buffer_size()], pattern_rgb(16, 16, 99).as_slice());
 
+        serving.abort();
+        runtime.close();
+    }
+
+    #[tokio::test]
+    async fn batched_generation_extra_slot_rejection_counts_http_slots() {
+        let (addr, serving, runtime, _) = diffusion_http_app_with_ingress(Vec::new(), 2).await;
+        let (status, _, bytes) = send_json(
+            addr,
+            "POST",
+            "/v1/images/generations",
+            Some(json!({
+                "prompt": "cat",
+                "size": "16x16",
+                "n": 3,
+                "num_inference_steps": 1
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["message"], "native generation admission is full");
+        let text = runtime.metrics().render();
+        assert!(text.contains(
+            "\nflare_admission_rejections_total{reason=\"http_slots\"} 1\n"
+        ));
         serving.abort();
         runtime.close();
     }

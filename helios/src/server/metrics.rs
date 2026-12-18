@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+//! Serving metrics and their Prometheus text exposition. Every histogram observed
+//! in this process is a [`Histogram`] over a [`Buckets`] preset, which renders
+//! `# HELP`, cumulative buckets, `_sum`, then `_count` (the store-owned
+//! `flare_host_cache_retirement_seconds` histogram mirrors cumulative counts
+//! from `flare_selene` directly in the same format).
+
 use std::{
     fmt::Write,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
@@ -88,13 +94,18 @@ impl From<crate::output::Termination> for FinishReason {
     }
 }
 
-/// Stays with the continuation across failed admission attempts, including
-/// temporary removal from the queue to check available resources.
-pub(super) struct SwappedRequest<'a>(&'a AtomicU64);
+/// RAII guard for a live queue-depth gauge (`flare_parked_requests`, with
+/// `flare_swapped_requests` as its packed KV-page preemption subset), kept with
+/// the continuation across failed admission attempts and decremented
+/// automatically on readmission, cancellation, or drop.
+pub(super) struct GaugeGuard<'a> {
+    counter: &'a AtomicU64,
+    delta: u64,
+}
 
-impl Drop for SwappedRequest<'_> {
+impl Drop for GaugeGuard<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.counter.fetch_sub(self.delta, Ordering::Relaxed);
     }
 }
 
@@ -134,7 +145,7 @@ pub struct Snapshot {
     pub draft_rounds: u64,
     /// Physical model slots with a live request.
     pub active: u64,
-    /// Requests waiting inside the model scheduler, excluding its ingress channel.
+    /// Requests waiting inside the model scheduler for their first admission, excluding its ingress channel.
     pub pending: u64,
     /// Served HTTP and Decisions requests whose generation and output validation completed successfully, plus direct `ModelRuntime::generate*` requests whose model generation completed successfully.
     pub completed: u64,
@@ -254,17 +265,232 @@ impl Format {
     }
 }
 
-const HOST_TIME_BUCKETS: [u64; 8] = [
-    100_000,
-    1_000_000,
-    10_000_000,
-    100_000_000,
-    1_000_000_000,
-    10_000_000_000,
-    100_000_000_000,
-    u64::MAX,
-];
-const HOST_TOKEN_BUCKETS: [u64; 8] = [64, 256, 1024, 4096, 16384, 65536, 262144, u64::MAX];
+const US: u64 = 1_000;
+const MS: u64 = 1_000_000;
+const S: u64 = 1_000_000_000;
+
+/// Upper bucket bounds of a Prometheus histogram on the integer grid of its
+/// observations, ending at `u64::MAX`, which renders as `+Inf`. `per_unit`
+/// observations make one exposed unit: nanoseconds per second, or 1 when the
+/// exposed unit is the observed one.
+struct Buckets<const N: usize> {
+    bounds: [u64; N],
+    per_unit: u64,
+}
+
+impl<const N: usize> Buckets<N> {
+    fn index(&self, value: u64) -> usize {
+        self.bounds
+            .iter()
+            .position(|bound| value <= *bound)
+            .unwrap_or(N - 1)
+    }
+
+    fn write_exposed(&self, text: &mut String, value: u64) {
+        if self.per_unit == 1 {
+            let _ = write!(text, "{value}");
+        } else {
+            let _ = write!(text, "{}", value as f64 / self.per_unit as f64);
+        }
+    }
+}
+
+const REQUEST_SECONDS: Buckets<21> = Buckets {
+    bounds: [
+        MS, 5 * MS, 10 * MS, 25 * MS, 50 * MS, 100 * MS, 250 * MS, 500 * MS, S, 2500 * MS,
+        5 * S, 10 * S, 20 * S, 40 * S, 80 * S, 160 * S, 320 * S, 640 * S, 1280 * S, 2560 * S,
+        u64::MAX,
+    ],
+    per_unit: S,
+};
+
+const TOKEN_SECONDS: Buckets<19> = Buckets {
+    bounds: [
+        MS, 2500 * US, 5 * MS, 7500 * US, 10 * MS, 15 * MS, 20 * MS, 30 * MS, 40 * MS, 50 * MS,
+        75 * MS, 100 * MS, 150 * MS, 200 * MS, 300 * MS, 500 * MS, S, 2500 * MS, u64::MAX,
+    ],
+    per_unit: S,
+};
+
+const TOKEN_COUNTS: Buckets<21> = Buckets {
+    bounds: [
+        1, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072,
+        262144, 524288, 1048576, 2097152, u64::MAX,
+    ],
+    per_unit: 1,
+};
+
+/// vLLM's preemption-count bounds with a leading zero bound, so never-preempted
+/// requests stay separate from requests preempted once.
+const PREEMPTION_COUNTS: Buckets<9> = Buckets {
+    bounds: [0, 1, 2, 3, 4, 5, 10, 20, u64::MAX],
+    per_unit: 1,
+};
+
+/// vLLM's bounds for the `n` request parameter.
+const CHOICE_COUNTS: Buckets<6> = Buckets {
+    bounds: [1, 2, 5, 10, 20, u64::MAX],
+    per_unit: 1,
+};
+
+/// Host prefix-store cost estimates, exposed in nanoseconds.
+const HOST_NANOSECONDS: Buckets<8> = Buckets {
+    bounds: [100 * US, MS, 10 * MS, 100 * MS, S, 10 * S, 100 * S, u64::MAX],
+    per_unit: 1,
+};
+
+const HOST_TOKEN_COUNTS: Buckets<8> = Buckets {
+    bounds: [64, 256, 1024, 4096, 16384, 65536, 262144, u64::MAX],
+    per_unit: 1,
+};
+
+/// Fixed-bucket Prometheus histogram: per-bucket observations and the sum of the
+/// observed values, both in observation units.
+struct Histogram<const N: usize> {
+    counts: [AtomicU64; N],
+    sum: AtomicU64,
+}
+
+impl<const N: usize> Default for Histogram<N> {
+    fn default() -> Self {
+        Self {
+            counts: std::array::from_fn(|_| AtomicU64::new(0)),
+            sum: AtomicU64::new(0),
+        }
+    }
+}
+
+impl<const N: usize> Histogram<N> {
+    fn observe(&self, buckets: &Buckets<N>, value: u64) {
+        let index = buckets.index(value);
+        self.counts[index].fetch_add(1, Ordering::Relaxed);
+        self.sum.fetch_add(value, Ordering::Relaxed);
+    }
+
+    /// Adds a plain store of bucket counts and their sum, which shares this
+    /// histogram's buckets.
+    fn absorb(&self, counts: &[u32; N], sum: u64) {
+        for (count, added) in self.counts.iter().zip(counts) {
+            if *added != 0 {
+                count.fetch_add(u64::from(*added), Ordering::Relaxed);
+            }
+        }
+        self.sum.fetch_add(sum, Ordering::Relaxed);
+    }
+
+    fn render(&self, text: &mut String, name: &str, help: &str, buckets: &Buckets<N>) {
+        let _ = writeln!(
+            text,
+            "# HELP flare_{name} {help}\n# TYPE flare_{name} histogram"
+        );
+        let mut cumulative = 0;
+        for (count, &bound) in self.counts.iter().zip(&buckets.bounds) {
+            cumulative += count.load(Ordering::Relaxed);
+            let _ = write!(text, "flare_{name}_bucket{{le=\"");
+            if bound == u64::MAX {
+                text.push_str("+Inf");
+            } else {
+                buckets.write_exposed(text, bound);
+            }
+            let _ = writeln!(text, "\"}} {cumulative}");
+        }
+        let _ = write!(text, "flare_{name}_sum ");
+        buckets.write_exposed(text, self.sum.load(Ordering::Relaxed));
+        let _ = writeln!(text, "\nflare_{name}_count {cumulative}");
+    }
+}
+
+/// Request lifecycle instants on the `observation::monotonic_ns` clock, kept across preemption.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct RequestTimes {
+    pub first_scheduled_ns: Option<u64>,
+    pub first_token_ns: Option<u64>,
+    pub last_token_ns: u64,
+}
+
+/// Inter-token intervals accumulated for one request, in bucket counts and the
+/// summed interval in nanoseconds. The worker thread owns the record until the
+/// request completes, so this store uses no atomics; [`Metrics::request_completed`]
+/// merges it into `inter_token_latency` through the same buckets.
+#[derive(Default)]
+struct InterTokenIntervals {
+    counts: [u32; 19],
+    sum: u64,
+}
+
+impl InterTokenIntervals {
+    fn observe(&mut self, value: u64) {
+        let index = TOKEN_SECONDS.index(value);
+        self.counts[index] += 1;
+        self.sum += value;
+    }
+}
+
+/// Values a request accumulates for the completion histograms. The record moves
+/// with the request through preemption and readmission and is observed once, by
+/// [`Metrics::request_completed`], only if the request completes successfully.
+#[derive(Default)]
+pub(super) struct RequestRecord {
+    pub times: RequestTimes,
+    /// Output token limit at first admission, including tokens allowed after a
+    /// reasoning budget.
+    pub max_tokens: u32,
+    /// Times the request was preempted and parked for readmission.
+    pub preemptions: u32,
+    /// Host-injected reasoning-close tokens folded into generated output without
+    /// a model step.
+    pub forced_tokens: u32,
+    /// Intervals between successive model steps that committed generated tokens
+    /// for the request, merged into the server histogram on completion.
+    inter_token: InterTokenIntervals,
+}
+
+impl RequestRecord {
+    /// Records a model step that committed at least one generated token for the
+    /// request at `now_ns`: the first stamps the first token, each later one adds
+    /// one inter-token interval, however many tokens the step committed.
+    pub(super) fn tokens_committed(&mut self, now_ns: u64) {
+        if self.times.first_token_ns.is_some() {
+            self.inter_token
+                .observe(now_ns.saturating_sub(self.times.last_token_ns));
+        } else {
+            self.times.first_token_ns = Some(now_ns);
+        }
+        self.times.last_token_ns = now_ns;
+    }
+}
+
+/// Token counts of one successfully completed request.
+pub(super) struct CompletedRequest {
+    pub prompt_tokens: usize,
+    /// Prompt tokens supplied by GPU or host prefix reuse at first admission.
+    pub reused_prompt_tokens: u64,
+    pub generated_tokens: u32,
+}
+
+/// Queue limits that reject a generation request before the model scheduler
+/// holds it; each is one `reason` of `flare_admission_rejections_total`.
+#[derive(Clone, Copy)]
+pub(super) enum AdmissionLimit {
+    /// HTTP admission slots, one per generated choice, are all reserved.
+    HttpSlots,
+    /// Runtime generation capacity is fully reserved.
+    GenerationCapacity,
+    /// The channel into the model worker is full.
+    RequestQueue,
+}
+
+impl AdmissionLimit {
+    const ALL: [Self; 3] = [Self::HttpSlots, Self::GenerationCapacity, Self::RequestQueue];
+
+    fn reason(self) -> &'static str {
+        match self {
+            Self::HttpSlots => "http_slots",
+            Self::GenerationCapacity => "generation_capacity",
+            Self::RequestQueue => "request_queue",
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Metrics {
@@ -287,11 +513,28 @@ pub(super) struct Metrics {
     verification_drafts: AtomicU64,
     verification_rounds: AtomicU64,
     speculative_draft_tokens: u64,
-    swapped_requests: AtomicU64,
     pub(super) finished: [AtomicU64; FinishReason::LABELS.len()],
     pub admitted: AtomicU64,
     pub http_requests: [AtomicU64; 9],
     pub completed: AtomicU64,
+    request_e2e: Histogram<21>,
+    request_choices: Histogram<6>,
+    request_max_choice_generated_tokens: Histogram<21>,
+    request_queue: Histogram<21>,
+    request_prefill: Histogram<21>,
+    request_decode: Histogram<21>,
+    request_inference: Histogram<21>,
+    time_to_first_token: Histogram<21>,
+    time_to_first_response: Histogram<21>,
+    time_per_output_token: Histogram<19>,
+    inter_token_latency: Histogram<19>,
+    request_prompt_tokens: Histogram<21>,
+    request_prefill_computed_tokens: Histogram<21>,
+    request_generated_tokens: Histogram<21>,
+    request_max_tokens: Histogram<21>,
+    request_preemptions: Histogram<9>,
+    model_step_tokens: Histogram<21>,
+    admission_rejections: [AtomicU64; AdmissionLimit::ALL.len()],
     pub reasoning_budget_cuts: AtomicU64,
     pub cancelled: AtomicU64,
     pub failed: AtomicU64,
@@ -307,6 +550,7 @@ pub(super) struct Metrics {
     constrained_max_inflight: AtomicU64,
     cache_lookups: AtomicU64,
     cache_hits: AtomicU64,
+    cache_lookup_tokens: AtomicU64,
     cache_misses: AtomicU64,
     reused_tokens: AtomicU64,
     snapshot_publications: AtomicU64,
@@ -339,6 +583,10 @@ pub(super) struct Metrics {
     /// always read consistently in one load.
     request_and_reserved_pages: AtomicU64,
     pub pending: AtomicU64,
+    /// Packed `(parked_requests << 32) | swapped_requests` so both queue gauges
+    /// are always read consistently in one load and
+    /// `flare_swapped_requests <= flare_parked_requests` holds on every scrape.
+    parked_and_swapped: AtomicU64,
     host_lookups: AtomicU64,
     host_hits: AtomicU64,
     host_reused_tokens: AtomicU64,
@@ -352,10 +600,9 @@ pub(super) struct Metrics {
     host_store_reasons: [AtomicU64; 7],
     pub(super) host_retry_success: AtomicU64,
     pub(super) host_retry_abandoned: [AtomicU64; 6],
-    host_cost_sums: [AtomicU64; 3],
-    host_missing_tokens: [AtomicU64; 8],
-    host_transfer_ns: [AtomicU64; 8],
-    host_prefill_ns: [AtomicU64; 8],
+    host_missing_tokens: Histogram<8>,
+    host_transfer_ns: Histogram<8>,
+    host_prefill_ns: Histogram<8>,
     host_store_skipped: AtomicU64,
     host_store_failed: AtomicU64,
     host_held: [AtomicU64; 2],
@@ -437,9 +684,13 @@ impl Metrics {
         self
     }
 
-    pub(super) fn swap_request(&self) -> SwappedRequest<'_> {
-        self.swapped_requests.fetch_add(1, Ordering::Relaxed);
-        SwappedRequest(&self.swapped_requests)
+    pub(super) fn park_request(&self, swapped: bool) -> GaugeGuard<'_> {
+        let delta = (1u64 << 32) | u64::from(swapped);
+        self.parked_and_swapped.fetch_add(delta, Ordering::Relaxed);
+        GaugeGuard {
+            counter: &self.parked_and_swapped,
+            delta,
+        }
     }
 
     pub(super) fn finish_request(&self, reason: FinishReason) {
@@ -471,6 +722,99 @@ impl Metrics {
                 counter.fetch_add(value, Ordering::Relaxed);
             }
         }
+    }
+
+    /// Records one completed generation in the per-request histograms;
+    /// `RequestOutcome` owns `completed`.
+    pub(super) fn request_completed(
+        &self,
+        arrival_ns: u64,
+        record: &RequestRecord,
+        completed: CompletedRequest,
+    ) {
+        let CompletedRequest {
+            prompt_tokens,
+            reused_prompt_tokens,
+            generated_tokens,
+        } = completed;
+        let times = record.times;
+        self.request_prompt_tokens
+            .observe(&TOKEN_COUNTS, prompt_tokens as u64);
+        self.request_prefill_computed_tokens.observe(
+            &TOKEN_COUNTS,
+            (prompt_tokens as u64).saturating_sub(reused_prompt_tokens),
+        );
+        self.request_generated_tokens
+            .observe(&TOKEN_COUNTS, u64::from(generated_tokens));
+        if record.max_tokens > 0 {
+            self.request_max_tokens
+                .observe(&TOKEN_COUNTS, u64::from(record.max_tokens));
+        }
+        self.request_preemptions
+            .observe(&PREEMPTION_COUNTS, u64::from(record.preemptions));
+        self.inter_token_latency
+            .absorb(&record.inter_token.counts, record.inter_token.sum);
+        if let Some(first) = times.first_token_ns {
+            self.time_to_first_token
+                .observe(&REQUEST_SECONDS, first.saturating_sub(arrival_ns));
+        }
+        if let Some(scheduled) = times.first_scheduled_ns {
+            self.request_queue
+                .observe(&REQUEST_SECONDS, scheduled.saturating_sub(arrival_ns));
+            if let Some(first) = times.first_token_ns {
+                self.request_prefill
+                    .observe(&REQUEST_SECONDS, first.saturating_sub(scheduled));
+                self.request_inference.observe(
+                    &REQUEST_SECONDS,
+                    times.last_token_ns.saturating_sub(scheduled),
+                );
+            }
+        }
+        // Decode time covers steps after the first committing one; forced
+        // reasoning-close tokens have no model step and are excluded from the
+        // TPOT denominator.
+        let step_tokens = generated_tokens.saturating_sub(record.forced_tokens);
+        if let Some(first) = times.first_token_ns
+            && record.inter_token.counts.iter().any(|&c| c > 0)
+            && step_tokens > 1
+        {
+            let decode = times.last_token_ns.saturating_sub(first);
+            self.request_decode.observe(&REQUEST_SECONDS, decode);
+            self.time_per_output_token.observe(
+                &TOKEN_SECONDS,
+                decode / u64::from(step_tokens - 1),
+            );
+        }
+    }
+
+    /// Records one successful HTTP generation response delivered `elapsed_ns`
+    /// after admission. `generated` holds each choice's generated-token count in
+    /// response order, `choices` consecutive choices per prompt, and `None` for a
+    /// choice the runtime cancelled, which happens when a choice reaches the
+    /// parallel-tool-call limit. Cancelled choices enter neither choice histogram,
+    /// and a response without a delivered choice is not observed.
+    pub(super) fn response_completed(&self, elapsed_ns: u64, choices: usize, generated: &[Option<u32>]) {
+        if generated.iter().all(Option::is_none) {
+            return;
+        }
+        self.request_e2e.observe(&REQUEST_SECONDS, elapsed_ns);
+        for prompt in generated.chunks(choices) {
+            let delivered = prompt.iter().flatten();
+            let Some(&max) = delivered.clone().max() else {
+                continue;
+            };
+            self.request_choices
+                .observe(&CHOICE_COUNTS, delivered.count() as u64);
+            self.request_max_choice_generated_tokens
+                .observe(&TOKEN_COUNTS, u64::from(max));
+        }
+    }
+
+    /// Records the server-side interval from HTTP admission to the first answer
+    /// or reasoning text a response offers.
+    pub(super) fn first_response(&self, elapsed_ns: u64) {
+        self.time_to_first_response
+            .observe(&REQUEST_SECONDS, elapsed_ns);
     }
 
     pub fn persistent_worker_snapshot(&self) -> Option<crate::execution::PersistentWorkerSnapshot> {
@@ -563,6 +907,19 @@ impl Metrics {
     pub const HTTP_REQUEST_TOKENIZE: usize = 7;
     pub const HTTP_REQUEST_VIDEOS: usize = 8;
 
+    /// Records one completed text-model step that computed `tokens` prompt tokens
+    /// and committed generated tokens in total. A step in which no lane made
+    /// progress, such as one whose every lane failed, is not observed.
+    pub(super) fn model_step(&self, tokens: u64) {
+        if tokens != 0 {
+            self.model_step_tokens.observe(&TOKEN_COUNTS, tokens);
+        }
+    }
+
+    pub(super) fn admission_rejected(&self, limit: AdmissionLimit) {
+        self.admission_rejections[limit as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn launched(&self, kind: GraphKind) {
         let index = match kind {
             GraphKind::Init => 0,
@@ -654,6 +1011,7 @@ impl Metrics {
         for (target, value) in [
             (&self.cache_lookups, stats.cache_lookups),
             (&self.cache_hits, stats.cache_hits),
+            (&self.cache_lookup_tokens, stats.cache_lookup_tokens),
             (&self.cache_misses, stats.cache_lookups - stats.cache_hits),
             (&self.reused_tokens, stats.reused_tokens),
             (&self.snapshot_publications, stats.snapshot_publications),
@@ -735,26 +1093,12 @@ impl Metrics {
         transfer_seconds: f64,
         prefill_saved_seconds: f64,
     ) {
-        for (index, (buckets, value, limits)) in [
-            (&self.host_missing_tokens, missing_tokens, HOST_TOKEN_BUCKETS),
-            (
-                &self.host_transfer_ns,
-                (transfer_seconds * 1e9) as u64,
-                HOST_TIME_BUCKETS,
-            ),
-            (
-                &self.host_prefill_ns,
-                (prefill_saved_seconds * 1e9) as u64,
-                HOST_TIME_BUCKETS,
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            self.host_cost_sums[index].fetch_add(value, Ordering::Relaxed);
-            let bucket = limits.iter().position(|limit| value <= *limit).unwrap();
-            buckets[bucket].fetch_add(1, Ordering::Relaxed);
-        }
+        self.host_missing_tokens
+            .observe(&HOST_TOKEN_COUNTS, missing_tokens);
+        self.host_transfer_ns
+            .observe(&HOST_NANOSECONDS, (transfer_seconds * 1e9) as u64);
+        self.host_prefill_ns
+            .observe(&HOST_NANOSECONDS, (prefill_saved_seconds * 1e9) as u64);
     }
 
     pub(super) fn codec_placement(&self, placement: crate::offload::KvCompression) {
@@ -768,6 +1112,8 @@ impl Metrics {
         if self.codec_state.get().is_some_and(|placement| *placement != crate::offload::KvCompression::Off) {
             *self.decode.lock().unwrap() = stats.decode;
         }
+        // The selene store owns the cumulative retirement-latency counts, so this
+        // histogram copies them instead of observing through `Histogram::observe`.
         for (gauge, value) in self
             .host_retirement_buckets
             .iter()
@@ -933,7 +1279,11 @@ impl Metrics {
                 count.load(Ordering::Relaxed)
             );
         }
-        let _ = writeln!(text, "# TYPE flare_host_cache_retirement_seconds histogram");
+        // Counts copied from the selene store in `store`; see the comment there.
+        let _ = writeln!(
+            text,
+            "# HELP flare_host_cache_retirement_seconds Host prefix-store checkpoint retirement latency in seconds.\n# TYPE flare_host_cache_retirement_seconds histogram"
+        );
         for (ms, count) in flare_selene::RETIREMENT_LATENCY_MS
             .iter()
             .zip(&self.host_retirement_buckets)
@@ -953,12 +1303,12 @@ impl Metrics {
             text,
             "flare_host_cache_retirement_seconds_bucket{{le=\"+Inf\"}} {paths}"
         );
-        let _ = writeln!(text, "flare_host_cache_retirement_seconds_count {paths}");
         let _ = writeln!(
             text,
             "flare_host_cache_retirement_seconds_sum {}",
             elapsed_ns as f64 / 1e9
         );
+        let _ = writeln!(text, "flare_host_cache_retirement_seconds_count {paths}");
         let _ = writeln!(
             text,
             "flare_host_cache_retirement_pinned_bytes {}",
@@ -1143,42 +1493,25 @@ impl Metrics {
                 ));
             }
         }
-        for (index, (name, counters, limits)) in [
+        self.host_missing_tokens.render(
+            &mut text,
+            "host_cache_missing_tokens",
+            "Tokens each host prefix-store match evaluated at admission covers beyond the resident GPU checkpoint.",
+            &HOST_TOKEN_COUNTS,
+        );
+        for (histogram, name, help) in [
             (
-                "host_cache_missing_tokens",
-                &self.host_missing_tokens,
-                HOST_TOKEN_BUCKETS,
-            ),
-            (
-                "host_cache_estimated_transfer_ns",
                 &self.host_transfer_ns,
-                HOST_TIME_BUCKETS,
+                "host_cache_estimated_transfer_ns",
+                "Estimated nanoseconds to restore each host prefix-store match evaluated at admission.",
             ),
             (
-                "host_cache_estimated_prefill_ns",
                 &self.host_prefill_ns,
-                HOST_TIME_BUCKETS,
+                "host_cache_estimated_prefill_ns",
+                "Estimated prefill nanoseconds for the tokens each host prefix-store match evaluated at admission covers beyond the resident GPU checkpoint.",
             ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            text.push_str(&format!("# TYPE flare_{name} histogram\n"));
-            let mut count = 0;
-            for (counter, limit) in counters.iter().zip(limits) {
-                count += counter.load(Ordering::Relaxed);
-                let bound = if limit == u64::MAX {
-                    "+Inf".to_owned()
-                } else {
-                    limit.to_string()
-                };
-                text.push_str(&format!("flare_{name}_bucket{{le=\"{bound}\"}} {count}\n"));
-            }
-            text.push_str(&format!("flare_{name}_count {count}\n"));
-            text.push_str(&format!(
-                "flare_{name}_sum {}\n",
-                self.host_cost_sums[index].load(Ordering::Relaxed)
-            ));
+        ] {
+            histogram.render(&mut text, name, help, &HOST_NANOSECONDS);
         }
 
         for (name, help, counts) in [
@@ -1387,6 +1720,11 @@ impl Metrics {
                 &self.cache_hits,
             ),
             (
+                "cache_lookup_tokens_total",
+                "Prompt tokens of admitted requests offered to GPU prefix lookups; flare_cache_reused_tokens_total counts the tokens found.",
+                &self.cache_lookup_tokens,
+            ),
+            (
                 "cache_reused_tokens_total",
                 "Tokens covered by checkpoints returned from prefix lookups.",
                 &self.reused_tokens,
@@ -1537,6 +1875,122 @@ impl Metrics {
                 count.load(Ordering::Relaxed)
             );
         }
+        for (histogram, name, help) in [
+            (
+                &self.request_e2e,
+                "request_e2e_seconds",
+                "Server-side generation admission to the completed response of a successful HTTP or WebSocket generation request.",
+            ),
+            (
+                &self.request_queue,
+                "request_queue_seconds",
+                "Model-scheduler arrival to the first model step that includes the request after any requeue before token generation, for completed requests.",
+            ),
+            (
+                &self.request_prefill,
+                "request_prefill_seconds",
+                "First model step that includes the request to its first committed generated token, for completed requests.",
+            ),
+            (
+                &self.request_decode,
+                "request_decode_seconds",
+                "First to last committed generated token, for completed requests whose first token was followed by another committing step.",
+            ),
+            (
+                &self.request_inference,
+                "request_inference_seconds",
+                "First model step that includes the request to its last committed generated token, for completed requests.",
+            ),
+            (
+                &self.time_to_first_token,
+                "time_to_first_token_seconds",
+                "Model-scheduler arrival to the first committed generated token, for completed requests.",
+            ),
+            (
+                &self.time_to_first_response,
+                "time_to_first_response_seconds",
+                "Server-side generation admission to the first offered answer or reasoning text on HTTP or WebSocket.",
+            ),
+        ] {
+            histogram.render(&mut text, name, help, &REQUEST_SECONDS);
+        }
+        for (histogram, name, help) in [
+            (
+                &self.time_per_output_token,
+                "time_per_output_token_seconds",
+                "Decode time divided by generated tokens after the first, excluding forced reasoning-close tokens, for completed requests whose first token was followed by another committing step.",
+            ),
+            (
+                &self.inter_token_latency,
+                "inter_token_latency_seconds",
+                "Interval between successive model steps that committed generated tokens for a request, observed once per step after the first, for completed requests.",
+            ),
+        ] {
+            histogram.render(&mut text, name, help, &TOKEN_SECONDS);
+        }
+        for (histogram, name, help) in [
+            (
+                &self.request_prompt_tokens,
+                "request_prompt_tokens",
+                "Prompt tokens per completed request, including tokens reused from the prefix cache.",
+            ),
+            (
+                &self.request_prefill_computed_tokens,
+                "request_prefill_computed_tokens",
+                "Prompt tokens per completed request minus the tokens GPU or host prefix reuse supplied at its first admission.",
+            ),
+            (
+                &self.request_generated_tokens,
+                "request_generated_tokens",
+                "Committed generated tokens per completed request, including EOS and tokens withheld by text stops.",
+            ),
+            (
+                &self.request_max_tokens,
+                "request_max_tokens",
+                "Output token limit of each completed request: the client's limit, else the server default capped by the remaining context.",
+            ),
+            (
+                &self.request_max_choice_generated_tokens,
+                "request_max_choice_generated_tokens",
+                "Largest generated-token count among the delivered choices of one prompt, for successful HTTP or WebSocket generation responses.",
+            ),
+        ] {
+            histogram.render(&mut text, name, help, &TOKEN_COUNTS);
+        }
+        self.request_choices.render(
+            &mut text,
+            "request_choices",
+            "Choices (the n parameter) per prompt in successful HTTP or WebSocket generation responses, excluding choices cancelled by the parallel-tool-call limit.",
+            &CHOICE_COUNTS,
+        );
+        self.request_preemptions.render(
+            &mut text,
+            "request_preemptions",
+            "Times each completed request was preempted and readmitted.",
+            &PREEMPTION_COUNTS,
+        );
+        self.model_step_tokens.render(
+            &mut text,
+            "model_step_tokens",
+            "Prompt tokens computed plus generated tokens committed by each completed text-model step.",
+            &TOKEN_COUNTS,
+        );
+        let _ = writeln!(
+            text,
+            "# HELP flare_admission_rejections_total Generation requests rejected because a queue limit was full.\n# TYPE flare_admission_rejections_total counter"
+        );
+        for limit in AdmissionLimit::ALL {
+            let reason = limit.reason();
+            let count = &self.admission_rejections[limit as usize];
+            let _ = writeln!(
+                text,
+                "flare_admission_rejections_total{{reason=\"{reason}\"}} {}",
+                count.load(Ordering::Relaxed)
+            );
+        }
+        let parked_and_swapped = self.parked_and_swapped.load(Ordering::Relaxed);
+        let parked = parked_and_swapped >> 32;
+        let swapped = parked_and_swapped & 0xffff_ffff;
         for (name, help, value) in [
             (
                 "constrained_max_inflight",
@@ -1547,11 +2001,6 @@ impl Metrics {
                 "active_requests",
                 "Physical model slots with a live request.",
                 &self.active_requests,
-            ),
-            (
-                "swapped_requests",
-                "Requests waiting for readmission after KV page preemption.",
-                &self.swapped_requests,
             ),
             (
                 "free_request_slots",
@@ -1600,7 +2049,7 @@ impl Metrics {
             ),
             (
                 "pending_requests",
-                "Requests waiting inside the model scheduler, excluding its ingress channel.",
+                "Requests waiting inside the model scheduler for first admission, excluding its ingress channel.",
                 &self.pending,
             ),
             (
@@ -1687,6 +2136,20 @@ impl Metrics {
                 value.load(Ordering::Relaxed),
             );
         }
+        metric(
+            &mut text,
+            "swapped_requests",
+            "gauge",
+            "Requests waiting for readmission after KV page preemption.",
+            swapped,
+        );
+        metric(
+            &mut text,
+            "parked_requests",
+            "gauge",
+            "Requests waiting inside the model scheduler for readmission after a preemption, a reasoning budget cut, a speculative-grammar transition, a TML frame guard transition, or a host-store restore that failed or was retried. Includes flare_swapped_requests as its KV-page preemption subset.",
+            parked,
+        );
         if self.host_pool_rates_present.load(Ordering::Acquire) {
             let _ = writeln!(
                 text,
@@ -1975,6 +2438,383 @@ mod tests {
     }
 
     #[test]
+    fn request_histograms_bucket_completed_request_timings() {
+        let metrics = Metrics::new(0, 0, 0, 16);
+        let mut record = RequestRecord {
+            max_tokens: 256,
+            preemptions: 1,
+            ..Default::default()
+        };
+        record.times.first_scheduled_ns = Some(1_250_000_000);
+        // Three committing steps: the first token, then a step committing several
+        // tokens and a final step, which add two inter-token intervals.
+        for now_ns in [1_750_000_000, 2_000_000_000, 2_750_000_000] {
+            record.tokens_committed(now_ns);
+        }
+        metrics.request_completed(
+            1_000_000_000,
+            &record,
+            CompletedRequest {
+                prompt_tokens: 3000,
+                reused_prompt_tokens: 1000,
+                generated_tokens: 101,
+            },
+        );
+        let text = metrics.render();
+        for expected in [
+            "flare_request_queue_seconds_bucket{le=\"0.25\"} 1",
+            "flare_request_queue_seconds_bucket{le=\"0.1\"} 0",
+            "flare_request_prefill_seconds_bucket{le=\"0.5\"} 1",
+            "flare_request_decode_seconds_sum 1",
+            "flare_request_inference_seconds_bucket{le=\"2.5\"} 1",
+            "flare_request_inference_seconds_bucket{le=\"1\"} 0",
+            "flare_request_inference_seconds_sum 1.5",
+            "flare_time_to_first_token_seconds_bucket{le=\"1\"} 1",
+            "flare_time_to_first_token_seconds_bucket{le=\"0.5\"} 0",
+            "flare_time_per_output_token_seconds_bucket{le=\"0.01\"} 1",
+            "flare_time_per_output_token_seconds_bucket{le=\"0.0075\"} 0",
+            "flare_inter_token_latency_seconds_bucket{le=\"0.3\"} 1",
+            "flare_inter_token_latency_seconds_bucket{le=\"1\"} 2",
+            "flare_inter_token_latency_seconds_sum 1",
+            "flare_inter_token_latency_seconds_count 2",
+            "flare_request_prompt_tokens_bucket{le=\"4096\"} 1",
+            "flare_request_prompt_tokens_bucket{le=\"2048\"} 0",
+            "flare_request_prefill_computed_tokens_bucket{le=\"2048\"} 1",
+            "flare_request_prefill_computed_tokens_bucket{le=\"1024\"} 0",
+            "flare_request_prefill_computed_tokens_sum 2000",
+            "flare_request_generated_tokens_bucket{le=\"128\"} 1",
+            "flare_request_generated_tokens_bucket{le=\"64\"} 0",
+            "flare_request_max_tokens_sum 256",
+            "flare_request_preemptions_bucket{le=\"0\"} 0",
+            "flare_request_preemptions_bucket{le=\"1\"} 1",
+        ] {
+            assert!(
+                text.contains(&format!("\n{expected}\n")),
+                "missing {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn zero_token_completion_enters_only_token_count_and_preemption_histograms() {
+        let metrics = Metrics::new(0, 0, 0, 16);
+        // A zero-token completion reaches no model step and commits no token.
+        metrics.request_completed(
+            1_000_000_000,
+            &RequestRecord::default(),
+            CompletedRequest {
+                prompt_tokens: 3000,
+                reused_prompt_tokens: 0,
+                generated_tokens: 0,
+            },
+        );
+        let text = metrics.render();
+        for expected in [
+            "flare_request_queue_seconds_count 0",
+            "flare_request_prefill_seconds_count 0",
+            "flare_request_inference_seconds_count 0",
+            "flare_time_to_first_token_seconds_count 0",
+            "flare_request_decode_seconds_count 0",
+            "flare_time_per_output_token_seconds_count 0",
+            "flare_inter_token_latency_seconds_count 0",
+            "flare_request_max_tokens_count 0",
+            "flare_request_prompt_tokens_count 1",
+            "flare_request_prefill_computed_tokens_sum 3000",
+            "flare_request_generated_tokens_bucket{le=\"1\"} 1",
+            "flare_request_generated_tokens_sum 0",
+            "flare_request_preemptions_bucket{le=\"0\"} 1",
+        ] {
+            assert!(
+                text.contains(&format!("\n{expected}\n")),
+                "missing {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_token_without_a_following_committing_step_records_no_decode() {
+        let metrics = Metrics::new(0, 0, 0, 16);
+        let mut record = RequestRecord::default();
+        record.times.first_scheduled_ns = Some(1_000_000_000);
+        // One model step commits the first token; a host-forced reasoning close
+        // then counts a second token without running a step.
+        record.tokens_committed(1_500_000_000);
+        metrics.request_completed(
+            900_000_000,
+            &record,
+            CompletedRequest {
+                prompt_tokens: 10,
+                reused_prompt_tokens: 0,
+                generated_tokens: 2,
+            },
+        );
+        let text = metrics.render();
+        for expected in [
+            "flare_request_decode_seconds_count 0",
+            "flare_time_per_output_token_seconds_count 0",
+            "flare_inter_token_latency_seconds_count 0",
+            "flare_time_to_first_token_seconds_count 1",
+            "flare_request_inference_seconds_count 1",
+        ] {
+            assert!(
+                text.contains(&format!("\n{expected}\n")),
+                "missing {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn parked_and_swapped_gauges_stay_consistent_across_guard_drops() {
+        let metrics = Metrics::new(0, 0, 0, 16);
+        let gauges = |text: &str| {
+            let value = |name: &str| {
+                text.lines()
+                    .find_map(|line| line.strip_prefix(&format!("flare_{name} ")))
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap()
+            };
+            (value("parked_requests"), value("swapped_requests"))
+        };
+        let parked = metrics.park_request(false);
+        let (parked_count, swapped_count) = gauges(&metrics.render());
+        assert_eq!((parked_count, swapped_count), (1, 0));
+        let swapped = metrics.park_request(true);
+        let (parked_count, swapped_count) = gauges(&metrics.render());
+        assert_eq!((parked_count, swapped_count), (2, 1));
+        assert!(swapped_count <= parked_count);
+        drop(swapped);
+        assert_eq!(gauges(&metrics.render()), (1, 0));
+        drop(parked);
+        assert_eq!(gauges(&metrics.render()), (0, 0));
+    }
+
+    #[test]
+    fn forced_reasoning_close_tokens_are_excluded_from_tpot_denominator() {
+        let metrics = Metrics::new(0, 0, 0, 16);
+        let mut record = RequestRecord {
+            forced_tokens: 2,
+            ..Default::default()
+        };
+        record.tokens_committed(1_000_000_000);
+        record.tokens_committed(3_000_000_000);
+        metrics.request_completed(
+            0,
+            &record,
+            CompletedRequest {
+                prompt_tokens: 10,
+                reused_prompt_tokens: 0,
+                generated_tokens: 5,
+            },
+        );
+        let text = metrics.render();
+        for expected in [
+            "flare_request_decode_seconds_sum 2",
+            "flare_time_per_output_token_seconds_sum 1",
+            "flare_time_per_output_token_seconds_bucket{le=\"0.5\"} 0",
+            "flare_time_per_output_token_seconds_bucket{le=\"1\"} 1",
+            "flare_request_generated_tokens_sum 5",
+            "flare_request_generated_tokens_bucket{le=\"8\"} 1",
+        ] {
+            assert!(
+                text.contains(&format!("\n{expected}\n")),
+                "missing {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn same_tick_committing_steps_record_zero_decode_and_tpot_samples() {
+        let metrics = Metrics::new(0, 0, 0, 16);
+        let mut record = RequestRecord::default();
+        record.tokens_committed(1_000_000_000);
+        record.tokens_committed(1_000_000_000);
+        assert_eq!(record.times.first_token_ns, Some(record.times.last_token_ns));
+        assert_eq!(record.inter_token.counts.iter().sum::<u32>(), 1);
+        metrics.request_completed(
+            0,
+            &record,
+            CompletedRequest {
+                prompt_tokens: 4,
+                reused_prompt_tokens: 0,
+                generated_tokens: 3,
+            },
+        );
+        let text = metrics.render();
+        for expected in [
+            "flare_request_decode_seconds_count 1",
+            "flare_request_decode_seconds_sum 0",
+            "flare_request_decode_seconds_bucket{le=\"0.001\"} 1",
+            "flare_time_per_output_token_seconds_count 1",
+            "flare_time_per_output_token_seconds_sum 0",
+            "flare_time_per_output_token_seconds_bucket{le=\"0.001\"} 1",
+        ] {
+            assert!(
+                text.contains(&format!("\n{expected}\n")),
+                "missing {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn per_request_inter_token_buckets_match_direct_observation() {
+        let intervals = [750_000u64, 3_000_000, 60_000_000, 900_000_000, 5_000_000_000];
+        let metrics = Metrics::new(0, 0, 0, 16);
+        let mut record = RequestRecord::default();
+        let mut now = 1_000_000_000u64;
+        record.tokens_committed(now);
+        for interval in intervals {
+            now += interval;
+            record.tokens_committed(now);
+        }
+        metrics.request_completed(
+            0,
+            &record,
+            CompletedRequest {
+                prompt_tokens: 1,
+                reused_prompt_tokens: 0,
+                generated_tokens: intervals.len() as u32 + 1,
+            },
+        );
+        let direct = Metrics::new(0, 0, 0, 16);
+        for interval in intervals {
+            direct.inter_token_latency.observe(&TOKEN_SECONDS, interval);
+        }
+        let section = |text: &str| {
+            text.lines()
+                .filter(|line| line.contains("flare_inter_token_latency_seconds"))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let absorbed_text = metrics.render();
+        assert_eq!(section(&absorbed_text), section(&direct.render()));
+        assert!(absorbed_text.contains("flare_inter_token_latency_seconds_count 5"));
+        assert!(absorbed_text.contains("flare_inter_token_latency_seconds_sum 5.96375"));
+    }
+
+    #[test]
+    fn response_histograms_count_choices_and_largest_choice_per_prompt() {
+        let metrics = Metrics::new(0, 0, 0, 16);
+        // Two prompts with two choices each, as a completions batch orders them.
+        metrics.response_completed(300_000_000, 2, &[Some(3), Some(9), Some(0), Some(4)]);
+        metrics.response_completed(300_000_000, 1, &[Some(7)]);
+        let text = metrics.render();
+        for expected in [
+            "flare_request_e2e_seconds_count 2",
+            "flare_request_choices_bucket{le=\"1\"} 1",
+            "flare_request_choices_bucket{le=\"2\"} 3",
+            "flare_request_choices_sum 5",
+            "flare_request_max_choice_generated_tokens_count 3",
+            "flare_request_max_choice_generated_tokens_sum 20",
+        ] {
+            assert!(
+                text.contains(&format!("\n{expected}\n")),
+                "missing {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn response_histograms_exclude_choices_cancelled_by_the_tool_call_limit() {
+        use crate::output::{Event, Termination};
+        use crate::server::inference::{Tool, ToolChoice};
+        use crate::server::protocol::{Encoder, PromptUsage, Protocol};
+        let tool = Tool {
+            name: "lookup".into(),
+            namespace: None,
+            namespace_description: None,
+            description: String::new(),
+            parameters: serde_json::json!({"type":"object"}),
+            raw_parameters: None,
+            declared_parameters: true,
+            strict: false,
+            custom: false,
+            grammar: None,
+        };
+        // One prompt with two choices and parallel tool calls disabled.
+        let mut encoder = Encoder::new(
+            Protocol::Completions,
+            "test".into(),
+            "model".into(),
+            1,
+            2,
+            vec![PromptUsage { tokens: 17, image_tokens: 0 }],
+            vec![tool],
+            ToolChoice::Auto,
+            false,
+            true,
+            serde_json::json!({}),
+        );
+        let call = |id: &str| {
+            [
+                Event::ToolBegin { index: 0, name: "lookup".into(), id: Some(id.into()) },
+                Event::ToolArguments { index: 0, text: "{}".into() },
+                Event::ToolEnd { index: 0 },
+            ]
+        };
+        encoder
+            .apply(0, [call("call_1"), call("call_2")].concat())
+            .unwrap();
+        assert!(encoder.tool_limit_reached(0));
+        assert!(!encoder.tool_limit_reached(1));
+        // The runtime completes choice 1 at EOS; choice 0 reached the tool limit
+        // and must be treated as cancelled even if natural EOS wins the race.
+        encoder.finish(1, Termination::Eos, 5, 0, None).unwrap();
+        encoder.finish(0, Termination::Eos, 9, 0, None).unwrap();
+        let generated = encoder.choice_generated_tokens();
+        assert_eq!(generated, [None, Some(5)]);
+        let metrics = Metrics::new(0, 0, 0, 16);
+        metrics.response_completed(300_000_000, 2, &generated);
+        // A response whose only choice was cancelled delivers nothing.
+        metrics.response_completed(300_000_000, 1, &[None]);
+        let text = metrics.render();
+        for expected in [
+            "flare_request_e2e_seconds_count 1",
+            "flare_request_choices_bucket{le=\"1\"} 1",
+            "flare_request_choices_count 1",
+            "flare_request_max_choice_generated_tokens_count 1",
+            "flare_request_max_choice_generated_tokens_sum 5",
+        ] {
+            assert!(
+                text.contains(&format!("\n{expected}\n")),
+                "missing {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_rendered_histogram_has_help_and_sum_before_count() {
+        let metrics = Metrics::new(0, 0, 0, 16);
+        let text = metrics.render();
+        let lines: Vec<&str> = text.lines().collect();
+        let mut histogram_count = 0;
+        for (i, line) in lines.iter().enumerate() {
+            if let Some(rest) = line.strip_prefix("# TYPE ")
+                && let Some(name) = rest.strip_suffix(" histogram")
+            {
+                histogram_count += 1;
+                assert!(
+                    i > 0 && lines[i - 1].starts_with(&format!("# HELP {name} ")),
+                    "histogram {name} missing preceding # HELP line"
+                );
+                let sum_pos = lines[i..]
+                    .iter()
+                    .position(|l| l.starts_with(&format!("{name}_sum ")))
+                    .unwrap_or_else(|| panic!("histogram {name} missing _sum"));
+                let count_pos = lines[i..]
+                    .iter()
+                    .position(|l| l.starts_with(&format!("{name}_count ")))
+                    .unwrap_or_else(|| panic!("histogram {name} missing _count"));
+                assert!(
+                    sum_pos < count_pos,
+                    "histogram {name} rendered _count before _sum"
+                );
+            }
+        }
+        assert!(histogram_count >= 17, "expected all histograms, got {histogram_count}");
+    }
+
+    #[test]
     fn checkpoint_metrics_report_capture_roles_rejection_reasons_work_and_reservations() {
         let metrics = Metrics::new(0, 0, 0, 16);
         metrics.scheduler(SchedulerStats {
@@ -2039,9 +2879,28 @@ mod tests {
         });
         let text = metrics.render();
         assert!(text.contains("flare_snapshot_capacity 256\n"));
-        assert!(text.contains("flare_host_cache_missing_tokens_sum 1024\n"));
-        assert!(text.contains("flare_host_cache_estimated_transfer_ns_sum 1000000\n"));
-        assert!(text.contains("flare_host_cache_estimated_prefill_ns_sum 1000000000\n"));
+        for line in [
+            "# HELP flare_host_cache_missing_tokens Tokens each host prefix-store match evaluated at admission covers beyond the resident GPU checkpoint.",
+            "flare_host_cache_missing_tokens_bucket{le=\"256\"} 0",
+            "flare_host_cache_missing_tokens_bucket{le=\"1024\"} 1",
+            "flare_host_cache_missing_tokens_bucket{le=\"+Inf\"} 1",
+            "flare_host_cache_missing_tokens_sum 1024",
+            "flare_host_cache_missing_tokens_count 1",
+            "flare_host_cache_estimated_transfer_ns_bucket{le=\"100000\"} 0",
+            "flare_host_cache_estimated_transfer_ns_bucket{le=\"1000000\"} 1",
+            "flare_host_cache_estimated_transfer_ns_sum 1000000",
+            "flare_host_cache_estimated_transfer_ns_count 1",
+            "flare_host_cache_estimated_prefill_ns_bucket{le=\"100000000\"} 0",
+            "flare_host_cache_estimated_prefill_ns_bucket{le=\"1000000000\"} 1",
+            "flare_host_cache_estimated_prefill_ns_bucket{le=\"100000000000\"} 1",
+            "flare_host_cache_estimated_prefill_ns_sum 1000000000",
+            "flare_host_cache_estimated_prefill_ns_count 1",
+        ] {
+            assert!(text.lines().any(|value| value == line), "{line}");
+        }
+        // Prometheus orders the sum before the count.
+        let sum = text.find("flare_host_cache_missing_tokens_sum").unwrap();
+        assert!(sum < text.find("flare_host_cache_missing_tokens_count").unwrap());
         assert_eq!(
             metrics
                 .host_lookup_outcomes
@@ -2358,9 +3217,22 @@ mod tests {
             host_hits: 1,
             host_reused_tokens: 640,
             inbound_waiting: 1,
+            cache_lookup_tokens: 320,
             ..SchedulerStats::default()
         });
         metrics.launched(GraphKind::Restore);
+        let _parked = [metrics.park_request(false), metrics.park_request(false)];
+        metrics.model_step(3);
+        metrics.model_step(20);
+        // A step in which no lane made progress is not observed.
+        metrics.model_step(0);
+        for limit in [
+            AdmissionLimit::HttpSlots,
+            AdmissionLimit::HttpSlots,
+            AdmissionLimit::RequestQueue,
+        ] {
+            metrics.admission_rejected(limit);
+        }
         metrics.launched(GraphKind::Decode);
         metrics.launched(GraphKind::Decode);
         metrics.store(StoreStats {
@@ -2412,6 +3284,7 @@ mod tests {
             ("host_cache_disk_bytes", 4096),
             ("host_cache_disk_reserved_records", 2),
             ("host_cache_disk_reserved_bytes", 2048),
+            ("parked_requests", 2),
         ] {
             assert!(text.contains(&format!("# TYPE flare_{name} gauge\n")));
             assert!(text.contains(&format!("\nflare_{name} {value}\n")));
@@ -2497,6 +3370,18 @@ mod tests {
         }
         assert!(text.contains("flare_host_cache_outbound_bytes_per_second 2500000000\n"));
         assert!(text.contains("flare_cache_misses_total 3\n"));
+        assert!(text.contains("\nflare_cache_lookup_tokens_total 320\n"));
+        for line in [
+            "flare_model_step_tokens_bucket{le=\"8\"} 1",
+            "flare_model_step_tokens_bucket{le=\"32\"} 2",
+            "flare_model_step_tokens_count 2",
+            "flare_model_step_tokens_sum 23",
+            "flare_admission_rejections_total{reason=\"http_slots\"} 2",
+            "flare_admission_rejections_total{reason=\"generation_capacity\"} 0",
+            "flare_admission_rejections_total{reason=\"request_queue\"} 1",
+        ] {
+            assert!(text.lines().any(|value| value == line), "{line}");
+        }
         assert!(text.contains("flare_cache_reused_tokens_total 192\n"));
         assert!(text.contains("flare_graph_launches_total{kind=\"restore\"} 1\n"));
         assert!(!text.contains("mode=\"greedy\""));
