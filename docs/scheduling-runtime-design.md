@@ -342,18 +342,32 @@ the flat 9-sample rolling median (middle-pair mean for even counts `< 9`). Solo
 (`batch == 1`) pure prefill (`PREFILL`, `TERMINAL_PREFILL`, `SCORED_PREFILL`)
 and `MIXED` graphs define fill fraction `u = clamp(work, 1, capacity) / capacity`
 and context feature `h = u * (start_position / 4096)`, stratifying 9-sample
-medians across 6 positive-fill × context buckets (`u <= 0.5`/`u > 0.5` ×
-`< 4096`, `4096..32768`, `>= 32768`) plus 1 `zero_fill` bucket for decode-only
-`MIXED` (`work == 0`), fitting `theta_0 + theta_1*u + theta_2*h` by
-relative-error NNLS: narrow positive-fill spans (`pos_u_max - pos_u_min < 0.15`)
+medians across 16 positive-fill × context buckets (4 fill strata: `u <= 0.0625`,
+`0.0625 < u <= 0.45`, `0.45 < u <= 0.85`, `u > 0.85` × 4 context strata:
+`< 4096`, `4096..32768`, `32768..131072`, `>= 131072`) plus 1 `zero_fill` bucket
+for decode-only `MIXED` (`work == 0`), fitting `theta_0 + theta_1*u + theta_2*h`
+by relative-error NNLS: narrow positive-fill spans (`pos_u_max - pos_u_min < 0.15`)
 floor base cost for `u > pos_u_max` at `pos_t_at_umax * min(u / pos_u_max, 4)`
-before adding `theta_2*h`; decode-only `MIXED` uses `theta_0` only when anchored
+before adding `theta_2*h`; each model retains its most recent near-full
+(`pos_u_max > 0.85`) zero-context baseline `last_measured_full_nanos` across
+freshness resets (de-biased with any available larger-peer borrowed context
+slope when observed in a single context stratum with `pos_h_at_umax > 0`), and
+when no near-full observation is present (`pos_u_max <= 0.85`) and a nonzero
+baseline exists, base-cost upward extrapolation for `u > pos_u_max` is capped at
+`full_cap_nanos` while `pos_t_at_umax <= full_cap_nanos` and at
+`full_cap_nanos + (pos_t_at_umax - full_cap_nanos) * min(u / pos_u_max, 4)`
+above it (floored at the fitted base cost at `pos_u_max` for monotonicity);
+decode-only `MIXED` uses `theta_0` only when anchored
 by `zero_fill` with `theta_0 > 0` (else `t_at_umin`, and zero-fill-only entries
-keep `work > 0` at `0`); capacities without `start_position >= 4096` borrow
-`theta_2 / peer_capacity` from the largest fresh strictly larger peer of the
-same kind (and `(batch, width)` for `MIXED`). Entries turn stale after 30 s
+keep `work > 0` at `0`); capacities without observations in at least two distinct
+context strata borrow `theta_2 / peer_capacity` from the largest fresh strictly
+larger peer of the same kind (falling back from `TERMINAL_PREFILL` to `PREFILL`,
+and matching `(batch, width)` for `MIXED`). Entries turn stale after 30 s
 (`estimate_ttl_ns`), remain usable for ranking and normalizers, and clear/replace
-on the next valid sample (time never turns a measured graph unknown). Packed
+on the next valid sample (time never turns a measured graph unknown), except that
+a stale `Confirmed` speculative context bin receiving an isolated `> 20%` spike
+(`sample * 5 > prev * 6`) retains the prior duration in `StaleSingleSample` and
+replaces it on a follow-up replay within the freshness window. Packed
 `(batch, width)` lookups take the minimum positive duration (`0` only when all
 matching shapes are unmeasured).
 
@@ -679,7 +693,10 @@ in `config.toml`; individual internal utility coefficients are configured only
 in Helios server configuration JSON and the scheduling simulator
 ([CLI design](cli-design.md)). On Linux, authenticated single-device and
 local-TP deployments persist measured graph duration priors (including separate
-shallow/deep speculative context bins and prefill/mixed context slopes) under
+shallow/deep speculative context bins and prefill/mixed context slopes; solo
+prefill and `MIXED` entries without a near-full observation (`pos_u_max <= 0.85`)
+persist their retained zero-context near-full baseline `last_measured_full_nanos`,
+or `0` when none exists, rather than an extrapolated partial-fill prediction) under
 `~/.cache/flare/scheduler-costs` (disable explicitly via
 `--no-scheduler-cost-cache`) and restore them as stale priors across restarts so
 the scheduler avoids cold-start mispredictions.

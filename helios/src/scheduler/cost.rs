@@ -75,7 +75,8 @@ pub(super) struct PackedRoundShape {
     pub nanos: u64,
 }
 
-const PREFILL_FILL_STRATA: usize = 2;
+const PREFILL_FILL_STRATA: usize = 4;
+const PREFILL_NEAR_FULL_MIN_FILL: f64 = 0.85;
 const PREFILL_CTX_STRATA: usize = 4;
 const PREFILL_STRATA: usize = PREFILL_FILL_STRATA * PREFILL_CTX_STRATA;
 const PREFILL_CTX_SCALE: f64 = 4096.0;
@@ -164,6 +165,7 @@ pub(super) struct PrefillPredictor {
     t_at_umin: f64,
     pos_t_at_umax: f64,
     pos_h_at_umax: f64,
+    full_cap_nanos: u64,
     has_zero_fill: bool,
     has_deep_context: bool,
 }
@@ -180,6 +182,7 @@ impl PrefillPredictor {
             t_at_umin: nanos_f,
             pos_t_at_umax: nanos_f,
             pos_h_at_umax: 0.0,
+            full_cap_nanos: 0,
             has_zero_fill: false,
             has_deep_context: false,
         }
@@ -197,6 +200,7 @@ impl PrefillPredictor {
             t_at_umin: nanos_f,
             pos_t_at_umax: nanos_f,
             pos_h_at_umax: 0.0,
+            full_cap_nanos: 0,
             has_zero_fill: false,
             has_deep_context: true,
         }
@@ -260,6 +264,13 @@ impl PrefillPredictor {
         self
     }
 
+    /// Returns whether positive-fill observations reach the near-full stratum
+    /// (`pos_u_max > PREFILL_NEAR_FULL_MIN_FILL`), anchoring full-chunk duration without
+    /// long-range upward extrapolation.
+    fn has_near_full_observation(&self) -> bool {
+        self.pos_u_max > PREFILL_NEAR_FULL_MIN_FILL
+    }
+
     fn upward_extrapolation_floor(&self, u: f64) -> f64 {
         if self.pos_u_max > 0.0
             && (self.pos_u_max - self.pos_u_min) < 0.15
@@ -269,6 +280,31 @@ impl PrefillPredictor {
         } else {
             0.0
         }
+    }
+
+    fn extrapolation_cap(&self, u: f64) -> Option<f64> {
+        if self.full_cap_nanos == 0 || self.has_near_full_observation() || u <= self.pos_u_max {
+            return None;
+        }
+        // Fixed graph overhead makes zero-intercept or low-fill secant scaling overestimate
+        // full-chunk duration. Hold extrapolation at `full_cap_nanos` while `pos_t_at_umax`
+        // stays within it, and extend continuously above `full_cap_nanos` on genuine slowdowns.
+        let cap = self.full_cap_nanos as f64;
+        let bound = if self.pos_t_at_umax <= cap {
+            cap
+        } else {
+            let scale = (u / self.pos_u_max).min(PREFILL_MAX_UPWARD_EXTRAPOLATION);
+            cap + (self.pos_t_at_umax - cap) * scale
+        };
+        Some(bound.max(self.theta[0] + self.theta[1] * self.pos_u_max))
+    }
+
+    fn base_cost(&self, u: f64) -> f64 {
+        let mut base = (self.theta[0] + self.theta[1] * u).max(self.upward_extrapolation_floor(u));
+        if let Some(cap) = self.extrapolation_cap(u) {
+            base = base.min(cap);
+        }
+        base
     }
 
     /// Affine representation of full-chunk (`work == capacity`) duration as a function of
@@ -288,7 +324,7 @@ impl PrefillPredictor {
                 slope_per_pos_ns: 0.0,
             };
         }
-        let intercept = (self.theta[0] + self.theta[1]).max(self.upward_extrapolation_floor(1.0));
+        let intercept = self.base_cost(1.0);
         let slope = self.theta[2] / PREFILL_CTX_SCALE;
         if slope == 0.0 {
             let nanos = self.predict(self.capacity, 0);
@@ -332,7 +368,7 @@ impl PrefillPredictor {
         // Bounded constant-throughput upward guard when only a narrow positive-fill regime has
         // been observed (`pos_u_max - pos_u_min < 0.15`), preventing partial fills from discounting
         // full-chunk cost while avoiding uncapped post-TTL lockout on large capacities.
-        let base = (self.theta[0] + self.theta[1] * u).max(self.upward_extrapolation_floor(u));
+        let base = self.base_cost(u);
         clamp_nanos(base + self.theta[2] * h)
     }
 }
@@ -418,6 +454,10 @@ struct PrefillCostModel {
     zero_fill: PrefillBucket,
     strata: [PrefillBucket; PREFILL_STRATA],
     predictor: Option<PrefillPredictor>,
+    /// Most recent near-full (`pos_u_max > PREFILL_NEAR_FULL_MIN_FILL`) zero-context full-chunk
+    /// duration, de-biased with a borrowed peer context slope when observed in a single context
+    /// stratum at nonzero position.
+    last_measured_full_nanos: u64,
 }
 
 impl PrefillCostModel {
@@ -427,6 +467,7 @@ impl PrefillCostModel {
             zero_fill: PrefillBucket::default(),
             strata: [PrefillBucket::default(); PREFILL_STRATA],
             predictor: None,
+            last_measured_full_nanos: 0,
         }
     }
 
@@ -434,11 +475,12 @@ impl PrefillCostModel {
     fn reset_with_full(&mut self, nanos: u64) {
         self.zero_fill = PrefillBucket::default();
         self.strata = [PrefillBucket::default(); PREFILL_STRATA];
+        self.last_measured_full_nanos = nanos;
         if nanos == 0 {
             self.predictor = None;
             return;
         }
-        self.strata[PREFILL_CTX_STRATA].observe(PrefillSample { nanos, u: 1.0, h: 0.0 });
+        self.strata[(PREFILL_FILL_STRATA - 1) * PREFILL_CTX_STRATA].observe(PrefillSample { nanos, u: 1.0, h: 0.0 });
         self.predictor = Some(PrefillPredictor::constant(self.capacity, nanos));
     }
 
@@ -469,7 +511,15 @@ impl PrefillCostModel {
             let cap = self.capacity.max(1);
             let u = work.clamp(1, cap) as f64 / cap as f64;
             let h = u * (start_position as f64 / PREFILL_CTX_SCALE);
-            let fill_bin = usize::from(u > 0.5);
+            let fill_bin = if u <= 0.0625 {
+                0
+            } else if u <= 0.45 {
+                1
+            } else if u <= PREFILL_NEAR_FULL_MIN_FILL {
+                2
+            } else {
+                3
+            };
             let ctx_bin = if start_position < 4096 {
                 0
             } else if start_position < 32768 {
@@ -485,7 +535,11 @@ impl PrefillCostModel {
         let predictor = self.fit();
         self.predictor = Some(predictor);
         if predictor.has_positive_fill() {
-            predictor.predict(self.capacity, 0)
+            let full = predictor.predict(self.capacity, 0);
+            if predictor.has_near_full_observation() {
+                self.last_measured_full_nanos = full;
+            }
+            full
         } else {
             predictor.predict(0, 0)
         }
@@ -617,6 +671,7 @@ impl PrefillCostModel {
             t_at_umin,
             pos_t_at_umax,
             pos_h_at_umax: if pos_h_at_umax.is_finite() { pos_h_at_umax } else { 0.0 },
+            full_cap_nanos: self.last_measured_full_nanos,
             has_zero_fill,
             has_deep_context,
         }
@@ -1224,43 +1279,48 @@ impl ActionCosts {
         if estimate.nanos == 0 {
             return (0, None, None);
         }
-        if key.kind.is_prefill() && key.batch == 1 {
-            if let Some(mut predictor) = estimate.prefill.as_ref().and_then(|model| model.predictor)
-            {
-                let slope = (predictor.has_deep_context()
-                    && predictor.theta[2] > 0.0
-                    && predictor.theta[2].is_finite())
-                .then_some(predictor.theta[2]);
-                if !predictor.has_deep_context()
-                    && let Some(theta2) =
-                        self.borrowed_prefill_context_slope_for_persistence(key.kind, key.tokens)
-                {
-                    predictor = predictor.with_borrowed_context_slope(theta2);
-                    return (predictor.predict(key.tokens, 0), None, None);
-                }
-                return (estimate.nanos, None, slope);
-            }
+        let prefill_capacity = if key.kind.is_prefill() && key.batch == 1 {
+            Some(key.tokens)
         } else if key.kind == GraphKind::Mixed && key.prefill > 0 {
-            if let Some(mut predictor) = estimate.prefill.as_ref().and_then(|model| model.predictor)
-            {
-                let slope = (predictor.has_deep_context()
-                    && predictor.theta[2] > 0.0
-                    && predictor.theta[2].is_finite())
-                .then_some(predictor.theta[2]);
-                if !predictor.has_deep_context()
-                    && let Some(theta2) = self.borrowed_mixed_context_slope_for_persistence(
-                        key.batch,
-                        key.tokens,
-                        key.prefill,
-                    )
-                {
-                    predictor = predictor.with_borrowed_context_slope(theta2);
-                    return (predictor.predict(key.prefill, 0), None, None);
-                }
-                return (estimate.nanos, None, slope);
-            }
+            Some(key.prefill)
+        } else {
+            None
+        };
+        if let Some(capacity) = prefill_capacity
+            && let Some(model) = estimate.prefill.as_ref()
+            && let Some(persisted) =
+                self.persistent_prefill_duration(key, capacity, estimate.nanos, model)
+        {
+            return persisted;
         }
         (estimate.nanos, None, None)
+    }
+
+    #[cfg(any(test, all(feature = "server", feature = "runtime-core", target_os = "linux")))]
+    fn persistent_prefill_duration(
+        &self,
+        key: Key,
+        capacity: usize,
+        estimate_nanos: u64,
+        model: &PrefillCostModel,
+    ) -> Option<(u64, Option<u64>, Option<f64>)> {
+        let mut predictor = model.predictor?;
+        // Persist only fits anchored by a near-full observation; partial-only fits fall back
+        // to the retained zero-context baseline (or 0 if never observed near full).
+        if !predictor.has_near_full_observation() {
+            return Some((model.last_measured_full_nanos, None, None));
+        }
+        let slope = (predictor.has_deep_context()
+            && predictor.theta[2] > 0.0
+            && predictor.theta[2].is_finite())
+        .then_some(predictor.theta[2]);
+        if !predictor.has_deep_context()
+            && let Some(theta2) = self.borrowed_context_slope_for_baseline(key)
+        {
+            predictor = predictor.with_borrowed_context_slope(theta2);
+            return Some((predictor.predict(capacity, 0), None, None));
+        }
+        Some((estimate_nanos, None, slope))
     }
 
     #[cfg(any(test, all(feature = "server", feature = "runtime-core", target_os = "linux")))]
@@ -1827,7 +1887,6 @@ impl ActionCosts {
         None
     }
 
-    #[cfg(any(test, all(feature = "server", feature = "runtime-core", target_os = "linux")))]
     fn borrowed_prefill_context_slope_for_persistence(
         &self,
         kind: GraphKind,
@@ -1881,7 +1940,6 @@ impl ActionCosts {
             .map(|peer| peer.slope * prefill.max(1) as f64)
     }
 
-    #[cfg(any(test, all(feature = "server", feature = "runtime-core", target_os = "linux")))]
     fn borrowed_mixed_context_slope_for_persistence(
         &self,
         batch: usize,
@@ -1900,6 +1958,48 @@ impl ActionCosts {
                     })
                     .map(|peer| peer.slope * prefill.max(1) as f64)
             })
+    }
+
+    fn borrowed_context_slope_for_baseline(&self, key: Key) -> Option<f64> {
+        if key.kind == GraphKind::Mixed {
+            self.borrowed_mixed_context_slope_for_persistence(key.batch, key.tokens, key.prefill)
+        } else if key.kind.is_prefill() && key.batch == 1 {
+            self.borrowed_prefill_context_slope_for_persistence(key.kind, key.tokens)
+        } else {
+            None
+        }
+    }
+
+    fn debias_last_measured_full_nanos(&mut self, index: usize, key: Key) {
+        let Some(predictor) = self.entries[index]
+            .1
+            .prefill
+            .as_ref()
+            .and_then(|model| model.predictor)
+        else {
+            return;
+        };
+        if !predictor.has_near_full_observation()
+            || predictor.has_deep_context()
+            || predictor.pos_h_at_umax <= 0.0
+        {
+            return;
+        }
+        let Some(theta2) = self.borrowed_context_slope_for_baseline(key) else {
+            return;
+        };
+        let capacity = if key.kind == GraphKind::Mixed {
+            key.prefill
+        } else {
+            key.tokens
+        };
+        let debiased = predictor.with_borrowed_context_slope(theta2).predict(capacity, 0);
+        if let Some(model) = self.entries[index].1.prefill.as_mut() {
+            model.last_measured_full_nanos = debiased;
+            if let Some(stored) = model.predictor.as_mut() {
+                stored.full_cap_nanos = debiased;
+            }
+        }
     }
 
     fn refresh_prefill_context_slopes(&mut self) {
@@ -2375,22 +2475,32 @@ impl ActionCosts {
                         } else {
                             (true, ObservationState::Confirmed)
                         };
-                    let median = estimate.spec_bins[bin].observe(sample, keep_window);
-                    estimate.spec_bin_nanos[bin] = median;
+                    // Require a follow-up confirmation before an isolated post-TTL >20% spike
+                    // displaces a previously measured speculative duration.
+                    let post_ttl_spike = bin_state == ObservationState::Confirmed
+                        && !bin_fresh
+                        && bin_prev > 0
+                        && u128::from(sample) * 5 > u128::from(bin_prev) * 6;
+                    let (nanos, state) = if post_ttl_spike {
+                        (bin_prev, ObservationState::StaleSingleSample)
+                    } else {
+                        (estimate.spec_bins[bin].observe(sample, keep_window), next_state)
+                    };
+                    estimate.spec_bin_nanos[bin] = nanos;
                     estimate.spec_bin_observed_at_ns[bin] = self.now_ns;
-                    estimate.spec_bin_state[bin] = next_state;
+                    estimate.spec_bin_state[bin] = state;
                     estimate.spec_bin_seeded[bin] = false;
                     estimate.last_spec_bin = bin;
                     if bin == 0 {
-                        estimate.nanos = median;
-                        estimate.state = next_state;
+                        estimate.nanos = estimate.spec_bin_nanos[0];
+                        estimate.state = estimate.spec_bin_state[0];
                         estimate.observed_at_ns = self.now_ns;
                         estimate.seeded = false;
                     } else {
                         observed_deep_spec = true;
                     }
-                    if next_state == ObservationState::Confirmed {
-                        spec_confirmed = Some((bin, median));
+                    if estimate.spec_bin_state[bin] == ObservationState::Confirmed {
+                        spec_confirmed = Some((bin, estimate.spec_bin_nanos[bin]));
                     }
                 } else {
                     estimate.nanos = estimate.replays.observe(sample, fresh);
@@ -2417,6 +2527,7 @@ impl ActionCosts {
             self.refresh_packed_durations();
             if (key.kind.is_prefill() && key.batch == 1) || key.kind == GraphKind::Mixed {
                 self.refresh_prefill_context_slopes();
+                self.debias_last_measured_full_nanos(index, key);
             }
         }
     }
@@ -4642,5 +4753,211 @@ mod tests {
             super::ObservationState::Confirmed
         );
         assert_eq!(stale_expired.speculative_duration_for_bin(0, 8, 2), Some(5 * MS));
+    }
+
+    #[test]
+    fn confirmed_speculative_bin_requires_followup_before_accepting_post_ttl_spike() {
+        const MS: u64 = 1_000_000;
+        const TTL: u64 = 30_000_000_000;
+        let graphs = vec![GraphDescriptor {
+            name: "spec1x8".into(),
+            kind: GraphKind::Speculative,
+            sampling_mode: SamplingMode::General,
+            confidence_width: 7,
+            draft_tokens: 7,
+            handle: 1,
+            batch_capacity: 1,
+            token_capacity: 8,
+            packed_token_capacity: 8,
+            prefill_capacity: 0,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+            output_bindings: vec![],
+            grammar_delivery: false,
+        }];
+        let mut costs = ActionCosts::prepared(&graphs, 8).unwrap();
+        let step = ScheduledStep {
+            kind: GraphKind::Speculative,
+            batch_capacity: 1,
+            draft_tokens: 7,
+            token_capacity: 8,
+            packed_token_capacity: 8,
+            mixed: None,
+            requires_feedback: true,
+            lanes: vec![super::super::ScheduledLane {
+                request: super::super::RequestHandle { slot: 0, generation: 1 },
+                start_position: 1_024,
+                tokens: 8,
+            }],
+        };
+        let key = super::Key::from_step(&step);
+        costs.advance_to(1_000, TTL);
+        costs.observe(&step, make_test_timing(28 * MS));
+        costs.observe(&step, make_test_timing(28 * MS));
+        assert_eq!(costs.entry(key).unwrap().spec_bin_state[0], super::ObservationState::Confirmed);
+        assert_eq!(costs.speculative_duration_for_bin(0, 1, 8), Some(28 * MS));
+
+        // After TTL expiry, an isolated >20% spike retains 28 ms in StaleSingleSample.
+        costs.advance_to(TTL + 2_000, TTL);
+        costs.observe(&step, make_test_timing(40 * MS));
+        assert_eq!(costs.entry(key).unwrap().spec_bin_state[0], super::ObservationState::StaleSingleSample);
+        assert_eq!(costs.speculative_duration_for_bin(0, 1, 8), Some(28 * MS));
+
+        // A sustained slowdown confirms cleanly on the immediately following replay.
+        costs.observe(&step, make_test_timing(40 * MS));
+        assert_eq!(costs.entry(key).unwrap().spec_bin_state[0], super::ObservationState::Confirmed);
+        assert_eq!(costs.speculative_duration_for_bin(0, 1, 8), Some(40 * MS));
+    }
+
+    #[test]
+    fn post_ttl_partial_prefill_caps_extrapolation_at_prior_full_baseline_and_preserves_persistence() {
+        const MS: u64 = 1_000_000;
+        const TTL: u64 = 30_000_000_000;
+        let graphs = vec![
+            make_test_graph("p256", GraphKind::Prefill, 1, 256),
+            make_test_graph("t4096", GraphKind::TerminalPrefill, 1, 4096),
+        ];
+        let step = |kind, cap, work| ScheduledStep {
+            draft_tokens: 0,
+            kind,
+            batch_capacity: 1,
+            token_capacity: cap,
+            packed_token_capacity: 0,
+            mixed: None,
+            lanes: vec![super::super::ScheduledLane {
+                request: super::super::RequestHandle { slot: 0, generation: 1 },
+                start_position: 0,
+                tokens: work,
+            }],
+            requires_feedback: true,
+        };
+
+        let mut costs = ActionCosts::prepared(&graphs, 1).unwrap();
+        costs.advance_to(1_000, TTL);
+
+        // Case 1: Narrow partial-only observation without any prior full baseline must not persist
+        // its zero-intercept upward extrapolation to the cost cache.
+        costs.observe(&step(GraphKind::Prefill, 256, 128), make_test_timing(82 * MS));
+        assert_eq!(costs.prefill_duration(GraphKind::Prefill, 256, 128, 0), Some(82 * MS));
+        assert_eq!(costs.prefill_duration(GraphKind::Prefill, 256, 256, 0), Some(164 * MS));
+        let saved_partial_only = costs.retained_durations();
+        let p256_partial = saved_partial_only
+            .iter()
+            .find(|r| r.key == "Prefill:1:0:256:0:0")
+            .unwrap();
+        assert_eq!(
+            p256_partial.nanos, 0,
+            "narrow partial-only extrapolation must not persist as a full-chunk prior"
+        );
+
+        // Case 2: Once a full baseline is established, a post-TTL partial fill consistent with it
+        // caps upward extrapolation at the prior full baseline and persists that baseline.
+        costs.observe(&step(GraphKind::Prefill, 256, 256), make_test_timing(84 * MS));
+        costs.observe(&step(GraphKind::TerminalPrefill, 4096, 4096), make_test_timing(556 * MS));
+        costs.advance_to(TTL + 2_000, TTL);
+        costs.observe(&step(GraphKind::Prefill, 256, 128), make_test_timing(82 * MS));
+        costs.observe(&step(GraphKind::TerminalPrefill, 4096, 1024), make_test_timing(386 * MS));
+        assert_eq!(costs.prefill_duration(GraphKind::Prefill, 256, 128, 0), Some(82 * MS));
+        assert_eq!(costs.prefill_duration(GraphKind::Prefill, 256, 256, 0), Some(84 * MS));
+        assert_eq!(costs.prefill_duration(GraphKind::TerminalPrefill, 4096, 1024, 0), Some(386 * MS));
+        assert_eq!(costs.prefill_duration(GraphKind::TerminalPrefill, 4096, 4096, 0), Some(556 * MS));
+
+        let saved_after_ttl = costs.retained_durations();
+        let p256_saved = saved_after_ttl
+            .iter()
+            .find(|r| r.key == "Prefill:1:0:256:0:0")
+            .unwrap();
+        let t4096_saved = saved_after_ttl
+            .iter()
+            .find(|r| r.key == "TerminalPrefill:1:0:4096:0:0")
+            .unwrap();
+        assert_eq!(p256_saved.nanos, 84 * MS);
+        assert_eq!(t4096_saved.nanos, 556 * MS);
+
+        // Case 3: Extrapolation extends continuously above the prior full baseline instead of
+        // jumping discontinuously when a partial sample exceeds `full_cap_nanos` by 1 ms.
+        costs.advance_to(2 * TTL + 4_000, TTL);
+        costs.observe(&step(GraphKind::Prefill, 256, 128), make_test_timing(84 * MS));
+        assert_eq!(costs.prefill_duration(GraphKind::Prefill, 256, 256, 0), Some(84 * MS));
+        costs.advance_to(3 * TTL + 6_000, TTL);
+        costs.observe(&step(GraphKind::Prefill, 256, 128), make_test_timing(85 * MS));
+        assert_eq!(costs.prefill_duration(GraphKind::Prefill, 256, 256, 0), Some(86 * MS));
+        costs.advance_to(4 * TTL + 8_000, TTL);
+        costs.observe(&step(GraphKind::Prefill, 256, 128), make_test_timing(120 * MS));
+        assert_eq!(costs.prefill_duration(GraphKind::Prefill, 256, 256, 0), Some(156 * MS));
+
+        // Case 4: Two low-fill partial strata (fill_bin 0 + fill_bin 1, span >= 0.15) must stay
+        // capped at the prior full baseline and must not overwrite persisted `last_measured_full_nanos`
+        // either upward (steep secant) or downward (flat pair).
+        costs.advance_to(5 * TTL + 10_000, TTL);
+        costs.observe(&step(GraphKind::TerminalPrefill, 4096, 128), make_test_timing(150 * MS));
+        costs.observe(&step(GraphKind::TerminalPrefill, 4096, 1024), make_test_timing(386 * MS));
+        assert_eq!(costs.prefill_duration(GraphKind::TerminalPrefill, 4096, 4096, 0), Some(556 * MS));
+        let t4096_steep = costs
+            .retained_durations()
+            .into_iter()
+            .find(|r| r.key == "TerminalPrefill:1:0:4096:0:0")
+            .unwrap();
+        assert_eq!(t4096_steep.nanos, 556 * MS);
+
+        costs.advance_to(6 * TTL + 12_000, TTL);
+        costs.observe(&step(GraphKind::TerminalPrefill, 4096, 128), make_test_timing(150 * MS));
+        costs.observe(&step(GraphKind::TerminalPrefill, 4096, 1024), make_test_timing(150 * MS));
+        let t4096_flat = costs
+            .retained_durations()
+            .into_iter()
+            .find(|r| r.key == "TerminalPrefill:1:0:4096:0:0")
+            .unwrap();
+        assert_eq!(t4096_flat.nanos, 556 * MS);
+    }
+
+    #[test]
+    fn post_ttl_partial_prefill_uses_debiased_deep_context_baseline() {
+        const MS: u64 = 1_000_000;
+        const TTL: u64 = 30_000_000_000;
+        let graphs = vec![
+            make_test_graph("p4096", GraphKind::Prefill, 1, 4096),
+            make_test_graph("t1024", GraphKind::TerminalPrefill, 1, 1024),
+        ];
+        let step_at = |kind, cap, work, pos| ScheduledStep {
+            draft_tokens: 0,
+            kind,
+            batch_capacity: 1,
+            token_capacity: cap,
+            packed_token_capacity: 0,
+            mixed: None,
+            lanes: vec![super::super::ScheduledLane {
+                request: super::super::RequestHandle { slot: 0, generation: 1 },
+                start_position: pos,
+                tokens: work,
+            }],
+            requires_feedback: true,
+        };
+
+        let mut costs = ActionCosts::prepared(&graphs, 1).unwrap();
+        costs.advance_to(1_000, TTL);
+        // Prefill(4096) establishes theta2(4096) = 1.5 ms per 4K (6 ms shift for cap=1024 at 64K).
+        costs.observe(&step_at(GraphKind::Prefill, 4096, 4096, 0), make_test_timing(40 * MS));
+        costs.observe(&step_at(GraphKind::Prefill, 4096, 4096, 65_536), make_test_timing(64 * MS));
+        // TerminalPrefill(1024) runs full only at 64K (12 ms -> 6 ms de-biased zero-context baseline).
+        costs.observe(
+            &step_at(GraphKind::TerminalPrefill, 1024, 1024, 65_536),
+            make_test_timing(12 * MS),
+        );
+
+        // After TTL expiry, a narrow partial must cap and persist the 6 ms de-biased baseline.
+        costs.advance_to(TTL + 2_000, TTL);
+        costs.observe(
+            &step_at(GraphKind::TerminalPrefill, 1024, 256, 0),
+            make_test_timing(5 * MS),
+        );
+        assert_eq!(costs.prefill_duration(GraphKind::TerminalPrefill, 1024, 1024, 0), Some(6 * MS));
+        let t1024_saved = costs
+            .retained_durations()
+            .into_iter()
+            .find(|r| r.key == "TerminalPrefill:1:0:1024:0:0")
+            .unwrap();
+        assert_eq!(t1024_saved.nanos, 6 * MS);
     }
 }
