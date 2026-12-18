@@ -3,6 +3,7 @@
 
 """Recipe-free dynamic CLI parsing and RecipeParameters forwarding."""
 
+import json
 from contextlib import contextmanager
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -153,6 +154,58 @@ def test_derive_and_base_preparation_config_embed_parameters(tmp_path):
     assert config.prefill_chunk_size == 4096
     assert config.max_active == 4
     assert config.speculative_widths == (1, 2, 4)
+
+
+def test_reuse_requires_matching_heliopause():
+    with pytest.raises(UsageError, match="matching flare-heliopause"):
+        serve._preflight_weight_reuse(object(), None, None)
+
+
+@pytest.mark.parametrize("multi_host", [False, True])
+def test_reuse_rejects_incompatible_plan_before_preparation(tmp_path, monkeypatch, multi_host):
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text("")
+    configuration = Configuration.load(cfg_path)
+    recipe = _fixture_recipe()
+    model = ResolvedModel(recipe, recipe.checkpoints[0])
+    host = preparation.Host((_gpu(0), _gpu(1)), None)
+    args = parse_args(
+        ["export", "fixture-tp-model", "--config", str(cfg_path), "--gpus", "0,1", "--reuse-weights"],
+        recipes=(recipe,),
+    )
+    monkeypatch.setattr(serve.Configuration, "load", lambda _path: configuration)
+    monkeypatch.setattr(serve, "_publisher", lambda *_a, **_kw: None)
+    monkeypatch.setattr(serve, "resolve_model", lambda _cfg, _arg: model)
+    monkeypatch.setattr(serve.Host, "discover", lambda: host)
+    monkeypatch.setattr(serve, "fetch", lambda *a, **kw: pytest.fail("download started"))
+    monkeypatch.setattr(serve.environment, "apply", lambda *a: pytest.fail("preparation started"))
+
+    if multi_host:
+        from ignition.preparation import host_ranks
+
+        class Rendezvous:
+            def __init__(self, address, ranks, **kwargs):
+                assert ranks == 2
+
+            def accept(self, report):
+                return [host_ranks.local_topology(_gpu(i)) for i in range(2)]
+
+        args.gpus = "0"
+        args.ranks = 2
+        args.rendezvous = "127.0.0.1:12345"
+        monkeypatch.setattr(ResolvedModel, "cached", lambda *_: True)
+        monkeypatch.setattr(host_ranks, "HostRendezvous", Rendezvous)
+
+    class Source:
+        def validate_preparation(self, manifest, world_size, architecture):
+            assert json.loads(manifest)["recipe"] == recipe.name
+            assert world_size == 2
+            assert architecture == (12, 0)
+            raise ValueError("--reuse-weights requires compatible weights")
+
+    with pytest.raises(UsageError, match="--reuse-weights requires compatible weights"):
+        prepare = serve._export_hosts if multi_host else serve._prepare
+        prepare(args, weight_source=Source())
 
 
 def test_custom_recipe_parameters_forward_through_serve_and_bench(tmp_path, monkeypatch):

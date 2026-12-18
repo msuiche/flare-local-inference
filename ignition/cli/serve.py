@@ -975,12 +975,11 @@ def export(args) -> int:
                         kernel_cache=configuration.directory('kernel_cache'),
                         lcm_atom_dir=getattr(args, 'lcm_atom_dir', None),
                         lcm_shards=getattr(args, 'lcm_shards', None)):
-        if args.ranks > 1:
-            code, result = _export_hosts(args, destination=destination)
-        elif destination is not None:
-            code, result = _prepare(args, destination=destination)
-        else:
-            code, result = _prepare(args)
+        prepare = _export_hosts if args.ranks > 1 else _prepare
+        kwargs = {} if destination is None else {"destination": destination}
+        if weight_source is not None:
+            kwargs["weight_source"] = weight_source
+        code, result = prepare(args, **kwargs)
     if destination is not None:
         print(f'Exported core: {destination}')
         return code
@@ -990,7 +989,24 @@ def export(args) -> int:
     return code
 
 
-def _export_hosts(args, *, destination=None):
+def _preflight_weight_reuse(weight_source, model, plan):
+    if weight_source is None:
+        return None
+    from ignition.preparation.rebuild_manifest import from_plan
+
+    validate = getattr(weight_source, "validate_preparation", None)
+    if validate is None:
+        raise UsageError("--reuse-weights requires a matching flare-heliopause build. "
+                         "Rebuild or reinstall flare-heliopause for this Ignition version.")
+    manifest = from_plan(model, plan)
+    try:
+        validate(json.dumps(manifest), plan.world_size, plan.gpus[0].capability)
+    except ValueError as error:
+        raise UsageError(str(error)) from error
+    return manifest
+
+
+def _export_hosts(args, *, destination=None, weight_source=None):
     """Prepare one rank per host and collect a shared core snapshot on rank zero."""
     import uuid
 
@@ -1033,6 +1049,7 @@ def _export_hosts(args, *, destination=None):
         lcm_shards=lcm_shards,
     )
     plan = replace(plan, hub_cache=hub_cache)
+    manifest = _preflight_weight_reuse(weight_source, model, plan)
     environment.apply(configuration, local, plan.recipe.b12x_environment)
     options = _server_options(configuration, model, plan)
     options.pop("api_key")
@@ -1060,7 +1077,7 @@ def _export_hosts(args, *, destination=None):
             with phase(progress, "Export native cores", live=False) as stage:
                 from ignition.preparation.rebuild_manifest import from_plan
 
-                options['preparation_manifest'] = from_plan(model, plan)
+                options['preparation_manifest'] = manifest or from_plan(model, plan)
                 result = prepared.export(destination, options=options, export_id=uuid.uuid4().hex, images=recorder,
                                          storage=storage, publisher=_publisher(configuration, args, model, hub_cache),
                                          staging=configuration.directory("export_staging"),
@@ -1073,7 +1090,7 @@ def _export_hosts(args, *, destination=None):
         signals.__exit__(None, None, None)
 
 
-def _prepare(args, *, destination=None):
+def _prepare(args, *, destination=None, weight_source=None):
     from ignition.progress import StartupProgress, phase
 
     class Progress(StartupProgress):
@@ -1105,6 +1122,7 @@ def _prepare(args, *, destination=None):
         if plan.tuning_gpus:
             parts.append("tuning GPUs " + planning.format_gpus(gpu.index for gpu in plan.tuning_gpus))
         stage.update(" · ".join(parts))
+    manifest = _preflight_weight_reuse(weight_source, model, plan)
     if args.config is None and not configuration.exists:
         configuration.write_initial(model.checkpoint.alias, plan.concurrency)
     if not cached:
@@ -1161,7 +1179,7 @@ def _prepare(args, *, destination=None):
                     options.pop("api_key")
                     from ignition.preparation.rebuild_manifest import from_plan
 
-                    options['preparation_manifest'] = from_plan(model, plan)
+                    options['preparation_manifest'] = manifest or from_plan(model, plan)
                     result = export_core(prepared, recorder, storage, destination, options=options, publisher=publisher,
                                          progress=progress, console=progress.console,
                                          staging=configuration.directory("export_staging"))

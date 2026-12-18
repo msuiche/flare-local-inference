@@ -78,12 +78,27 @@ mod envelope_base64 {
 #[pyclass(module = "flare_heliopause")]
 pub(crate) struct NativeWeightSource {
     pub(crate) source: Source,
+    catalog: protection::VerifiedCore,
     // The entry's hardlinks retain all payloads without one open file per weight.
     _entry: cache::Entry,
 }
 
 #[pymethods]
 impl NativeWeightSource {
+    fn validate_preparation(
+        &self,
+        manifest: &str,
+        world_size: usize,
+        architecture: Vec<i32>,
+    ) -> PyResult<()> {
+        let check = || -> Result<()> {
+            let expected = parse_preparation(&serde_json::from_str(manifest)?)?;
+            Source::select_deployment(&self.catalog, &expected, world_size, &architecture)?;
+            Ok(())
+        };
+        check().map_err(|error| PyValueError::new_err(error.to_string()))
+    }
+
     fn metadata(&self) -> PyResult<String> {
         serde_json::to_string(&self.source)
             .map_err(|error| PyValueError::new_err(error.to_string()))
@@ -205,6 +220,7 @@ pub(crate) fn open_source(
         });
     }
     Ok(NativeWeightSource {
+        catalog,
         source: Source {
             envelope: metadata.envelope,
             external_bodies,
@@ -258,18 +274,19 @@ pub(crate) fn numeric_ranges(
     Ok(super::reachability::merge_ranges(ranges))
 }
 
+fn parse_preparation(value: &serde_json::Value) -> Result<super::wire::PreparationManifest> {
+    let manifest = super::binding::message("PreparationManifest", value)?;
+    helios_core::runtime_core::validate_preparation_manifest(&manifest)?;
+    Ok(manifest)
+}
+
 #[allow(deprecated)]
 fn expected_preparation(source: &Source) -> Result<super::wire::PreparationManifest> {
     match (&source.preparation_manifest, &source.rebuild_manifest) {
         (Some(_), Some(_)) => Err(invalid(
             "--reuse-weights cannot specify both preparation_manifest and deprecated rebuild_manifest",
         )),
-        (Some(value), None) => {
-            let manifest: super::wire::PreparationManifest =
-                super::binding::message("PreparationManifest", value)?;
-            helios_core::runtime_core::validate_preparation_manifest(&manifest)?;
-            Ok(manifest)
-        }
+        (Some(value), None) => parse_preparation(value),
         (None, Some(value)) => {
             let legacy: super::wire::RebuildManifest =
                 super::binding::message("RebuildManifest", value)?;
@@ -347,7 +364,6 @@ impl Source {
         )))
     }
 
-    #[allow(deprecated)]
     fn deployment(
         &self,
         request: &CaptureRequest,
@@ -361,12 +377,35 @@ impl Source {
             &self.publishers,
             protection::Selection::Catalog,
         )?;
+        let deployment = Self::select_deployment(
+            &shared,
+            &expected,
+            request.world_size,
+            &output.index.ranks[0].architecture,
+        )?;
+        Ok(protection::verify_with_bodies(
+            &self.envelope,
+            bodies,
+            &self.publishers,
+            protection::Selection::Deployment {
+                deployment,
+                rank: Some(request.rank as u32),
+            },
+        )?)
+    }
+
+    // Preflight and publication must accept the same signed deployment metadata.
+    #[allow(deprecated)]
+    fn select_deployment(
+        shared: &protection::VerifiedCore,
+        expected: &super::wire::PreparationManifest,
+        world_size: usize,
+        architecture: &[i32],
+    ) -> Result<usize> {
         let mut incompatible = false;
         for deployment in 0..shared.deployment_count() {
             let body = shared.deployment_body(deployment)?;
-            if body.tensor_parallel as usize != request.world_size
-                || body.architecture != output.index.ranks[0].architecture
-            {
+            if body.tensor_parallel as usize != world_size || body.architecture != architecture {
                 continue;
             }
             let Some(previous) = helios_core::runtime_core::resolve_preparation(
@@ -377,24 +416,16 @@ impl Source {
                 incompatible = true;
                 continue;
             };
-            if !helios_core::runtime_core::compatible_for_weight_reuse(previous.as_ref(), &expected)
+            if !helios_core::runtime_core::compatible_for_weight_reuse(previous.as_ref(), expected)
             {
                 incompatible = true;
                 continue;
             }
-            return Ok(protection::verify_with_bodies(
-                &self.envelope,
-                bodies,
-                &self.publishers,
-                protection::Selection::Deployment {
-                    deployment,
-                    rank: Some(request.rank as u32),
-                },
-            )?);
+            return Ok(deployment);
         }
         if incompatible {
             return Err(invalid(
-                "--reuse-weights requires the same recipe, checkpoint revision, tensor-parallel size, and weight conversion settings",
+                "--reuse-weights requires the same recipe, checkpoint revision, tensor-parallel size, and weight conversion settings (including requested draft weights)",
             ));
         }
         Err(invalid(
@@ -3434,6 +3465,22 @@ mod tests {
                 {"key": "online_mxfp8_scope", "scope": "PREPARATION_PARAMETER_SCOPE_TARGET_WEIGHT", "value": {"string_value": "all"}}
             ]
         });
+
+        let mut expected = super::parse_preparation(&metadata["preparation_manifest"])?;
+        let select = |manifest: &wire::PreparationManifest, size, arch: &[i32]| {
+            super::Source::select_deployment(&source.catalog, manifest, size, arch)
+        };
+        select(&expected, 1, &[12, 0])?;
+        assert!(select(&expected, 2, &[12, 0]).is_err());
+        assert!(select(&expected, 1, &[9, 0]).is_err());
+        expected.parameters.push(wire::PreparationParameter {
+            key: "speculation.method".into(),
+            scope: wire::PreparationParameterScope::DraftWeight as i32,
+            value: Some(wire::PreparationValue {
+                value: Some(wire::preparation_value::Value::StringValue("dfly2".into())),
+            }),
+        });
+        assert!(select(&expected, 1, &[12, 0]).is_err());
 
         let second_bundle = make_bundle(
             vec![
