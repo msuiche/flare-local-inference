@@ -57,6 +57,9 @@ pub struct Prompt {
     /// Retain the last eligible interior message boundary as the conversation anchor
     /// under nonzero `checkpoint_extra_work_fraction`.
     pub preserve_message_anchor: bool,
+    /// Defer splitting an observed ephemeral-tail anchor on cached continuations when the
+    /// split overhead exceeds the newly added prefix's marginal prefill duration.
+    pub defer_uneconomical_anchor: bool,
 }
 
 #[derive(Clone)]
@@ -4356,6 +4359,9 @@ impl<'a> Worker<'a> {
             if incoming.fanout_leader.is_some() {
                 self.scheduler.require_prompt_endpoint_checkpoint(handle)?;
             }
+            if incoming.prompt.defer_uneconomical_anchor {
+                self.scheduler.set_defer_uneconomical_anchor(handle)?;
+            }
             self.scheduler.set_arrival(
                 handle,
                 incoming.arrival_ns,
@@ -7823,6 +7829,7 @@ mod tests {
                 grammar: None,
                 tml_guard: None,
                 preserve_message_anchor: false,
+                defer_uneconomical_anchor: false,
             },
             derived_cache_salt: None,
             events,

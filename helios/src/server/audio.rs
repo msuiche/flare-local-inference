@@ -1296,6 +1296,7 @@ async fn handle_speech(
         logprob_token_ids: Vec::new(),
         prompt_logprobs: false,
         preserve_message_anchor: false,
+        defer_uneconomical_anchor: false,
     };
 
     let mut generation = runtime.generate(prompt)?;
@@ -1726,6 +1727,7 @@ mod tests {
             logprob_token_ids: vec![],
             prompt_logprobs: false,
             preserve_message_anchor: false,
+            defer_uneconomical_anchor: false,
         };
 
         // Ordinary non-speech salt borrows without allocation.
@@ -2751,6 +2753,7 @@ mod tests {
                 shutdown_tx: tokio::sync::watch::channel(false).0,
                 admin_lock: Arc::new(tokio::sync::Mutex::new(())),
                 in_flight_wake: Mutex::new(None),
+                chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
             });
             let app = super::super::router(state.clone(), &served_names, max_body_bytes);
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

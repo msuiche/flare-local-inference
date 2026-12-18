@@ -1274,6 +1274,26 @@ def main():
                  "accounting.budgeted_anchor = None;",
                  "multi-chunk prefill must retain budgeted-anchor prompt-end fallback"),
             ])
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler/checkpoints.rs",
+                "scheduler::checkpoints::tests::defer_uneconomical_anchor_retains_deferred_prompt_end_across_multi_chunk_prefill",
+                [
+                    (
+                        "dropped multi-chunk deferred-anchor latch",
+                        "                } else if request.defer_uneconomical_anchor\n"
+                        "                    && request.prefix_tokens != raw_anchor as u64\n"
+                        "                    && let Some((latched_raw, latched_prompt, chosen)) =\n"
+                        "                        accounting.budgeted_anchor\n"
+                        "                    && latched_raw == raw_anchor\n"
+                        "                    && latched_prompt == request.prompt_tokens\n"
+                        "                {\n"
+                        "                    (chosen, 0)\n",
+                        "                } else if false {\n                    (raw_anchor, 0)\n",
+                        "chunk after raw_anchor must preserve deferred anchor latch",
+                    ),
+                ],
+            )
             check_mutations(cargo, ROOT / "helios/src/async_transfer/scheduler.rs", CHECKS[8][1], [
                 ("unconfirmed async transfer drain",
                  "if stream_drained\n                    && self.inflight_io.is_empty()\n                    && self.inflight_dma.is_empty()\n                    && self.inflight_d2h.is_empty()\n                {\n                    self.state = ChannelState::Stopped;",

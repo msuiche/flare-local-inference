@@ -237,6 +237,7 @@ impl Fixture {
             logprob_token_ids: vec![],
             prompt_logprobs: false,
             preserve_message_anchor: false,
+            defer_uneconomical_anchor: false,
             ignore_eos: false,
             cache_salt: None,
             grammar: None,
@@ -5394,6 +5395,7 @@ fn http_state_for_manifest(
         ingress_slots: Arc::new(Semaphore::new(4)),
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
+        chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
         max_body_bytes: 65536,
         frontend_capacity: 1,
         ingress_capacity: 4,
@@ -10170,6 +10172,224 @@ fn async_grammar_admits_selene_inbound_prefix_hit_and_preserves_grammar_across_r
         saw_failed,
         "missing evaluator during requeue must fail request closed instead of requeuing unconstrained"
     );
+}
+
+#[test]
+fn prefix_invariant_reasoning_template_clears_preserve_message_anchor_and_passes_admission() {
+    use crate::model::contract::{ReasoningParser, ReasoningParserKind};
+    use crate::output::tagged::OutputStart;
+    use crate::server::protocol::{Protocol, decode};
+    use serde_json::json;
+
+    let invariant_tpl = concat!(
+        "{%- for m in messages -%}",
+        "{{- '<|s|>' + m.role + '\n' -}}",
+        "{%- if m.role == 'assistant' -%}",
+        "{{- '<think>' + (m.reasoning_content | default('')) + '</think>' + m.content -}}",
+        "{%- else -%}{{- m.content -}}{%- endif -%}",
+        "{{- '<|e|>\n' -}}{%- mark -%}{%- endfor -%}",
+        "{%- if add_generation_prompt -%}{{- '<|s|>assistant\n<think>' -}}{%- endif -%}",
+    );
+    let mut fixture = Fixture::with_template(
+        invariant_tpl.as_bytes(),
+        &["<eos>", "<|s|>", "<|e|>", "<think>", "</think>"],
+        &[],
+    );
+    fixture.config.contract.frontend.assistant_marker = "<|s|>assistant".into();
+    fixture.config.contract.frontend.reasoning = Some(ReasoningParser {
+        kind: ReasoningParserKind::ThinkTags,
+        open: "<think>".into(),
+        close: "</think>".into(),
+        wrapping_newlines: 0,
+        terminal_markers: vec![],
+    });
+    for graph in &mut fixture.config.contract.graphs {
+        graph.inputs.retain(|b| !b.buffer.contains("image") && !b.buffer.contains("vision"));
+    }
+
+    let decoded = decode(
+        Protocol::Chat,
+        json!({
+            "model": "qwen-worker-phases",
+            "messages": [
+                {"role": "system", "content": "a"},
+                {"role": "user", "content": "b"}
+            ],
+            "add_generation_prompt": true,
+            "max_tokens": 4
+        }),
+        false,
+    )
+    .unwrap();
+    let compiler = crate::grammar::GrammarCompiler::new(
+        fixture.frontend.tokenizer(),
+        fixture.config.contract.vocabulary,
+        &fixture.config.eos_token_ids,
+        &[],
+    )
+    .unwrap();
+    let prepared = crate::server::request::prepare_inference(
+        &fixture.frontend,
+        None,
+        &compiler,
+        &fixture.config,
+        &decoded.request,
+        0,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        prepared.output.as_ref().unwrap().content.start,
+        OutputStart::Reasoning
+    );
+    assert!(
+        !prepared.prompt.preserve_message_anchor,
+        "prefix-invariant reasoning generation prompt must not force interior anchor split"
+    );
+    assert!(
+        prepared
+            .prompt
+            .message_boundaries
+            .iter()
+            .all(|&b| b > 0 && b < prepared.prompt.tokens.len()),
+        "message boundaries must remain strictly within prompt token range"
+    );
+    crate::model::admission::validate_prompt(&fixture.config, &prepared.prompt)
+        .expect("prepared prompt must pass model contract admission validation");
+}
+
+#[test]
+fn chat_prefix_cache_promotes_lru_and_enforces_budgets() {
+    let fixture = Fixture::new();
+    let make_prefix = |s: &str| {
+        let msgs = [serde_json::json!({"role": "user", "content": s})];
+        Arc::new(
+            fixture
+                .frontend
+                .render_chat_with_prefix(&msgs, &serde_json::Map::new(), None)
+                .unwrap()
+                .1
+                .unwrap(),
+        )
+    };
+    let mut cache = crate::server::http::ChatPrefixCache::default();
+    for i in 0..16u64 {
+        cache.store(i, 100 + i, make_prefix("hello"));
+    }
+    // Lookup promotes entry 0 to MRU; entry 1 becomes LRU.
+    assert!(cache.lookup(0, 9999).is_some());
+    cache.store(999, 1999, make_prefix("world"));
+    assert!(cache.lookup(0, 9999).is_some(), "MRU entry 0 must survive capacity eviction");
+    assert!(cache.lookup(1, 101).is_none(), "LRU entry 1 must be evicted");
+    // Head-key fallback matches when full_key differs.
+    assert!(cache.lookup(7777, 1999).is_some());
+}
+
+#[test]
+fn trailing_message_mutated_pops_only_final_message_boundary_when_generation_prompt_follows() {
+    use crate::server::protocol::{Protocol, decode};
+    use serde_json::json;
+
+    let tpl = concat!(
+        "{%- for m in messages -%}",
+        "{{- '<|s|>' + m.role + '\n' + m.content + '<|e|>\n' -}}{%- mark -%}",
+        "{%- endfor -%}",
+        "{%- if add_generation_prompt -%}{{- '<|s|>assistant\n' -}}{%- endif -%}",
+    );
+    let mut fixture = Fixture::with_template(tpl.as_bytes(), &["<eos>", "<|s|>", "<|e|>"], &[]);
+    for graph in &mut fixture.config.contract.graphs {
+        graph
+            .inputs
+            .retain(|b| !b.buffer.contains("image") && !b.buffer.contains("vision"));
+    }
+    let compiler = crate::grammar::GrammarCompiler::new(
+        fixture.frontend.tokenizer(),
+        fixture.config.contract.vocabulary,
+        &fixture.config.eos_token_ids,
+        &[],
+    )
+    .unwrap();
+
+    let turn0_msgs = json!([
+        {"role": "system", "content": "S"},
+        {"role": "user", "content": "U0"},
+        {"role": "user", "content": "E0"}
+    ]);
+    let turn1_msgs = json!([
+        {"role": "system", "content": "S"},
+        {"role": "user", "content": "U0"},
+        {"role": "assistant", "content": "A0"},
+        {"role": "user", "content": "U1"},
+        {"role": "user", "content": "E1"}
+    ]);
+
+    for add_gen in [false, true] {
+        let d0 = decode(
+            Protocol::Chat,
+            json!({"model": "m", "messages": turn0_msgs, "add_generation_prompt": add_gen, "max_tokens": 2}),
+            false,
+        )
+        .unwrap();
+        let d1 = decode(
+            Protocol::Chat,
+            json!({"model": "m", "messages": turn1_msgs, "add_generation_prompt": add_gen, "max_tokens": 2}),
+            false,
+        )
+        .unwrap();
+        let p0 = crate::server::request::prepare_validated_inference_with_prefix(
+            &fixture.frontend,
+            None,
+            &compiler,
+            &fixture.config,
+            &d0.request,
+            0,
+            false,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        let p1_plain = crate::server::request::prepare_validated_inference_with_prefix(
+            &fixture.frontend,
+            None,
+            &compiler,
+            &fixture.config,
+            &d1.request,
+            0,
+            false,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        let p1_mut = crate::server::request::prepare_validated_inference_with_prefix(
+            &fixture.frontend,
+            None,
+            &compiler,
+            &fixture.config,
+            &d1.request,
+            0,
+            false,
+            None,
+            p0.prefix.as_ref(),
+            true,
+        )
+        .unwrap();
+        assert!(p1_mut.prompt.preserve_message_anchor);
+        assert!(p1_mut.prompt.defer_uneconomical_anchor);
+        if add_gen {
+            assert_eq!(
+                p1_mut.prompt.message_boundaries.len(),
+                p1_plain.prompt.message_boundaries.len() - 1,
+                "with add_generation_prompt=true, ephemeral trailing boundary must be popped"
+            );
+        } else {
+            assert_eq!(
+                p1_mut.prompt.message_boundaries, p1_plain.prompt.message_boundaries,
+                "with add_generation_prompt=false, durable penultimate boundary must remain"
+            );
+        }
+    }
 }
 
 #[test]
@@ -15399,6 +15619,7 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
         ingress_slots: Arc::new(Semaphore::new(4)),
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
+        chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
         max_body_bytes: 65536,
         frontend_capacity: 1,
         ingress_capacity: 4,
@@ -15743,6 +15964,7 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
         ingress_slots: Arc::new(Semaphore::new(4)),
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
+        chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
         max_body_bytes: 65536,
         frontend_capacity: 1,
         ingress_capacity: 4,
@@ -16570,6 +16792,7 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
         shutdown_tx: shutdown_tx.clone(),
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
+        chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
     });
 
     let idle_state = state.clone();
@@ -16887,6 +17110,7 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
         shutdown_tx: shutdown_tx.clone(),
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
+        chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
     });
 
     let router = super::super::router(state.clone(), &[], 65536);
@@ -17070,6 +17294,7 @@ async fn idle_sleep_loop_exits_once_on_permanent_feature_error() {
         shutdown_tx,
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
+        chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
     });
 
     tokio::time::timeout(
@@ -17374,6 +17599,7 @@ async fn idle_sleep_loop_rechecks_ingress_and_activity_inside_accepting_lock() {
         shutdown_tx: shutdown_tx.clone(),
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
+        chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
     });
 
     let loop_task = tokio::spawn(super::super::idle_sleep_loop(state.clone(), idle_timeout));
@@ -17985,6 +18211,7 @@ impl ControlledWakeHarness {
             shutdown_tx: shutdown_tx.clone(),
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
+            chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
         });
 
         let router = super::super::router(state.clone(), &[], 65536);

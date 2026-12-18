@@ -412,6 +412,7 @@ struct HttpState {
     /// Shared in-flight auto-wake handle so concurrent callers coalesce onto one
     /// detached wake task and cancelling any caller never drops admission restoration.
     in_flight_wake: Mutex<Option<AutoWakeReceiver>>,
+    chat_prefixes: Mutex<http::ChatPrefixCache>,
 }
 
 type AutoWakeResult = std::result::Result<(), (StatusCode, String)>;
@@ -799,6 +800,7 @@ impl Server {
             shutdown_tx: shutdown_watch_tx,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
+            chat_prefixes: Mutex::new(http::ChatPrefixCache::default()),
         });
         let server_state = state.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);

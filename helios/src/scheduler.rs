@@ -316,6 +316,7 @@ pub struct LiveRequest {
     /// rather than synchronous host-uploaded masks.
     pub async_grammar: bool,
     pub preserve_message_anchor: bool,
+    pub defer_uneconomical_anchor: bool,
     pub capture_prompt_endpoint: bool,
     pub error_code: Option<i64>,
     prompt_logprobs: bool,
@@ -2407,6 +2408,13 @@ impl RequestScheduler {
         Ok(())
     }
 
+    /// Marks an observed ephemeral-tail anchor as deferrable on cached continuations when
+    /// splitting costs strictly more than the newly added prefix's marginal prefill duration.
+    pub fn set_defer_uneconomical_anchor(&mut self, handle: RequestHandle) -> Result<()> {
+        self.request_mut(handle)?.defer_uneconomical_anchor = true;
+        Ok(())
+    }
+
     /// Number of submitted frames awaiting completion across all modalities.
     pub fn outstanding_frames(&self) -> usize {
         self.submissions.len()
@@ -3078,6 +3086,7 @@ impl RequestScheduler {
             grammar_constrained: spec.grammar_constrained,
             async_grammar: false,
             preserve_message_anchor: spec.preserve_message_anchor,
+            defer_uneconomical_anchor: false,
             capture_prompt_endpoint: false,
             prompt_logprobs: spec.prompt_logprobs,
             execution_limit: execution_limit as u64,
@@ -4559,15 +4568,16 @@ impl RequestScheduler {
                         self.snapshot_discovery = None;
                     }
                 } else if kind == GraphKind::Snapshot {
-                    if request.boundary_capture.is_some() {
+                    let is_boundary = request.boundary_capture.is_some();
+                    if is_boundary {
                         boundaries.push(lane.request);
                     } else {
                         request.terminal_snapshot_ready = true;
                         request.phase = RequestPhase::Finishing;
                         self.stats.checkpoint_endpoint_captures += 1;
-                        if self.snapshot_discovery == Some(lane.request) {
-                            self.snapshot_discovery = None;
-                        }
+                    }
+                    if self.snapshot_discovery == Some(lane.request) {
+                        self.snapshot_discovery = None;
                     }
                 } else {
                     if kind == GraphKind::Vision {
@@ -4772,7 +4782,24 @@ impl RequestScheduler {
                 self.request(handle)?.window_snapshot
             } else if let Some(capture) = armed {
                 if self.checkpoint_copy_allowed(handle, capture)? {
-                    self.request_mut(handle)?.checkpoint_copy_ns = capture.copy_ns;
+                    let is_unconditional = Self::is_unconditional_checkpoint_copy(
+                        self.request(handle)?,
+                        capture,
+                    );
+                    let measured_copy_ns = self.costs.measured_duration(GraphKind::Snapshot, 1);
+                    if !is_unconditional && measured_copy_ns.is_none() {
+                        self.snapshot_discovery = Some(handle);
+                    }
+                    let copy_ns = if !is_unconditional && capture.copy_ns == 0 {
+                        measured_copy_ns.unwrap_or(0)
+                    } else {
+                        capture.copy_ns
+                    };
+                    let request = self.request_mut(handle)?;
+                    if copy_ns > capture.copy_ns {
+                        request.checkpoints.reserve_copy(copy_ns - capture.copy_ns);
+                    }
+                    request.checkpoint_copy_ns = copy_ns;
                     Some(capture.snapshot)
                 } else {
                     self.request_mut(handle)?.checkpoints.refund_copy(capture.copy_ns);
