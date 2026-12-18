@@ -35,6 +35,7 @@ const DISK_BATCH_SCRATCH_MAX_BYTES: usize = 8 << 20;
 const PARALLEL_GATHER_MIN_ROWS: usize = 2048;
 const MAX_GATHER_THREADS: usize = 36;
 const PREFETCH_DISTANCE: usize = 8;
+const LOOKUP_PREFETCH_DISTANCE: usize = 16;
 const GATHER_BYTES_PER_THREAD: usize = 128 << 10;
 
 /// Aggregate concurrency limiter shared across all Engram startup loader groups, tables, and
@@ -1308,6 +1309,27 @@ impl Drop for DiskTimings<'_> {
 }
 
 impl DiskReader {
+    #[cfg(test)]
+    fn test_stub(stats: Arc<Stats>) -> Self {
+        Self {
+            #[cfg(unix)]
+            lanes: Vec::new(),
+            #[cfg(windows)]
+            windows: windows::Readers::empty(),
+            #[cfg(unix)]
+            _files: Vec::new(),
+            fragments: Vec::new(),
+            reads: Vec::new(),
+            resident_scales: None,
+            max_batch_rows: 0,
+            batch_reqs: Vec::new(),
+            batch_unique_ids: Vec::new(),
+            batch_groups: Vec::new(),
+            batch_scratch: Vec::new(),
+            stats,
+        }
+    }
+
     fn from_files_with_depth(
         files: &[Arc<File>],
         stats: Arc<Stats>,
@@ -1518,7 +1540,7 @@ impl DiskReader {
 }
 
 #[inline]
-fn prefetch_read(ptr: *const u8) {
+pub(super) fn prefetch_read(ptr: *const u8) {
     #[cfg(target_arch = "aarch64")]
     unsafe {
         std::arch::asm!(
@@ -1533,6 +1555,15 @@ fn prefetch_read(ptr: *const u8) {
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let _ = ptr;
+}
+
+#[inline]
+fn prefetch_row(ptr: *const u8, bytes: usize) {
+    let mut offset = 0usize;
+    while offset < bytes {
+        prefetch_read(ptr.wrapping_add(offset));
+        offset += 64;
+    }
 }
 
 fn gather_thread_count(work_items: usize) -> usize {
@@ -1613,40 +1644,53 @@ pub(super) struct CachedReader {
     max_rows: usize,
 }
 
-fn copy_cached_hits_slice(
+#[inline]
+fn for_each_prefetched_hit(
     hits: &[(usize, usize, usize)],
-    requests: &[(i64, usize)],
-    output_base: usize,
-    scale_base: usize,
-    weights: usize,
-    scales: usize,
+    row_bytes: usize,
+    mut copy: impl FnMut(&[u8], usize, usize),
 ) {
+    for &(source, _, _) in hits.iter().take(PREFETCH_DISTANCE) {
+        prefetch_row(source as *const u8, row_bytes);
+    }
     for (index, &(source, begin, end)) in hits.iter().enumerate() {
         if let Some(&(next_source, _, _)) = hits.get(index + PREFETCH_DISTANCE) {
-            prefetch_read(next_source as *const u8);
+            prefetch_row(next_source as *const u8, row_bytes);
         }
-        // SAFETY: `source` addresses one immutable cached row of `weights + scales`
+        // SAFETY: `source` addresses one immutable cached row of `row_bytes`
         // bytes while no thread mutates `RowCache`.
-        let row = unsafe { std::slice::from_raw_parts(source as *const u8, weights + scales) };
-        for &(_, target) in &requests[begin..end] {
-            // SAFETY: Request groups partition `requests` by unique row ID, so each
-            // `target` output row is written by at most one thread.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    row.as_ptr(),
-                    (output_base + target * weights) as *mut u8,
-                    weights,
-                );
-                if scales > 0 {
-                    std::ptr::copy_nonoverlapping(
-                        row.as_ptr().add(weights),
-                        (output_base + scale_base + target * scales) as *mut u8,
-                        scales,
-                    );
-                }
+        let row = unsafe { std::slice::from_raw_parts(source as *const u8, row_bytes) };
+        copy(row, begin, end);
+    }
+}
+
+fn run_parallel_hit_copy<F>(hits: &[(usize, usize, usize)], copy_slice: F)
+where
+    F: Fn(&[(usize, usize, usize)]) + Sync,
+{
+    let threads = gather_thread_count(hits.len());
+    if threads <= 1 {
+        copy_slice(hits);
+        return;
+    }
+    let chunk = hits.len().div_ceil(threads);
+    std::thread::scope(|scope| {
+        let copy_slice = &copy_slice;
+        let mut parts = hits.chunks(chunk);
+        let first = parts.next().unwrap_or(&[]);
+        for part in parts {
+            if std::thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    crate::os::unpin_current_thread();
+                    copy_slice(part);
+                })
+                .is_err()
+            {
+                copy_slice(part);
             }
         }
-    }
+        copy_slice(first);
+    });
 }
 
 fn copy_cached_hits(
@@ -1659,22 +1703,76 @@ fn copy_cached_hits(
 ) {
     let scale_base = total_rows * weights;
     let output_base = output.as_mut_ptr() as usize;
-    let threads = gather_thread_count(hits.len());
-    if threads <= 1 {
-        copy_cached_hits_slice(hits, requests, output_base, scale_base, weights, scales);
-        return;
-    }
-    let chunk = hits.len().div_ceil(threads);
-    std::thread::scope(|scope| {
-        let mut parts = hits.chunks(chunk);
-        let first = parts.next().unwrap_or(&[]);
-        for part in parts {
-            scope.spawn(move || {
-                crate::os::unpin_current_thread();
-                copy_cached_hits_slice(part, requests, output_base, scale_base, weights, scales);
-            });
-        }
-        copy_cached_hits_slice(first, requests, output_base, scale_base, weights, scales);
+    let row_bytes = weights + scales;
+    run_parallel_hit_copy(hits, |slice| {
+        for_each_prefetched_hit(slice, row_bytes, |row, begin, end| {
+            for &(_, target) in &requests[begin..end] {
+                // SAFETY: Request groups partition `requests` by unique row ID, so each
+                // `target` output row is written by at most one thread.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        row.as_ptr(),
+                        (output_base + target * weights) as *mut u8,
+                        weights,
+                    );
+                    if scales > 0 {
+                        std::ptr::copy_nonoverlapping(
+                            row.as_ptr().add(weights),
+                            (output_base + scale_base + target * scales) as *mut u8,
+                            scales,
+                        );
+                    }
+                }
+            }
+        });
+    });
+}
+
+/// Stage cached hits into coalesced per-lane destination buffers.
+///
+/// # Safety
+/// Every active lane in `lane_offsets` must have a valid `destinations[lane].0` weights buffer
+/// sized for `(lane_offsets[lane + 1] - lane_offsets[lane]) * weights` bytes, and when
+/// `scales > 0`, a valid `destinations[lane].1 == Some(ptr)` scales buffer sized for
+/// `(lane_offsets[lane + 1] - lane_offsets[lane]) * scales` bytes. Each `hits` source pointer
+/// must remain valid and immutable for `weights + scales` bytes while this call runs, and request
+/// groups must partition `requests` by unique row ID so destination rows are pairwise disjoint.
+unsafe fn copy_cached_hits_lanes(
+    hits: &[(usize, usize, usize)],
+    requests: &[(i64, usize)],
+    lane_offsets: &[usize],
+    destinations: [(usize, Option<usize>); MAX_COALESCED_LANES],
+    weights: usize,
+    scales: usize,
+) {
+    let row_bytes = weights + scales;
+    run_parallel_hit_copy(hits, |slice| {
+        for_each_prefetched_hit(slice, row_bytes, |cached_row, begin, end| {
+            let weights_row = &cached_row[..weights];
+            let scales_row = &cached_row[weights..];
+            for &(_, flat_row) in &requests[begin..end] {
+                let (lane, row_index) = locate_lane_row(lane_offsets, flat_row);
+                let (weights_base, scales_base) = destinations[lane];
+                // SAFETY: Caller guarantees each lane slice covers its row count and request
+                // groups partition `requests` by unique row ID, so every `(lane, row_index)`
+                // destination row is written by at most one thread.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        weights_row.as_ptr(),
+                        (weights_base + row_index * weights) as *mut u8,
+                        weights,
+                    );
+                    if scales > 0 {
+                        let scales_base = scales_base.expect("validated scale lane destination");
+                        std::ptr::copy_nonoverlapping(
+                            scales_row.as_ptr(),
+                            (scales_base + row_index * scales) as *mut u8,
+                            scales,
+                        );
+                    }
+                }
+            }
+        });
     });
 }
 
@@ -1766,6 +1864,55 @@ impl CachedReader {
         self.miss_ids.clear();
     }
 
+    fn record_lookup(&mut self, id: i64, hash: u64, begin: usize, end: usize) -> u64 {
+        if let Some(payload) = self.cache.get_hashed(id, hash) {
+            self.hit_groups
+                .push((payload.as_ptr() as usize, begin, end));
+            1
+        } else {
+            self.miss_ids.push(id);
+            self.miss_groups.push((begin, end));
+            0
+        }
+    }
+
+    /// Resolve unique runs in sorted `requests` into hit and miss groups while prefetching
+    /// candidate cache sets and updating cache usage counters in ascending ID order.
+    fn lookup_sorted_requests(&mut self) -> u64 {
+        let len = self.requests.len();
+        let mut ring = [(0i64, 0u64, 0usize, 0usize); LOOKUP_PREFETCH_DISTANCE];
+        let mut head = 0usize;
+        let mut pending = 0usize;
+        let mut hits = 0u64;
+        let mut begin = 0usize;
+        while begin < len {
+            let id = self.requests[begin].0;
+            let mut end = begin + 1;
+            while end < len && self.requests[end].0 == id {
+                end += 1;
+            }
+            let hash = RowCache::hash(id);
+            self.cache.prefetch_lookup(hash);
+            if pending == LOOKUP_PREFETCH_DISTANCE {
+                let (old_id, old_hash, old_begin, old_end) = ring[head];
+                head = (head + 1) % LOOKUP_PREFETCH_DISTANCE;
+                pending -= 1;
+                hits += self.record_lookup(old_id, old_hash, old_begin, old_end);
+            }
+            let tail = (head + pending) % LOOKUP_PREFETCH_DISTANCE;
+            ring[tail] = (id, hash, begin, end);
+            pending += 1;
+            begin = end;
+        }
+        while pending > 0 {
+            let (old_id, old_hash, old_begin, old_end) = ring[head];
+            head = (head + 1) % LOOKUP_PREFETCH_DISTANCE;
+            pending -= 1;
+            hits += self.record_lookup(old_id, old_hash, old_begin, old_end);
+        }
+        hits
+    }
+
     /// Populate `output` from cached hits and direct-I/O misses without inserting
     /// misses into the row cache yet. Returns `true` when [`Self::commit_misses`]
     /// must insert the fetched misses after the caller signals the consumer.
@@ -1799,21 +1946,7 @@ impl CachedReader {
             }
         }
         self.requests.sort_unstable_by_key(|&(id, _)| id);
-        let mut begin = 0;
-        let mut hits = 0;
-        while begin < self.requests.len() {
-            let id = self.requests[begin].0;
-            let end = begin + self.requests[begin..].partition_point(|&(next, _)| next == id);
-            if let Some(payload) = self.cache.get(id) {
-                hits += 1;
-                self.hit_groups
-                    .push((payload.as_ptr() as usize, begin, end));
-            } else {
-                self.miss_ids.push(id);
-                self.miss_groups.push((begin, end));
-            }
-            begin = end;
-        }
+        let hits = self.lookup_sorted_requests();
         copy_cached_hits(
             &self.hit_groups,
             &self.requests,
@@ -1930,40 +2063,27 @@ impl CachedReader {
             }
         }
         self.requests.sort_unstable_by_key(|&(id, _)| id);
-        let mut begin = 0;
-        let mut hits = 0u64;
-        while begin < self.requests.len() {
-            let id = self.requests[begin].0;
-            let end = begin + self.requests[begin..].partition_point(|&(next, _)| next == id);
-            if let Some(payload) = self.cache.get(id) {
-                hits += 1;
-                self.hit_groups
-                    .push((payload.as_ptr() as usize, begin, end));
-            } else {
-                self.miss_ids.push(id);
-                self.miss_groups.push((begin, end));
-            }
-            begin = end;
+        let hits = self.lookup_sorted_requests();
+        let mut destinations = [(0usize, None); MAX_COALESCED_LANES];
+        for (lane, output) in lane_outputs.iter_mut().enumerate() {
+            destinations[lane].0 = output.weights.as_mut_ptr() as usize;
+            destinations[lane].1 = output
+                .scales
+                .as_deref_mut()
+                .map(|scales| scales.as_mut_ptr() as usize);
         }
-        for (index, &(source, begin, end)) in self.hit_groups.iter().enumerate() {
-            if let Some(&(next_source, _, _)) = self.hit_groups.get(index + PREFETCH_DISTANCE) {
-                prefetch_read(next_source as *const u8);
-            }
-            // SAFETY: `source` addresses one immutable cached row of `weights + scales` bytes
-            // while no thread mutates `RowCache`.
-            let row_bytes =
-                unsafe { std::slice::from_raw_parts(source as *const u8, weights + scales) };
-            let w = &row_bytes[..weights];
-            let s = &row_bytes[weights..];
-            for &(_, flat_row) in &self.requests[begin..end] {
-                let (lane, row) = locate_lane_row(lane_offsets, flat_row);
-                lane_outputs[lane].weights[row * weights..(row + 1) * weights].copy_from_slice(w);
-                if scales > 0
-                    && let Some(dst_s) = lane_outputs[lane].scales.as_deref_mut()
-                {
-                    dst_s[row * scales..(row + 1) * scales].copy_from_slice(s);
-                }
-            }
+        // SAFETY: Validation above confirmed `lane_outputs` lengths match `lane_offsets` row
+        // counts and `scales.is_some()` whenever `scales > 0`; `RowCache` is not mutated during
+        // the copy and sorted `requests` groups partition destination `(lane, row)` slots.
+        unsafe {
+            copy_cached_hits_lanes(
+                &self.hit_groups,
+                &self.requests,
+                lane_offsets,
+                destinations,
+                weights,
+                scales,
+            );
         }
         self.disk.stats.hits.fetch_add(hits, Ordering::Relaxed);
         self.disk
@@ -2016,12 +2136,28 @@ impl CachedReader {
         }
         let mut added = 0u64;
         let mut evicted = 0u64;
-        for (index, &id) in self.miss_ids.iter().enumerate() {
+        let mut upcoming = [(0i64, 0u64); LOOKUP_PREFETCH_DISTANCE];
+        for index in 0..count.min(LOOKUP_PREFETCH_DISTANCE) {
+            let id = self.miss_ids[index];
+            let hash = RowCache::hash(id);
+            self.cache.prefetch_sets(hash);
+            upcoming[index] = (id, hash);
+        }
+        for index in 0..count {
+            let slot = index % LOOKUP_PREFETCH_DISTANCE;
+            let (id, hash) = upcoming[slot];
+            let next_index = index + LOOKUP_PREFETCH_DISTANCE;
+            if next_index < count {
+                let next_id = self.miss_ids[next_index];
+                let next_hash = RowCache::hash(next_id);
+                self.cache.prefetch_sets(next_hash);
+                upcoming[slot] = (next_id, next_hash);
+            }
             let w = &self.miss_output[index * weights..(index + 1) * weights];
             let s = &self.miss_output
                 [count * weights + index * scales..count * weights + (index + 1) * scales];
             // Only complete successful disk gathers enter the immutable cache.
-            let inserted = self.cache.insert(id, w, s);
+            let inserted = self.cache.insert_hashed(id, hash, w, s);
             added += u64::from(inserted.added);
             evicted += u64::from(inserted.evicted);
         }
@@ -2625,7 +2761,7 @@ impl GatherPool {
 }
 
 #[inline(always)]
-unsafe fn prefetch_row(base: *const u8, row_bytes: usize, id: i64) {
+unsafe fn prefetch_id_row(base: *const u8, row_bytes: usize, id: i64) {
     if id >= 0 {
         let ptr = unsafe { base.add(id as usize * row_bytes) };
         if row_bytes == 256 {
@@ -2634,11 +2770,7 @@ unsafe fn prefetch_row(base: *const u8, row_bytes: usize, id: i64) {
             prefetch_read(unsafe { ptr.add(128) });
             prefetch_read(unsafe { ptr.add(192) });
         } else {
-            let mut offset = 0;
-            while offset < row_bytes {
-                prefetch_read(unsafe { ptr.add(offset) });
-                offset += 64;
-            }
+            prefetch_row(ptr, row_bytes);
         }
     }
 }
@@ -2648,12 +2780,12 @@ fn copy_rows(data: &[u8], row_bytes: usize, ids: &[i64], output: &mut [u8]) {
     let prefetch_init = ids.len().min(PREFETCH_DISTANCE);
     for &id in &ids[..prefetch_init] {
         // SAFETY: Every nonnegative ID in `ids` was validated against the plane extent.
-        unsafe { prefetch_row(base, row_bytes, id) };
+        unsafe { prefetch_id_row(base, row_bytes, id) };
     }
     for (row, &id) in ids.iter().enumerate() {
         if let Some(&next_id) = ids.get(row + PREFETCH_DISTANCE) {
             // SAFETY: Every nonnegative ID in `ids` was validated against the plane extent.
-            unsafe { prefetch_row(base, row_bytes, next_id) };
+            unsafe { prefetch_id_row(base, row_bytes, next_id) };
         }
         let target = &mut output[row * row_bytes..(row + 1) * row_bytes];
         if id < 0 {
@@ -2680,16 +2812,16 @@ fn copy_rows_fused(
     for &id in &ids[..prefetch_init] {
         // SAFETY: Every nonnegative ID in `ids` was validated against both plane extents.
         unsafe {
-            prefetch_row(w_base, weight_row_bytes, id);
-            prefetch_row(s_base, scale_row_bytes, id);
+            prefetch_id_row(w_base, weight_row_bytes, id);
+            prefetch_id_row(s_base, scale_row_bytes, id);
         }
     }
     for (row, &id) in ids.iter().enumerate() {
         if let Some(&next_id) = ids.get(row + PREFETCH_DISTANCE) {
             // SAFETY: Every nonnegative ID in `ids` was validated against both plane extents.
             unsafe {
-                prefetch_row(w_base, weight_row_bytes, next_id);
-                prefetch_row(s_base, scale_row_bytes, next_id);
+                prefetch_id_row(w_base, weight_row_bytes, next_id);
+                prefetch_id_row(s_base, scale_row_bytes, next_id);
             }
         }
         let w_target = &mut out_weights[row * weight_row_bytes..(row + 1) * weight_row_bytes];
@@ -4993,5 +5125,432 @@ mod tests {
     fn anonymous_resident_mapping_rejects_zero_and_overflow_lengths() {
         assert!(ResidentMapping::anonymous(0, ThpAdvice::Default).is_err());
         assert!(ResidentMapping::anonymous(usize::MAX, ThpAdvice::Default).is_err());
+    }
+
+    fn cached_reader_without_disk(
+        planes: &Planes,
+        cache_budget: usize,
+        max_rows: usize,
+    ) -> CachedReader {
+        CachedReader::new(
+            DiskReader::test_stub(Arc::<Stats>::default()),
+            planes,
+            cache_budget,
+            max_rows,
+        )
+        .unwrap()
+    }
+
+    fn staged_row_bytes(planes: &Planes, id: i64) -> (Vec<u8>, Vec<u8>) {
+        let weights: Vec<u8> = (0..planes.weights.row_bytes)
+            .map(|index| (id as u8).wrapping_add((index * 31) as u8))
+            .collect();
+        let scales: Vec<u8> = planes
+            .scales
+            .as_ref()
+            .map(|plane| {
+                (0..plane.row_bytes)
+                    .map(|index| (id as u8).wrapping_add((index * 17 + 5) as u8))
+                    .collect()
+            })
+            .unwrap_or_default();
+        (weights, scales)
+    }
+
+    fn expected_lookup_groups(
+        requests: &[(i64, usize)],
+        is_hit: impl Fn(i64) -> bool,
+    ) -> (Vec<(usize, usize)>, Vec<i64>, Vec<(usize, usize)>) {
+        let mut hit_groups = Vec::new();
+        let mut miss_ids = Vec::new();
+        let mut miss_groups = Vec::new();
+        let mut begin = 0usize;
+        while begin < requests.len() {
+            let id = requests[begin].0;
+            let mut end = begin + 1;
+            while end < requests.len() && requests[end].0 == id {
+                end += 1;
+            }
+            if is_hit(id) {
+                hit_groups.push((begin, end));
+            } else {
+                miss_ids.push(id);
+                miss_groups.push((begin, end));
+            }
+            begin = end;
+        }
+        (hit_groups, miss_ids, miss_groups)
+    }
+
+    #[test]
+    fn lookup_sorted_requests_preserves_ring_grouping_and_staging() {
+        let weights_row_bytes = 8usize;
+        let scales_row_bytes = 4usize;
+        let rows = 1024usize;
+        let planes = Planes::two(
+            Plane::single(0, 0, rows * weights_row_bytes, weights_row_bytes),
+            Plane::single(1, 0, rows * scales_row_bytes, scales_row_bytes),
+        );
+        let weights = planes.weights.row_bytes;
+        let scales = planes.scale_row_bytes();
+        let mut cached = cached_reader_without_disk(&planes, 4 << 20, 1024);
+        for id in (0i64..512).step_by(2) {
+            let (w, s) = staged_row_bytes(&planes, id);
+            let inserted = cached.cache.insert_advisory(id, &w, &s);
+            assert!(inserted.added && !inserted.evicted);
+        }
+        for unique_count in [0usize, 1, 15, 16, 17, 100] {
+            cached.requests.clear();
+            cached.miss_ids.clear();
+            cached.miss_groups.clear();
+            cached.hit_groups.clear();
+            let mut next_row = 0usize;
+            for id in 0..unique_count as i64 {
+                for _ in 0..1 + (id as usize % 3) {
+                    cached.requests.push((id, next_row));
+                    next_row += 1;
+                }
+            }
+            cached.requests.sort_unstable_by_key(|&(id, _)| id);
+            let (expected_hits, expected_miss_ids, expected_miss_groups) =
+                expected_lookup_groups(&cached.requests, |id| id % 2 == 0);
+            let hits = cached.lookup_sorted_requests();
+            assert_eq!(hits, expected_hits.len() as u64);
+            assert_eq!(cached.hit_groups.len(), expected_hits.len());
+            assert_eq!(cached.miss_ids, expected_miss_ids);
+            assert_eq!(cached.miss_groups, expected_miss_groups);
+            for (actual, expected) in cached.hit_groups.iter().zip(&expected_hits) {
+                assert_eq!((actual.1, actual.2), *expected);
+                assert_ne!(actual.0, 0);
+            }
+            let total_rows = cached.requests.len();
+            let mut output = vec![0xA5u8; total_rows * (weights + scales)];
+            copy_cached_hits(
+                &cached.hit_groups,
+                &cached.requests,
+                &mut output,
+                weights,
+                scales,
+                total_rows,
+            );
+            let scale_base = total_rows * weights;
+            let mut expected_output = vec![0xA5u8; output.len()];
+            for &(id, row) in &cached.requests {
+                if id % 2 == 0 {
+                    let (w, s) = staged_row_bytes(&planes, id);
+                    expected_output[row * weights..(row + 1) * weights].copy_from_slice(&w);
+                    expected_output[scale_base + row * scales..scale_base + (row + 1) * scales]
+                        .copy_from_slice(&s);
+                }
+            }
+            assert_eq!(
+                output, expected_output,
+                "single-lane staging mismatch for {unique_count} unique IDs"
+            );
+        }
+    }
+
+    #[test]
+    fn commit_misses_prefetches_and_inserts_hashed_rows_in_order() {
+        let weights_row_bytes = 8usize;
+        let scales_row_bytes = 4usize;
+        let rows = 4300usize;
+        let planes = Planes::two(
+            Plane::single(0, 0, rows * weights_row_bytes, weights_row_bytes),
+            Plane::single(1, 0, rows * scales_row_bytes, scales_row_bytes),
+        );
+        let weights = planes.weights.row_bytes;
+        let scales = planes.scale_row_bytes();
+        let mut cached = cached_reader_without_disk(&planes, 4 << 20, 512);
+        for count in [1usize, 15, 16, 17, 40] {
+            cached.requests.clear();
+            cached.miss_ids.clear();
+            cached.miss_groups.clear();
+            cached.hit_groups.clear();
+            let ids: Vec<i64> = (0..count as i64)
+                .map(|id| id * 7 + count as i64 * 100)
+                .collect();
+            cached.miss_ids.extend_from_slice(&ids);
+            for (index, &id) in ids.iter().enumerate() {
+                let (w, s) = staged_row_bytes(&planes, id);
+                cached.miss_output[index * weights..(index + 1) * weights].copy_from_slice(&w);
+                cached.miss_output
+                    [count * weights + index * scales..count * weights + (index + 1) * scales]
+                    .copy_from_slice(&s);
+            }
+            cached.pending_commit = Some([weights, scales]);
+            cached.commit_misses();
+            assert!(cached.miss_ids.is_empty());
+            for &id in &ids {
+                let (w, s) = staged_row_bytes(&planes, id);
+                let mut expected = w;
+                expected.extend_from_slice(&s);
+                assert_eq!(cached.cache.get(id), Some(expected.as_slice()));
+            }
+        }
+    }
+
+    #[test]
+    fn cached_reader_parallel_multi_lane_hits_cover_scales_padding_empty_lane_and_single_plane() {
+        // 1. Two-plane (weights + scales) gather above PARALLEL_GATHER_MIN_ROWS across three
+        //    lanes, including an empty lane, cross-lane duplicates, and `-1` padding rows.
+        let weights = 64usize;
+        let scales = 8usize;
+        let plane_rows = 16_384usize;
+        let planes = Planes::two(
+            Plane::single(0, 0, plane_rows * weights, weights),
+            Plane::single(1, 0, plane_rows * scales, scales),
+        );
+        let unique_rows = PARALLEL_GATHER_MIN_ROWS + 512;
+        let mut reader = Reader {
+            data: Data::Cached(Box::new(cached_reader_without_disk(
+                &planes,
+                4 << 20,
+                unique_rows * 2,
+            ))),
+            stats: Arc::default(),
+            gather_threads: 4,
+            priority_layer: 0,
+            preemptible: false,
+        };
+        if let Data::Cached(cached) = &mut reader.data {
+            for id in 0..unique_rows as i64 {
+                let (w, s) = staged_row_bytes(&planes, id);
+                let inserted = cached.cache.insert_advisory(id, &w, &s);
+                assert!(inserted.added && !inserted.evicted);
+            }
+        }
+        let mut lane0_ids: Vec<i64> = (0..unique_rows as i64).step_by(2).collect();
+        lane0_ids.push(-1);
+        lane0_ids.push(0);
+        let lane1_ids: Vec<i64> = Vec::new();
+        let mut lane2_ids: Vec<i64> = (1..unique_rows as i64).step_by(2).collect();
+        lane2_ids.push(0);
+        lane2_ids.push(-1);
+        let mut lane0_w = vec![0xA5u8; lane0_ids.len() * weights];
+        let mut lane0_s = vec![0xA5u8; lane0_ids.len() * scales];
+        let mut lane1_w = Vec::new();
+        let mut lane1_s = Vec::new();
+        let mut lane2_w = vec![0xA5u8; lane2_ids.len() * weights];
+        let mut lane2_s = vec![0xA5u8; lane2_ids.len() * scales];
+        let pending = {
+            let lane_ids: [&[i64]; 3] = [&lane0_ids, &lane1_ids, &lane2_ids];
+            let mut lane_outputs = [
+                LaneOutput {
+                    weights: &mut lane0_w,
+                    scales: Some(&mut lane0_s),
+                },
+                LaneOutput {
+                    weights: &mut lane1_w,
+                    scales: Some(&mut lane1_s),
+                },
+                LaneOutput {
+                    weights: &mut lane2_w,
+                    scales: Some(&mut lane2_s),
+                },
+            ];
+            reader
+                .gather_batch_into_lanes(&planes, &lane_ids, &mut lane_outputs, 1)
+                .unwrap()
+        };
+        assert!(!pending);
+        for (ids, got_w, got_s) in [
+            (&lane0_ids, &lane0_w, &lane0_s),
+            (&lane1_ids, &lane1_w, &lane1_s),
+            (&lane2_ids, &lane2_w, &lane2_s),
+        ] {
+            for (row_idx, &id) in ids.iter().enumerate() {
+                let got_w_row = &got_w[row_idx * weights..(row_idx + 1) * weights];
+                let got_s_row = &got_s[row_idx * scales..(row_idx + 1) * scales];
+                if id < 0 {
+                    assert!(got_w_row.iter().all(|&b| b == 0));
+                    assert!(got_s_row.iter().all(|&b| b == 0));
+                } else {
+                    let (exp_w, exp_s) = staged_row_bytes(&planes, id);
+                    assert_eq!(got_w_row, exp_w.as_slice());
+                    assert_eq!(got_s_row, exp_s.as_slice());
+                }
+            }
+        }
+
+        // 2. Single-plane (`scales: None`) gather above PARALLEL_GATHER_MIN_ROWS.
+        let single_planes = Planes::single(Plane::single(0, 0, plane_rows * weights, weights));
+        let mut single_reader = Reader {
+            data: Data::Cached(Box::new(cached_reader_without_disk(
+                &single_planes,
+                4 << 20,
+                unique_rows * 2,
+            ))),
+            stats: Arc::default(),
+            gather_threads: 4,
+            priority_layer: 0,
+            preemptible: false,
+        };
+        if let Data::Cached(cached) = &mut single_reader.data {
+            for id in 0..unique_rows as i64 {
+                let (w, s) = staged_row_bytes(&single_planes, id);
+                assert!(s.is_empty());
+                let inserted = cached.cache.insert_advisory(id, &w, &[]);
+                assert!(inserted.added && !inserted.evicted);
+            }
+        }
+        let mut s_lane0_w = vec![0xA5u8; lane0_ids.len() * weights];
+        let mut s_lane2_w = vec![0xA5u8; lane2_ids.len() * weights];
+        let pending = {
+            let lane_ids: [&[i64]; 2] = [&lane0_ids, &lane2_ids];
+            let mut lane_outputs = [
+                LaneOutput {
+                    weights: &mut s_lane0_w,
+                    scales: None,
+                },
+                LaneOutput {
+                    weights: &mut s_lane2_w,
+                    scales: None,
+                },
+            ];
+            single_reader
+                .gather_batch_into_lanes(&single_planes, &lane_ids, &mut lane_outputs, 2)
+                .unwrap()
+        };
+        assert!(!pending);
+        for (ids, got_w) in [(&lane0_ids, &s_lane0_w), (&lane2_ids, &s_lane2_w)] {
+            for (row_idx, &id) in ids.iter().enumerate() {
+                let got_w_row = &got_w[row_idx * weights..(row_idx + 1) * weights];
+                if id < 0 {
+                    assert!(got_w_row.iter().all(|&b| b == 0));
+                } else {
+                    let (exp_w, _) = staged_row_bytes(&single_planes, id);
+                    assert_eq!(got_w_row, exp_w.as_slice());
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "microbenchmark"]
+    fn benchmark_sorted_row_cache_lookup_and_hit_copy() {
+        const ITERATIONS: usize = 16;
+        const POPULATED_ROWS: usize = 1_500_000;
+        const ROWS: usize = 65_536;
+        const WEIGHT_BYTES: usize = 256;
+        const SCALE_BYTES: usize = 8;
+        const ROW_BYTES: usize = WEIGHT_BYTES + SCALE_BYTES;
+        const CACHE_BUDGET: usize = 768 << 20;
+        let plane_rows = 2_000_000usize;
+        let planes = Planes::two(
+            Plane::single(0, 0, plane_rows * WEIGHT_BYTES, WEIGHT_BYTES),
+            Plane::single(0, 0, plane_rows * SCALE_BYTES, SCALE_BYTES),
+        );
+        let max_rows = ROWS;
+        let cache_bytes = CACHE_BUDGET + CachedReader::workspace_bytes(&planes, max_rows).unwrap();
+        let mut reader = Reader {
+            data: Data::Cached(Box::new(
+                CachedReader::new(
+                    DiskReader::test_stub(Arc::<Stats>::default()),
+                    &planes,
+                    cache_bytes,
+                    max_rows,
+                )
+                .unwrap(),
+            )),
+            stats: Arc::default(),
+            gather_threads: default_gather_threads(),
+            priority_layer: 0,
+            preemptible: false,
+        };
+        let weights_row = vec![0x5Au8; WEIGHT_BYTES];
+        let scales_row = vec![0x3Cu8; SCALE_BYTES];
+        let resident_ids: Vec<i64> = if let Data::Cached(cached) = &mut reader.data {
+            assert!(
+                cached.cache.capacity() >= POPULATED_ROWS,
+                "RowCache capacity {} is below {POPULATED_ROWS}",
+                cached.cache.capacity()
+            );
+            assert!(cached.cache.bytes() <= CACHE_BUDGET);
+            for id in 0..POPULATED_ROWS as i64 {
+                cached.cache.insert(id, &weights_row, &scales_row);
+            }
+            (0..POPULATED_ROWS as i64)
+                .filter(|&id| cached.cache.get(id).is_some())
+                .collect()
+        } else {
+            unreachable!()
+        };
+        assert!(
+            resident_ids.len() >= 1_400_000,
+            "expected DRAM-resident working set, got {} rows",
+            resident_ids.len()
+        );
+        // Generate independent pseudo-random unsorted draws with replacement across the
+        // DRAM-resident working set.
+        let batches: Vec<Vec<i64>> = (0..ITERATIONS)
+            .map(|iter| {
+                let mut x = (iter as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                (0..ROWS)
+                    .map(|_| {
+                        x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                        let mut z = x;
+                        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                        z ^= z >> 31;
+                        resident_ids[(z as usize) % resident_ids.len()]
+                    })
+                    .collect()
+            })
+            .collect();
+
+        let mut output = vec![0xA5u8; ROWS * ROW_BYTES];
+        let mut single_durations = Vec::with_capacity(ITERATIONS);
+        for ids in &batches {
+            let start = Instant::now();
+            let pending = reader
+                .gather_into_output(&planes, ids, &mut output)
+                .unwrap();
+            assert!(!pending);
+            single_durations.push(start.elapsed().as_nanos());
+        }
+        single_durations.sort_unstable();
+        let single_median = single_durations[single_durations.len() / 2];
+
+        let half = ROWS / 2;
+        let mut lane0_w = vec![0xA5u8; half * WEIGHT_BYTES];
+        let mut lane0_s = vec![0xA5u8; half * SCALE_BYTES];
+        let mut lane1_w = vec![0xA5u8; half * WEIGHT_BYTES];
+        let mut lane1_s = vec![0xA5u8; half * SCALE_BYTES];
+        let mut lane_durations = Vec::with_capacity(ITERATIONS);
+        for (seq, ids) in batches.iter().enumerate() {
+            let lane_ids: [&[i64]; 2] = [&ids[..half], &ids[half..]];
+            let start = Instant::now();
+            let pending = {
+                let mut lane_outputs = [
+                    LaneOutput {
+                        weights: &mut lane0_w,
+                        scales: Some(&mut lane0_s),
+                    },
+                    LaneOutput {
+                        weights: &mut lane1_w,
+                        scales: Some(&mut lane1_s),
+                    },
+                ];
+                reader
+                    .gather_batch_into_lanes(&planes, &lane_ids, &mut lane_outputs, seq as u64 + 1)
+                    .unwrap()
+            };
+            assert!(!pending);
+            lane_durations.push(start.elapsed().as_nanos());
+        }
+        lane_durations.sort_unstable();
+        let lane_median = lane_durations[lane_durations.len() / 2];
+
+        println!(
+            "engram row cache microbenchmark (resident={}, query={ROWS}, row_bytes={ROW_BYTES}, iters={ITERATIONS}):\n  \
+             single-lane: median={:.3} ms ({:.2} ns/row)\n  \
+             2-lane coalesced: median={:.3} ms ({:.2} ns/row)",
+            resident_ids.len(),
+            single_median as f64 / 1e6,
+            single_median as f64 / ROWS as f64,
+            lane_median as f64 / 1e6,
+            lane_median as f64 / ROWS as f64,
+        );
     }
 }

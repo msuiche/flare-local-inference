@@ -49,6 +49,11 @@ impl Output {
 }
 
 impl Readers {
+    #[cfg(test)]
+    pub(super) fn empty() -> Self {
+        Self { lanes: Vec::new() }
+    }
+
     pub(super) fn new(sources: &[Arc<File>], workers: usize) -> Result<Self> {
         if !matches!(workers, 1 | 2 | 4 | 8) {
             return Err("embedding table workers must be 1, 2, 4, or 8".into());
