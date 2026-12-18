@@ -77,18 +77,27 @@ pub(super) fn exif_orientation(bytes: &[u8]) -> Result<u16> {
         if u16_at(entry)? != 0x0112 {
             continue;
         }
-        if orientation.is_some() || u16_at(entry + 2)? != 3 || u32_at(entry + 4)? != 1 {
+        let kind = u16_at(entry + 2)?;
+        if orientation.is_some() || (kind != 3 && kind != 4) || u32_at(entry + 4)? != 1 {
             return Err(Error::frontend(FrontendError::ImageDecode(Failure::new(
-                "EXIF orientation must be one SHORT value",
+                "EXIF orientation must be one SHORT or LONG value",
             ))));
         }
-        let value = u16_at(entry + 8)?;
-        if !(1..=8).contains(&value) {
-            return Err(Error::frontend(FrontendError::ImageDecode(Failure::new(
-                "EXIF orientation must be in 1..=8",
-            ))));
-        }
-        orientation = Some(value);
+        // Samsung cameras record the orientation as LONG instead of SHORT; the
+        // count-one value field starts at the same offset for both integer kinds.
+        let value = if kind == 3 {
+            u32::from(u16_at(entry + 8)?)
+        } else {
+            u32_at(entry + 8)?
+        };
+        // Pillow's exif_transpose ignores orientation values outside 1..=8, such
+        // as the 0 Samsung screenshots write, and decodes without rotating. The
+        // entry is recorded even then, so a second 0x0112 entry still rejects.
+        orientation = Some(if (1..=8).contains(&value) {
+            value as u16
+        } else {
+            1
+        });
     }
     Ok(orientation.unwrap_or(1))
 }

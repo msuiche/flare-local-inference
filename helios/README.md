@@ -279,7 +279,7 @@ byte for RGB/RGBA/grayscale-alpha and clamps grayscale to 8 bits (animated PNG
 rejected); single-frame GIF renders onto the canvas covering logical screen and
 frame (animated GIF rejected; MoonViT, padded-grid, and area-budget retain the
 transparent index as alpha); PNG/JPEG EXIF orientations 1–8 apply before resize
-(invalid metadata rejected; GIF has no EXIF); RGB conversion drops alpha and
+(out-of-range values decode unrotated; malformed metadata rejected; GIF has no EXIF); RGB conversion drops alpha and
 ignores embedded color profiles. `RgbImage` carries the profile's decoded
 channels, and semantic identities cover decoded channels plus processor settings
 (with area-budget hashing white-composited RGB bytes) while encoded-source keys cover
