@@ -5344,3 +5344,150 @@ fn request_kv_pages_tracks_inbound_restore_tickets_existing_adoption_and_cancell
     assert_eq!(s4.stats().request_kv_pages, 0);
     assert_eq!(s4.stats().reserved_kv_pages, 0);
 }
+
+#[test]
+fn pipelined_errored_prefill_drains_without_resurrection() {
+    let make_scheduler = || {
+        let mut s = RequestScheduler::new(
+            [9; 32],
+            SchedulerLimits {
+                request_slots: 2,
+                max_active: 2,
+                max_sequence_tokens: 4096,
+                prefill_chunk_size: 512,
+                pages: 256,
+                snapshots: 8,
+            },
+            SchedulerCapabilities {
+                completion_token_capacity: 16,
+                vocabulary: 1024,
+                page_tokens: 64,
+                vision: crate::model::VisionCapabilities::disabled(),
+                draft_pages_per_request: 0,
+                completion_inputs: vec![],
+                async_grammar_graphs: vec![],
+                speculative_allocations: vec![],
+                state_rows_per_request: None,
+                core_parameters: vec![],
+            },
+        )
+        .unwrap();
+        let graphs = duration_graphs(2);
+        s.measured_graph_durations(&graphs).unwrap();
+        s
+    };
+
+    // Case 1: Two pipelined Prefill chunks in flight (`pending == 2`); Frame 1 fails with
+    // status == 3 and error_code == 7, then pipelined Frame 2 drains with status 1, 2, or 3.
+    for (frame2_status, frame2_generated, frame2_token, frame2_err) in [
+        (1, 0, -1, 0),
+        (2, 1, 99, 0),
+        (3, 0, -1, 42),
+    ] {
+        let mut s = make_scheduler();
+        let h = s.admit(spec(2560, 8)).unwrap();
+        let init_plan = s.plan().unwrap();
+        assert_eq!(init_plan.kind, GraphKind::Init);
+        s.commit(&init_plan, Fence(1)).unwrap();
+        s.complete(Fence(1), &records(h, 1, 0, 0, -1, 1), Default::default())
+            .unwrap();
+
+        let chunk0 = s.plan().unwrap();
+        assert_eq!(chunk0.kind, GraphKind::Prefill);
+        assert_eq!(chunk0.lanes[0].start_position, 0);
+        assert!(!s.plan_requires_feedback(&chunk0));
+        s.commit(&chunk0, Fence(2)).unwrap();
+
+        let chunk1 = s
+            .plan()
+            .expect("non-terminal Prefill chunk 0 must pipeline chunk 1");
+        assert_eq!(chunk1.kind, GraphKind::Prefill);
+        let chunk1_end = (chunk1.lanes[0].start_position + chunk1.lanes[0].tokens as u64) as i64;
+        s.commit(&chunk1, Fence(3)).unwrap();
+        assert_eq!(s.request(h).unwrap().pending, 2);
+
+        // Frame 1 (chunk 0) errors with error_code == 7.
+        let mut err_rec = records(h, 2, 0, 0, -1, 3);
+        err_rec[h.slot as usize].error_code = 7;
+        let out_err = s.complete(Fence(2), &err_rec, Default::default()).unwrap();
+        assert!(out_err.is_empty());
+        assert_eq!(s.request(h).unwrap().phase, RequestPhase::Finishing);
+        assert_eq!(s.request(h).unwrap().error_code, Some(7));
+        assert_eq!(s.request(h).unwrap().pending, 1);
+
+        // Frame 2 (pipelined chunk 1) drains cleanly without resurrecting or overwriting error_code.
+        let consumed = if frame2_status == 3 { 0 } else { chunk1_end };
+        let mut rec2 = records(
+            h,
+            3,
+            consumed,
+            frame2_generated,
+            frame2_token,
+            frame2_status,
+        );
+        rec2[h.slot as usize].error_code = frame2_err;
+        let out2 = s.complete(Fence(3), &rec2, Default::default()).unwrap();
+        assert!(
+            out2.is_empty(),
+            "errored request must not emit tokens on frame2_status={frame2_status}"
+        );
+        let req = s.request(h).unwrap();
+        assert_eq!(
+            req.phase,
+            RequestPhase::Finishing,
+            "pipelined chunk completion (status={frame2_status}) must not resurrect errored request"
+        );
+        assert_eq!(req.error_code, Some(7));
+        assert_eq!(req.consumed_tokens, 0);
+        assert_eq!(req.generated_tokens, 0);
+        assert_eq!(req.pending, 0);
+        assert_eq!(s.finish(h).unwrap(), None);
+        s.assert_idle().unwrap();
+    }
+
+    // Case 2: Request already in error state (`error_code == Some(7)`, `phase == Finishing`,
+    // `deferred_prefill == true`) while an in-flight Prefill drains with non-error status
+    // (1 or 2) must stay in Finishing, preserve error_code/deferred_prefill, and emit no tokens.
+    // (Simulates an already-latched error directly rather than assuming `Init` pipelines on `main`.)
+    for (chunk0_status, chunk0_generated, chunk0_token) in [(1, 0, -1), (2, 1, 99)] {
+        let mut s = make_scheduler();
+        let h = s.admit(spec(2560, 8)).unwrap();
+        let init_plan = s.plan().unwrap();
+        s.commit(&init_plan, Fence(1)).unwrap();
+        s.complete(Fence(1), &records(h, 1, 0, 0, -1, 1), Default::default())
+            .unwrap();
+
+        let chunk0 = s.plan().unwrap();
+        assert_eq!(chunk0.kind, GraphKind::Prefill);
+        let chunk_len = chunk0.lanes[0].tokens as i64;
+        s.commit(&chunk0, Fence(2)).unwrap();
+        {
+            let req = s.request_mut(h).unwrap();
+            req.error_code = Some(7);
+            req.phase = RequestPhase::Finishing;
+            req.deferred_prefill = true;
+        }
+
+        let chunk0_rec = records(
+            h,
+            2,
+            chunk_len,
+            chunk0_generated,
+            chunk0_token,
+            chunk0_status,
+        );
+        let out = s
+            .complete(Fence(2), &chunk0_rec, Default::default())
+            .unwrap();
+        assert!(out.is_empty());
+        let req = s.request(h).unwrap();
+        assert_eq!(req.phase, RequestPhase::Finishing);
+        assert_eq!(req.error_code, Some(7));
+        assert!(req.deferred_prefill);
+        assert_eq!(req.consumed_tokens, 0);
+        assert_eq!(req.generated_tokens, 0);
+        assert_eq!(req.pending, 0);
+        assert_eq!(s.finish(h).unwrap(), None);
+        s.assert_idle().unwrap();
+    }
+}

@@ -15131,3 +15131,152 @@ fn disjoint_state_lifecycle_micrographs_chain_behind_text_and_block_following() 
     complete(&mut s, &dec2, f3, 0, false);
     complete(&mut s, &resume, f4, 0, false);
 }
+
+#[test]
+fn pipelined_decode_and_speculative_error_drains_cleanly_without_forecast_pollution() {
+    // Part 1: Pipelined Decode frames where Frame 1 errors (status == 3, error_code == 7)
+    // and Frame 2 drains with status 1 (progressed beyond frozen counters OR zero-token) or status 2.
+    for (frame2_status, gen_delta, tok_id) in [(1, 2i64, 42i64), (1, 0i64, -1i64), (2, 2i64, 42i64)]
+    {
+        let mut s = engine(1, false);
+        let h = add(&mut s, 1, 64, 16);
+        ready(&mut s, &[h]);
+        let frozen_consumed = s.request(h).unwrap().consumed_tokens;
+        let frozen_generated = s.request(h).unwrap().generated_tokens;
+        let pre_error_prefix = s.request(h).unwrap().prefix;
+
+        let frame1 = s.plan().unwrap();
+        assert_eq!(frame1.kind, GraphKind::Decode);
+        let f1 = Fence(s.submitted.0 + 1);
+        s.commit(&frame1, f1).unwrap();
+
+        let frame2 = s.plan().unwrap();
+        assert_eq!(frame2.kind, GraphKind::Decode);
+        let f2 = Fence(s.submitted.0 + 1);
+        s.commit(&frame2, f2).unwrap();
+        assert_eq!(s.request(h).unwrap().pending, 2);
+
+        // Frame 1 fails with status == 3, error_code == 7.
+        let mut rec1 = completion_records(&s, &frame1, f1, 0);
+        let r1 = &mut rec1[h.slot as usize];
+        r1.status = 3;
+        r1.error_code = 7;
+        r1.consumed_tokens = frozen_consumed as i64;
+        r1.generated_tokens = frozen_generated as i64;
+        r1.token_id = -1;
+        let out1 = s.complete(f1, &rec1, gpu_time(MS)).unwrap();
+        assert!(out1.is_empty());
+        assert_eq!(s.request(h).unwrap().phase, RequestPhase::Finishing);
+        assert_eq!(s.request(h).unwrap().error_code, Some(7));
+        assert_eq!(s.request(h).unwrap().pending, 1);
+
+        // Frame 2 drains with progressed/zero-token counters relative to frozen pre-error state.
+        let mut rec2 = completion_records(&s, &frame2, f2, 0);
+        let r2 = &mut rec2[h.slot as usize];
+        r2.status = frame2_status;
+        r2.error_code = 0;
+        r2.consumed_tokens = (frame2.lanes[0].start_position + frame2.lanes[0].tokens as u64) as i64;
+        r2.generated_tokens = frozen_generated as i64 + gen_delta;
+        r2.token_id = tok_id;
+        let out2 = s
+            .complete(f2, &rec2, gpu_time(MS))
+            .expect("draining pipelined Decode frame on errored request must succeed");
+        assert!(out2.is_empty());
+        let req = s.request(h).unwrap();
+        assert_eq!(req.phase, RequestPhase::Finishing);
+        assert_eq!(req.error_code, Some(7));
+        assert_eq!(req.consumed_tokens, frozen_consumed);
+        assert_eq!(req.generated_tokens, frozen_generated);
+        assert_eq!(req.pending, 0);
+        assert_eq!(s.finish(h).unwrap(), pre_error_prefix);
+        s.assert_idle().unwrap();
+    }
+
+    // Part 2: Pipelined packed Speculative frames (with GPU confidence sidecar) where Frame 1
+    // errors and Frame 2 drains with status 1 or 2 and emitted_count > 0 (or zero-token status 1).
+    // Must drain cleanly, emit no tokens, skip acceptance observation, and NOT pollute `self.forecasts`.
+    for (frame2_status, vec_emitted, accepted_drafts, counter_delta) in [
+        (1, 2i64, 1i64, 4i64),
+        (2, 2i64, 1i64, 4i64),
+        (1, 0i64, 0i64, 0i64),
+    ] {
+        let mut s = single_lane_packed_engine(64);
+        let h = add(&mut s, 5, 64, 16);
+        ready(&mut s, &[h]);
+        let frozen_consumed = s.request(h).unwrap().consumed_tokens;
+        let frozen_generated = s.request(h).unwrap().generated_tokens;
+        let pre_error_prefix = s.request(h).unwrap().prefix;
+
+        let frame1 = s.plan().unwrap();
+        assert_eq!(frame1.kind, GraphKind::Speculative);
+        let f1 = Fence(s.submitted.0 + 1);
+        s.commit(&frame1, f1).unwrap();
+
+        let frame2 = s.plan().unwrap();
+        assert_eq!(frame2.kind, GraphKind::Speculative);
+        let f2 = Fence(s.submitted.0 + 1);
+        s.commit(&frame2, f2).unwrap();
+        assert_eq!(s.request(h).unwrap().pending, 2);
+
+        // Frame 1 fails with status == 3, error_code == 7.
+        let mut rec1 = packed_completion_records(&s, &frame1, f1, 0);
+        let r1 = &mut rec1[h.slot as usize];
+        r1.status = 3;
+        r1.error_code = 7;
+        r1.consumed_tokens = frozen_consumed as i64;
+        r1.generated_tokens = frozen_generated as i64;
+        r1.token_id = -1;
+        let v1 = r1.vector.as_mut().unwrap();
+        v1.emitted_count = 0;
+        v1.accepted_drafts = 0;
+        v1.tokens.fill(-1);
+        let out1 = s
+            .complete_packed_round(f1, &rec1, gpu_time(MS), &[vec![0.5; 15]])
+            .unwrap();
+        assert!(out1.is_empty());
+        assert_eq!(s.request(h).unwrap().error_code, Some(7));
+        assert_eq!(s.request(h).unwrap().phase, RequestPhase::Finishing);
+
+        let pop_before = s.forecasts.population.clone();
+        let req_forecast_before = s.forecasts.has_request_forecast(h);
+
+        // Frame 2 drains with GPU confidence sidecar (0.95) and progressed counters.
+        let mut rec2 = packed_completion_records(&s, &frame2, f2, accepted_drafts as usize);
+        let r2 = &mut rec2[h.slot as usize];
+        r2.status = frame2_status;
+        r2.error_code = 0;
+        r2.consumed_tokens = frozen_consumed as i64 + counter_delta;
+        r2.generated_tokens = frozen_generated as i64 + counter_delta;
+        let v2 = r2.vector.as_mut().unwrap();
+        v2.emitted_count = vec_emitted;
+        v2.accepted_drafts = accepted_drafts;
+        if vec_emitted == 0 {
+            v2.tokens.fill(-1);
+            r2.token_id = -1;
+        } else {
+            r2.token_id = v2.tokens[vec_emitted as usize - 1];
+        }
+        let out2 = s
+            .complete_packed_round(f2, &rec2, gpu_time(MS), &[vec![0.95; 15]])
+            .expect("draining pipelined Speculative frame on errored request must succeed");
+        assert!(out2.is_empty());
+        let req = s.request(h).unwrap();
+        assert_eq!(req.phase, RequestPhase::Finishing);
+        assert_eq!(req.error_code, Some(7));
+        assert_eq!(req.consumed_tokens, frozen_consumed);
+        assert_eq!(req.generated_tokens, frozen_generated);
+        assert_eq!(req.pending, 0);
+        assert_eq!(req.acceptance.rounds(), 0);
+        assert_eq!(
+            s.forecasts.population, pop_before,
+            "draining errored speculative lane must not pollute forecast population"
+        );
+        assert_eq!(
+            s.forecasts.has_request_forecast(h),
+            req_forecast_before,
+            "draining errored speculative lane must not create per-request forecast state"
+        );
+        assert_eq!(s.finish(h).unwrap(), pre_error_prefix);
+        s.assert_idle().unwrap();
+    }
+}

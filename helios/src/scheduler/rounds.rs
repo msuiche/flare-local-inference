@@ -356,6 +356,13 @@ pub(super) struct Forecasts {
 }
 
 impl Forecasts {
+    #[cfg(test)]
+    pub(super) fn has_request_forecast(&self, handle: RequestHandle) -> bool {
+        self.requests[handle.slot as usize]
+            .as_ref()
+            .is_some_and(|forecast| forecast.request == handle)
+    }
+
     pub(super) fn new(token_capacity: usize) -> Self {
         let depths = token_capacity - 1;
         let population: Vec<f32> = (0..depths)
@@ -791,8 +798,12 @@ impl RequestScheduler {
             let row_realized = &observed_realized[row_start..cursor];
             let record = &records[lane.request.slot as usize];
             let Some(vector) = record.vector.as_ref() else { continue; };
-            if !matches!(record.status, 1 | 2) || vector.emitted_count == 0
-                || self.request(lane.request).is_err() { continue; }
+            if !matches!(record.status, 1 | 2)
+                || vector.emitted_count == 0
+                || !self.request(lane.request).is_ok_and(|r| r.error_code.is_none())
+            {
+                continue;
+            }
             let generated = (record.generated_tokens - vector.emitted_count) as u32;
             let mut forecast = self.forecasts.requests[lane.request.slot as usize].take()
                 .filter(|forecast| forecast.request == lane.request)

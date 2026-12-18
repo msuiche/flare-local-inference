@@ -1595,6 +1595,38 @@ def main():
                      "snapshot-aliased page must be removed from free_pages"),
                 ],
             )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler.rs",
+                "scheduler::tests::pipelined_errored_prefill_drains_without_resurrection",
+                [
+                    ("pipelined errored completion resurrection bypass",
+                     "                        let errored = record.status == 3 || request.error_code.is_some();",
+                     "                        let errored = record.status == 3;",
+                     "must not resurrect errored request"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler/rounds.rs",
+                "scheduler::policy_tests::pipelined_decode_and_speculative_error_drains_cleanly_without_forecast_pollution",
+                [
+                    ("draining errored speculative forecast pollution bypass",
+                     "            if !matches!(record.status, 1 | 2)\n"
+                     "                || vector.emitted_count == 0\n"
+                     "                || !self.request(lane.request).is_ok_and(|r| r.error_code.is_none())\n"
+                     "            {\n"
+                     "                continue;\n"
+                     "            }",
+                     "            if !matches!(record.status, 1 | 2)\n"
+                     "                || vector.emitted_count == 0\n"
+                     "                || self.request(lane.request).is_err()\n"
+                     "            {\n"
+                     "                continue;\n"
+                     "            }",
+                     "draining errored speculative lane must not pollute forecast population"),
+                ],
+            )
             restored_bin = build_test_binary(cargo)
             run_observed_checks(restored_bin, directory, args.java, jar, args.jobs)
 
