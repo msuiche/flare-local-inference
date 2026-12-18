@@ -66,10 +66,10 @@ contract_enum!(ValueSource {
 });
 contract_enum!(InputIndexing { Scalar = 1, SubmissionRow = 2, RequestRow = 3, PackedToken = 4, ActiveRow = 5 });
 contract_enum!(StateAccessKind { Read = 1, Write = 2, ReadWrite = 3 });
-contract_enum!(ToolParserKind { QwenCoder = 1, GlmArgumentTags = 2, Dsml = 3, Xtml = 4, MiniMaxXml = 5, GemmaCall = 6, Atem = 7, TmlJson = 8, TaggedJson = 9 });
+contract_enum!(ToolParserKind { QwenCoder = 1, GlmArgumentTags = 2, Dsml = 3, Xtml = 4, MiniMaxXml = 5, GemmaCall = 6, Atem = 7, TmlJson = 8, TaggedJson = 9, DelimitedArgsJson = 10 });
 contract_enum!(ReasoningParserKind { ThinkTags = 1, XtmlThink = 2, MmThink = 3, ChannelThought = 4, RecipientHeaders = 5, ContentHeaders = 6 });
-contract_enum!(ImagePreparationKind { Qwen = 1, Mimo = 2, Deepseek = 3, Moonvit = 4, Step = 5, Radio = 6, DeepseekRowMajor = 7, Glm = 8, PatchMerge = 9, PaddedGrid = 10, AreaBudget = 11 });
-contract_enum!(ImageLayoutKind { Qwen = 1, Mimo = 2, Deepseek = 3, Moonvit = 4, Step = 5, Radio = 6, DeepseekRowMajor = 7, Glm = 8, Bracketed = 9, ClassToken = 10 });
+contract_enum!(ImagePreparationKind { Qwen = 1, Mimo = 2, Deepseek = 3, Moonvit = 4, Step = 5, Radio = 6, DeepseekRowMajor = 7, Glm = 8, PatchMerge = 9, PaddedGrid = 10, AreaBudget = 11, MaxSidePatchMerge = 12 });
+contract_enum!(ImageLayoutKind { Qwen = 1, Mimo = 2, Deepseek = 3, Moonvit = 4, Step = 5, Radio = 6, DeepseekRowMajor = 7, Glm = 8, Bracketed = 9, ClassToken = 10, RowBroken = 11 });
 contract_enum!(GraphOperation {
     Init = 1, Restore = 2, Snapshot = 3, Prefill = 4, Decode = 5, Resume = 6,
     Vision = 7, Speculative = 8, Mixed = 9, ScoredPrefill = 12, TerminalPrefill = 14,
@@ -701,6 +701,10 @@ pub struct ToolParser {
     pub open: String,
     #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
     pub close: String,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub args_marker: String,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub call_id_marker: String,
 }
 
 #[derive(Clone, Debug)]
@@ -1570,8 +1574,28 @@ impl FrontendContract {
             speech.validate()?;
         }
         if let Some(tool) = &self.tools {
-            let fixed = (tool.kind != ToolParserKind::TaggedJson).then_some(("", ""));
-            if !valid_delimiters(&tool.open, &tool.close, fixed)
+            let delimiters_ok = match tool.kind {
+                ToolParserKind::TaggedJson => {
+                    valid_delimiters(&tool.open, &tool.close, None)
+                        && tool.args_marker.is_empty()
+                        && tool.call_id_marker.is_empty()
+                }
+                ToolParserKind::DelimitedArgsJson => {
+                    !tool.open.is_empty()
+                        && tool.close.is_empty()
+                        && !tool.args_marker.is_empty()
+                        && tool.open != tool.args_marker
+                        && (tool.call_id_marker.is_empty()
+                            || (tool.call_id_marker != tool.open
+                                && tool.call_id_marker != tool.args_marker))
+                }
+                _ => {
+                    valid_delimiters(&tool.open, &tool.close, Some(("", "")))
+                        && tool.args_marker.is_empty()
+                        && tool.call_id_marker.is_empty()
+                }
+            };
+            if !delimiters_ok
                 || tool.wrapping_newlines > 1
                 || (tool.kind != ToolParserKind::QwenCoder && tool.wrapping_newlines != 0)
                 || (tool.kind != ToolParserKind::Dsml && !tool.tag_separator.is_empty())
@@ -1596,10 +1620,49 @@ impl FrontendContract {
             return Err("XTML framing requires XTML think reasoning syntax".into());
         }
         if let Some(reasoning) = &self.reasoning {
-            let dsml = self.tools.as_ref().is_some_and(|t| t.kind == ToolParserKind::Dsml);
-            if dsml && reasoning.kind != ReasoningParserKind::ThinkTags {
-                return Err("DSML tool syntax supports only think-tag reasoning".into());
-            }
+            let mut dsml = false;
+            let tool_open = match self.tools.as_ref() {
+                Some(tool) => match tool.kind {
+                    ToolParserKind::Dsml => {
+                        dsml = true;
+                        if reasoning.kind != ReasoningParserKind::ThinkTags {
+                            return Err("DSML tool syntax supports only think-tag reasoning".into());
+                        }
+                        None
+                    }
+                    ToolParserKind::DelimitedArgsJson => {
+                        if reasoning.kind != ReasoningParserKind::ThinkTags {
+                            return Err(
+                                "delimited-args tool syntax supports only think-tag reasoning"
+                                    .into(),
+                            );
+                        }
+                        let markers = [
+                            tool.open.as_str(),
+                            tool.args_marker.as_str(),
+                            tool.call_id_marker.as_str(),
+                        ];
+                        if markers
+                            .iter()
+                            .filter(|marker| !marker.is_empty())
+                            .any(|&marker| marker == reasoning.open || marker == reasoning.close)
+                        {
+                            return Err(
+                                "reasoning delimiters must be distinct from delimited-args tool markers"
+                                    .into(),
+                            );
+                        }
+                        Some(tool.open.as_str())
+                    }
+                    ToolParserKind::QwenCoder | ToolParserKind::GlmArgumentTags => {
+                        Some("<tool_call>")
+                    }
+                    ToolParserKind::GemmaCall => Some("<|tool_call>"),
+                    ToolParserKind::TaggedJson => Some(tool.open.as_str()),
+                    _ => None,
+                },
+                None => None,
+            };
             let fixed = match reasoning.kind {
                 ReasoningParserKind::ThinkTags => dsml.then_some(("<think>", "</think>")),
                 ReasoningParserKind::XtmlThink => Some(("<|open|>think<|sep|>", "<|close|>think<|sep|>")),
@@ -1608,12 +1671,6 @@ impl FrontendContract {
                 ReasoningParserKind::RecipientHeaders => Some(("<|start|>assistant to=self<|message|>", "<|eom|>")),
                 ReasoningParserKind::ContentHeaders => Some(("<|content_thinking|>", "<|end_message|>")),
             };
-            let tool_open = self.tools.as_ref().and_then(|tool| match tool.kind {
-                ToolParserKind::QwenCoder | ToolParserKind::GlmArgumentTags => Some("<tool_call>"),
-                ToolParserKind::GemmaCall => Some("<|tool_call>"),
-                ToolParserKind::TaggedJson => Some(tool.open.as_str()),
-                _ => None,
-            });
             if !valid_delimiters(&reasoning.open, &reasoning.close, fixed)
                 || (matches!(
                     reasoning.kind,
@@ -1725,11 +1782,14 @@ mod tests {
     #[test]
     fn recipient_syntax_requires_matching_typed_parsers_and_known_identifiers() {
         assert_eq!(ToolParserKind::try_from(7).unwrap(), ToolParserKind::Atem);
+        assert_eq!(ToolParserKind::try_from(10).unwrap(), ToolParserKind::DelimitedArgsJson);
+        assert_eq!(ImagePreparationKind::try_from(12).unwrap(), ImagePreparationKind::MaxSidePatchMerge);
+        assert_eq!(ImageLayoutKind::try_from(11).unwrap(), ImageLayoutKind::RowBroken);
         assert_eq!(ReasoningParserKind::try_from(5).unwrap(), ReasoningParserKind::RecipientHeaders);
-        for value in [0, 10, 999] { assert!(ToolParserKind::try_from(value).is_err()); }
+        for value in [0, 11, 999] { assert!(ToolParserKind::try_from(value).is_err()); }
         for value in [0, 7, 999] { assert!(ReasoningParserKind::try_from(value).is_err()); }
         let mut syntax = crate::model::testing::metadata().frontend;
-        syntax.tools = Some(ToolParser {kind: ToolParserKind::Atem, wrapping_newlines: 0, tag_separator: String::new(), open: String::new(), close: String::new() });
+        syntax.tools = Some(ToolParser {kind: ToolParserKind::Atem, wrapping_newlines: 0, tag_separator: String::new(), open: String::new(), close: String::new(), args_marker: String::new(), call_id_marker: String::new() });
         assert!(syntax.validate().is_err());
         syntax.reasoning = Some(ReasoningParser {kind: ReasoningParserKind::ThinkTags, open: "<think>".into(), close: "</think>".into(), wrapping_newlines: 0, terminal_markers: vec![]});
         let reasoning = syntax.reasoning.as_mut().unwrap();
@@ -1751,6 +1811,8 @@ mod tests {
             wrapping_newlines: 0, tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         assert!(syntax.validate().is_err());
         syntax.reasoning = Some(ReasoningParser { kind: ReasoningParserKind::ContentHeaders,
@@ -1900,6 +1962,8 @@ mod tests {
                 tag_separator: String::new(),
                 open: String::new(),
                 close: String::new(),
+                args_marker: String::new(),
+                call_id_marker: String::new(),
             });
             syntax.reasoning = Some(ReasoningParser {
                 kind,
@@ -1922,6 +1986,8 @@ mod tests {
             tag_separator: String::new(),
             open: "<ctrl3>".into(),
             close: "<ctrl4>".into(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         syntax.reasoning = Some(ReasoningParser {
             kind: ReasoningParserKind::ThinkTags,
@@ -1960,8 +2026,45 @@ mod tests {
             tag_separator: String::new(),
             open: "<ctrl3>".into(),
             close: "<ctrl4>".into(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         assert!(bad_fixed.validate().is_err());
+
+        // DelimitedArgsJson requires open and args_marker, forbids close, and validates distinctness.
+        let mut delimited = syntax.clone();
+        delimited.tools = Some(ToolParser {
+            kind: ToolParserKind::DelimitedArgsJson,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+            open: "[CALL]".into(),
+            close: String::new(),
+            args_marker: "[ARGS]".into(),
+            call_id_marker: "[ID]".into(),
+        });
+        delimited.reasoning = Some(ReasoningParser {
+            kind: ReasoningParserKind::ThinkTags,
+            open: "[THINK]".into(),
+            close: "[/THINK]".into(),
+            wrapping_newlines: 0,
+            terminal_markers: vec!["[CALL]".into()],
+        });
+        delimited.validate().unwrap();
+        let mut delimited_no_id = delimited.clone();
+        delimited_no_id.tools.as_mut().unwrap().call_id_marker.clear();
+        delimited_no_id.validate().unwrap();
+        let mut delimited_with_close = delimited.clone();
+        delimited_with_close.tools.as_mut().unwrap().close = "[/CALL]".into();
+        assert!(delimited_with_close.validate().is_err());
+        let mut delimited_no_args = delimited.clone();
+        delimited_no_args.tools.as_mut().unwrap().args_marker.clear();
+        assert!(delimited_no_args.validate().is_err());
+        let mut delimited_dup = delimited.clone();
+        delimited_dup.tools.as_mut().unwrap().call_id_marker = "[ARGS]".into();
+        assert!(delimited_dup.validate().is_err());
+        let mut delimited_reason_collision = delimited.clone();
+        delimited_reason_collision.reasoning.as_mut().unwrap().open = "[CALL]".into();
+        assert!(delimited_reason_collision.validate().is_err());
 
         // Tool-free outputs accept custom ThinkTags delimiters.
         let mut tool_free = syntax.clone();
@@ -1976,6 +2079,8 @@ mod tests {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         };
         let mut dsml_default = syntax.clone();
         dsml_default.tools = Some(dsml_tool.clone());
@@ -2014,6 +2119,8 @@ mod tests {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         };
         let xtml_reason = ReasoningParser {
             kind: ReasoningParserKind::XtmlThink,
@@ -2899,6 +3006,8 @@ mod tests {
             tag_separator: String::new(),
             open: "<tool_call>".into(),
             close: "</tool_call>".into(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         config.contract.frontend.reasoning = Some(ReasoningParser {
             kind: ReasoningParserKind::ThinkTags,

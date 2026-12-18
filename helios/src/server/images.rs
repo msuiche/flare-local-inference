@@ -4250,6 +4250,8 @@ mod tests {
             tag_separator: String::new(),
             open: "<tool_call>".into(),
             close: "</tool_call>".into(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         config.contract.frontend.reasoning = None;
         config.contract.iteration_bounds = Some(IterationBounds {

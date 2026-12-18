@@ -730,6 +730,8 @@ mod tests {
                         tag_separator: String::new(),
                         open: String::new(),
                         close: String::new(),
+                        args_marker: String::new(),
+                        call_id_marker: String::new(),
                     });
                     model.contract.frontend.reasoning = thinking.then(|| ReasoningParser {
                         kind: ReasoningParserKind::ThinkTags,

@@ -119,13 +119,18 @@ def _snapshot_cached(snapshot: Path, overlay: CheckpointOverlay | None = None) -
         if _is_diffusers_snapshot(snapshot):
             _diffusers_stored_bytes(snapshot, str(snapshot), require_complete=True)
             return True
-        index_path = snapshot / "model.safetensors.index.json"
-        if not index_path.exists() and (snapshot / "model.safetensors").is_file():
-            return (snapshot / "model.safetensors").stat().st_size > 0
-        if not index_path.exists() and any(p.is_file() and p.stat().st_size > 0 for p in snapshot.glob("*.gguf")):
-            return True
-        from ignition.preparation.checkpoint import parse_safetensors_index
+        from ignition.preparation.checkpoint import (
+            parse_safetensors_index,
+            safetensors_index_path,
+            safetensors_single_path,
+        )
 
+        index_path = safetensors_index_path(snapshot)
+        if index_path is None:
+            single_path = safetensors_single_path(snapshot)
+            if single_path is not None:
+                return single_path.stat().st_size > 0
+            return any(p.is_file() and p.stat().st_size > 0 for p in snapshot.glob("*.gguf"))
         index = json.loads(index_path.read_text())
         _, shard_names = parse_safetensors_index(index, str(snapshot), require_shards=True)
         for shard in shard_names:
@@ -221,19 +226,25 @@ class ResolvedModel:
             require_complete = self.directory is not None if complete is None else complete
             _verify_diffusers_snapshot(snapshot, str(snapshot), require_complete=require_complete)
             return
+        from ignition.preparation.checkpoint import (
+            parse_safetensors_index,
+            safetensors_index_path,
+            safetensors_single_path,
+        )
+
         try:
-            index_path = snapshot / "model.safetensors.index.json"
-            if not index_path.exists() and (snapshot / "model.safetensors").is_file():
-                if (snapshot / "model.safetensors").stat().st_size <= 0:
-                    raise UsageError(f"{snapshot} has an invalid safetensors file size")
+            index_path = safetensors_index_path(snapshot)
+            if index_path is None:
+                single_path = safetensors_single_path(snapshot)
+                if single_path is not None:
+                    if single_path.stat().st_size <= 0:
+                        raise UsageError(f"{snapshot} has an invalid safetensors file size")
                 return
             index = json.loads(index_path.read_text())
         except FileNotFoundError:
             return
         except (OSError, ValueError) as error:
             raise UsageError(f"{snapshot} has an unreadable safetensors index: {error}") from error
-        from ignition.preparation.checkpoint import parse_safetensors_index
-
         try:
             parse_safetensors_index(index, str(snapshot))
         except ValueError as error:
@@ -936,13 +947,15 @@ def resolve(model: str, hub_cache: Path | None = None, *, recipes: Sequence[Reci
             except ValueError as error:
                 raise UsageError(f"{directory} has an invalid overlay release: {error}") from error
         else:
-            index = directory / "model.safetensors.index.json"
-            single = directory / "model.safetensors"
+            from ignition.preparation.checkpoint import safetensors_index_path, safetensors_single_path
+
+            index = safetensors_index_path(directory)
+            single = None if index is not None else safetensors_single_path(directory)
             stored = (_csf_stored_bytes(container, directory) if container is not None else
                       _diffusers_stored_bytes(directory, str(directory), require_complete=True)
                       if _is_diffusers_snapshot(directory) else
-                      _stored_bytes(index, str(directory)) if index.exists() else
-                      single.stat().st_size if single.is_file() else qualified.stored_bytes)
+                      _stored_bytes(index, str(directory)) if index is not None else
+                      single.stat().st_size if single is not None else qualified.stored_bytes)
         replacement = _resolve_replacement(recipe, qualified, metadata, str(directory), revision, stored, str(directory))
         return ResolvedModel(recipe, replacement, directory)
     repository, _, revision = model.partition("@")

@@ -480,6 +480,8 @@ mod tests {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         syntax.reasoning = Some(crate::model::contract::ReasoningParser {
             kind: crate::model::contract::ReasoningParserKind::ThinkTags,

@@ -295,7 +295,7 @@ mod tests {
         ] {
             let frontend = crate::server::output::tests::frontend(&["plan", boundary, "answer"]);
             let mut config = config(true);
-            config.syntax.tools = Some(ToolParser { kind, wrapping_newlines: 0, tag_separator: separator.into(), open: String::new(), close: String::new() });
+            config.syntax.tools = Some(ToolParser { kind, wrapping_newlines: 0, tag_separator: separator.into(), open: String::new(), close: String::new(), args_marker: String::new(), call_id_marker: String::new() });
             config.control_tokens = vec![(1, boundary.into())];
             for worker in [false, true] {
                 let mut decoder = Decoder::<OutputPipeline>::new(&frontend, &[], Some(config.clone()));
@@ -453,6 +453,8 @@ mod tests {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         let cfg = OutputConfig {
             syntax,

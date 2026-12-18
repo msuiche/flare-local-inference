@@ -24,6 +24,7 @@ pub use conditioned::{ImageDescription, ImageEncoding, ImageInput, ImageSource, 
 pub(crate) mod packing;
 mod patches;
 mod patch_merge;
+pub(crate) mod max_side_patch_merge;
 mod qwen;
 mod radio;
 mod resize;
@@ -316,6 +317,7 @@ pub enum ImageSettings {
     Glm {},
     PaddedGrid {},
     AreaBudget(AreaBudgetImageSettings),
+    MaxSidePatchMerge(MaxSidePatchMergeImageSettings),
 }
 
 /// The text that stands for an image in a RADIO prompt.
@@ -343,6 +345,7 @@ impl ImageSettings {
             Self::Glm {} => ImagePreparationKind::Glm,
             Self::PaddedGrid {} => ImagePreparationKind::PaddedGrid,
             Self::AreaBudget(_) => ImagePreparationKind::AreaBudget,
+            Self::MaxSidePatchMerge(_) => ImagePreparationKind::MaxSidePatchMerge,
         }
     }
 }
@@ -395,6 +398,19 @@ pub struct AreaBudgetImageSettings {
     pub max_soft_tokens: usize,
 }
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaxSidePatchMergeImageSettings {
+    pub patch_size: usize,
+    pub spatial_merge_size: usize,
+    pub max_image_size: usize,
+    pub image_mean: [f32; 3],
+    pub image_std: [f32; 3],
+    pub image_token: String,
+    pub image_break_token: String,
+    pub image_end_token: String,
+}
+
 #[derive(Clone)]
 enum Profile {
     Qwen(qwen::QwenProcessor),
@@ -408,6 +424,7 @@ enum Profile {
     Glm,
     PaddedGrid,
     AreaBudget(area_budget::Processor),
+    MaxSidePatchMerge(max_side_patch_merge::Processor),
 }
 
 impl ImageProcessor {
@@ -442,6 +459,9 @@ impl ImageProcessor {
             ImageSettings::Glm {} => Profile::Glm,
             ImageSettings::PaddedGrid {} => Profile::PaddedGrid,
             ImageSettings::AreaBudget(settings) => Profile::AreaBudget(area_budget::Processor::load(settings, limits)?),
+            ImageSettings::MaxSidePatchMerge(settings) => {
+                Profile::MaxSidePatchMerge(max_side_patch_merge::Processor::load(settings, limits)?)
+            }
             ImageSettings::Mimo(settings) => Profile::MiMo(mimo::load(&settings, limits)?),
             ImageSettings::PatchMerge(settings) => Profile::PatchMerge(patch_merge::Processor::load(settings, limits)?),
             ImageSettings::Qwen(settings) => {
@@ -459,8 +479,10 @@ impl ImageProcessor {
         hash.update(self.identity_domain);
         hash.update((image.width as u64).to_le_bytes());
         hash.update((image.height as u64).to_le_bytes());
-        if matches!(self.profile, Profile::AreaBudget(_))
-            && let Some(alpha) = &image.alpha
+        if matches!(
+            self.profile,
+            Profile::AreaBudget(_) | Profile::MaxSidePatchMerge(_)
+        ) && let Some(alpha) = &image.alpha
         {
             area_budget::hash_composited_rgb(&image.pixels, alpha, &mut hash);
         } else {
@@ -531,6 +553,7 @@ impl ImageProcessor {
             Profile::Glm => ImagePreparationKind::Glm,
             Profile::PaddedGrid => ImagePreparationKind::PaddedGrid,
             Profile::AreaBudget(_) => ImagePreparationKind::AreaBudget,
+            Profile::MaxSidePatchMerge(_) => ImagePreparationKind::MaxSidePatchMerge,
         }
     }
 
@@ -557,6 +580,7 @@ impl ImageProcessor {
             Profile::MiMo(profile) => profile.pixel_width(),
             Profile::PatchMerge(profile) => profile.patches.pixel_width(),
             Profile::AreaBudget(processor) => processor.patch_features(),
+            Profile::MaxSidePatchMerge(processor) => processor.patch_features(),
             _ => unreachable!("every fixed profile returns Some from fixed_patch_features"),
         }
     }
@@ -565,7 +589,19 @@ impl ImageProcessor {
         match &self.profile {
             Profile::AreaBudget(processor) => Some(processor.max_soft_tokens()),
             Profile::PatchMerge(processor) => Some(processor.max_feature_tokens()),
+            Profile::MaxSidePatchMerge(processor) => Some(processor.max_feature_tokens()),
             _ => None,
+        }
+    }
+
+    pub(crate) fn max_row_broken_tokens(&self) -> Result<Option<usize>> {
+        match &self.profile {
+            Profile::MaxSidePatchMerge(processor) => processor
+                .max_feature_tokens()
+                .checked_add(processor.max_rows())
+                .ok_or_else(|| "maximum image envelope overflows".into())
+                .map(Some),
+            _ => Ok(None),
         }
     }
 
@@ -573,7 +609,37 @@ impl ImageProcessor {
         match &self.profile {
             Profile::PatchMerge(_) => Some(MERGE * MERGE),
             Profile::AreaBudget(processor) => Some(processor.patches_per_feature()),
+            Profile::MaxSidePatchMerge(processor) => Some(processor.patches_per_feature()),
             _ => None,
+        }
+    }
+
+    pub(crate) fn row_broken_spatial_merge_size(&self) -> Option<usize> {
+        match &self.profile {
+            Profile::MaxSidePatchMerge(processor) => Some(processor.spatial_merge_size()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn bind_row_broken_frontend(
+        &mut self,
+        frontend: &Frontend,
+    ) -> Result<Option<max_side_patch_merge::ResolvedEnvelope>> {
+        match &mut self.profile {
+            Profile::MaxSidePatchMerge(processor) => {
+                Ok(Some(processor.envelope.bind_frontend(frontend)?))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub(crate) fn resolve_row_broken_envelope(
+        &self,
+        frontend: &Frontend,
+    ) -> Result<max_side_patch_merge::ResolvedEnvelope> {
+        match &self.profile {
+            Profile::MaxSidePatchMerge(processor) => processor.envelope.resolve(frontend),
+            _ => Err("image preparation profile defines no row-broken envelope tokens".into()),
         }
     }
 
@@ -650,7 +716,7 @@ impl ImageProcessor {
         // ignores RGB tRNS keys.
         let retain_alpha = match self.profile {
             Profile::Moonvit => info.color_type != png::ColorType::Rgb,
-            Profile::PaddedGrid | Profile::AreaBudget(_) => true,
+            Profile::PaddedGrid | Profile::AreaBudget(_) | Profile::MaxSidePatchMerge(_) => true,
             _ => false,
         };
         let nearest =
@@ -863,7 +929,10 @@ impl ImageProcessor {
             let rgb = decoded.chunks_exact(4).flat_map(|pixel| pixel[..3].iter().copied()).collect();
             let alpha = matches!(
                 self.profile,
-                Profile::Moonvit | Profile::PaddedGrid | Profile::AreaBudget(_)
+                Profile::Moonvit
+                    | Profile::PaddedGrid
+                    | Profile::AreaBudget(_)
+                    | Profile::MaxSidePatchMerge(_)
             )
             .then(|| decoded.chunks_exact(4).map(|pixel| pixel[3]).collect());
             (rgb, alpha)
@@ -982,7 +1051,10 @@ impl ImageProcessor {
             .filter(|_| {
                 matches!(
                     self.profile,
-                    Profile::Moonvit | Profile::PaddedGrid | Profile::AreaBudget(_)
+                    Profile::Moonvit
+                        | Profile::PaddedGrid
+                        | Profile::AreaBudget(_)
+                        | Profile::MaxSidePatchMerge(_)
                 )
             })
             .map(|transparent| {
@@ -1007,6 +1079,7 @@ impl ImageProcessor {
             Profile::Glm => glm::geometry(self.limits, width, height),
             Profile::PaddedGrid => padded_grid::geometry(self.limits, width, height),
             Profile::AreaBudget(profile) => profile.geometry(width, height),
+            Profile::MaxSidePatchMerge(profile) => profile.geometry(width, height),
         }
     }
     pub fn resized_rgb(&self, image: &RgbImage) -> Result<(ImageGeometry, Vec<u8>)> {
@@ -1022,6 +1095,7 @@ impl ImageProcessor {
             Profile::Glm => glm::resized_rgb(self.limits, image),
             Profile::PaddedGrid => Err("padded-grid preparation pads with values outside RGB8; use process".into()),
             Profile::AreaBudget(profile) => profile.resized_rgb(image),
+            Profile::MaxSidePatchMerge(profile) => profile.resized_rgb(image),
         }
     }
     pub fn process(&self, images: &[RgbImage]) -> Result<ProcessedImages> {
@@ -1042,6 +1116,7 @@ impl ImageProcessor {
             Profile::Glm => glm::process(self.limits, images),
             Profile::PaddedGrid => padded_grid::process(self.limits, images),
             Profile::AreaBudget(profile) => profile.process(images),
+            Profile::MaxSidePatchMerge(profile) => profile.process(images),
         }
     }
     pub fn expand_prompt(
@@ -1055,6 +1130,12 @@ impl ImageProcessor {
             Profile::PatchMerge(profile) => {
                 profile.envelope.expand(frontend, prompt_token_ids, images)
             }
+            Profile::MaxSidePatchMerge(profile) => profile.envelope.expand(
+                frontend,
+                prompt_token_ids,
+                images,
+                profile.spatial_merge_size(),
+            ),
             Profile::DeepSeek4 | Profile::DeepseekRowMajor(_) => Err("DeepSeek image spans require its model contract".into()),
             Profile::MiMo(_) => Err("MiMo image expansion requires its model contract".into()),
             Profile::Moonvit => Err("MoonViT image expansion requires its model contract".into()),
@@ -1082,7 +1163,9 @@ pub(super) fn fixed_patch_features(
         ImagePreparationKind::Radio => Some(768),
         ImagePreparationKind::Glm => Some(1176),
         ImagePreparationKind::PaddedGrid => Some(padded_grid::FEATURES),
-        ImagePreparationKind::PatchMerge | ImagePreparationKind::AreaBudget => None,
+        ImagePreparationKind::PatchMerge
+        | ImagePreparationKind::AreaBudget
+        | ImagePreparationKind::MaxSidePatchMerge => None,
     }
 }
 fn check_input_extent(limits: ImageLimits, width: usize, height: usize) -> Result<()> {

@@ -594,6 +594,7 @@ impl<D: ToolDialect> ModelOutput for TaggedOutput<D> {
     fn grammar_envelope(config: &Self::Config) -> Option<crate::grammar::OutputEnvelope> {
         Some(crate::grammar::OutputEnvelope {
             recipient: None,
+            delimited_args: None,
             reasoning_end: (config.start == OutputStart::Reasoning).then_some("</think>".into()),
             tool: (!config.tools.is_empty()).then_some((D::OPEN.into(), D::CLOSE.into())),
             function: D::FUNCTION,

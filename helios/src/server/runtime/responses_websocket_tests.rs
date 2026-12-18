@@ -117,6 +117,8 @@ fn responses_tool_fixture() -> Fixture {
         close: "</tool_call>".into(),
         tag_separator: "=".into(),
         wrapping_newlines: 0,
+        args_marker: String::new(),
+        call_id_marker: String::new(),
     });
     for graph in &mut fixture.config.contract.graphs {
         graph.inputs.retain(|binding| {

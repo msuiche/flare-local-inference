@@ -336,19 +336,54 @@ def graph_contracts(signatures, inputs, *, continuation, pending=None, cursor=No
     return result
 
 
+def _tool_parser_kind(tools):
+    if isinstance(tools, str):
+        try:
+            value = p.ToolParserKind.Value(tools)
+        except ValueError as error:
+            raise ValueError(f"unsupported ToolParserKind {tools!r}") from error
+    elif _is_int(tools):
+        value = int(tools)
+    else:
+        raise ValueError(f"unsupported ToolParserKind {tools!r}")
+    if value == 0 or value not in p.ToolParserKind.values():
+        raise ValueError(f"unsupported ToolParserKind {tools!r}")
+    return value
+
+
 def frontend(*, tools, assistant_marker, message_end_markers, prefix_boundary, wrapping_newlines=0,
-             tag_separator="", tool_open="", tool_close="", reasoning_open="<think>",
-             reasoning_close="</think>", terminal_markers=(), image_preparation=None,
-             image_layout=None, position_dimensions=0, rejected_tokens=(), image_tokens=None,
-             speech=None):
-    if bool(tool_open) != bool(tool_close):
-        raise ValueError("tool_open and tool_close must either both be nonempty or both be empty")
-    if tool_open and tool_open == tool_close:
-        raise ValueError("tool_open and tool_close must be distinct")
-    tool_spec = dict(kind=tools, wrapping_newlines=wrapping_newlines, tag_separator=tag_separator)
+             tag_separator="", tool_open="", tool_close="", args_marker="", call_id_marker="",
+             reasoning_open="<think>", reasoning_close="</think>", terminal_markers=(),
+             image_preparation=None, image_layout=None, position_dimensions=0, rejected_tokens=(),
+             image_tokens=None, speech=None):
+    tools_kind = _tool_parser_kind(tools)
+    if not reasoning_open or not reasoning_close or reasoning_open == reasoning_close:
+        raise ValueError("reasoning_open and reasoning_close must be nonempty and distinct")
+    if tools_kind == p.DELIMITED_ARGS_JSON:
+        if not tool_open or not args_marker or tool_close:
+            raise ValueError("DELIMITED_ARGS_JSON requires nonempty tool_open and args_marker and empty tool_close")
+        markers = [tool_open, args_marker] + ([call_id_marker] if call_id_marker else [])
+        if len(set(markers)) != len(markers):
+            raise ValueError("tool_open, args_marker, and call_id_marker must be distinct")
+        if any(marker in (reasoning_open, reasoning_close) for marker in markers):
+            raise ValueError("reasoning delimiters must be distinct from delimited-args tool markers")
+    elif tools_kind == p.TAGGED_JSON:
+        if args_marker or call_id_marker:
+            raise ValueError("args_marker and call_id_marker are only valid for DELIMITED_ARGS_JSON")
+        if not tool_open or not tool_close or tool_open == tool_close:
+            raise ValueError("TAGGED_JSON requires nonempty distinct tool_open and tool_close")
+    else:
+        if tool_open or tool_close or args_marker or call_id_marker:
+            raise ValueError("custom tool delimiters require TAGGED_JSON or DELIMITED_ARGS_JSON")
+    tool_spec = dict(kind=tools_kind, wrapping_newlines=wrapping_newlines, tag_separator=tag_separator)
     if tool_open:
         tool_spec["open"] = tool_open
+    if tool_close:
         tool_spec["close"] = tool_close
+    if args_marker:
+        tool_spec["args_marker"] = args_marker
+    if call_id_marker:
+        tool_spec["call_id_marker"] = call_id_marker
     return dict(tools=tool_spec,
         reasoning=dict(kind=p.THINK_TAGS, open=reasoning_open, close=reasoning_close,
                        wrapping_newlines=wrapping_newlines, terminal_markers=list(terminal_markers)),

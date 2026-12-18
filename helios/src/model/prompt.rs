@@ -57,6 +57,13 @@ pub fn prepare_image_inputs(
             &images,
             config.contract.frontend.image_tokens.as_ref(),
         )?,
+        Some(ImageLayoutKind::RowBroken) => crate::frontend::images::layouts::row_broken::prepare_input(
+            frontend,
+            processor,
+            rendered,
+            &images,
+            config.contract.frontend.image_tokens.as_ref(),
+        )?,
         Some(ImageLayoutKind::Glm) => crate::frontend::images::layouts::glm::prepare_input(
             frontend, processor, rendered, &images,
         )?,
@@ -319,7 +326,7 @@ pub fn prepare_output(
     let markers = syntax
         .tools
         .as_ref()
-        .map_or(&[] as &[&str], |tool| crate::output::OutputPipeline::envelope_markers(tool.kind));
+        .map_or_else(Vec::new, crate::output::OutputPipeline::envelope_markers);
     let mut control_tokens = markers
         .iter()
         .map(|&marker| {
@@ -346,10 +353,35 @@ pub fn prepare_output(
         reasoning = prefix.is_some_and(|from| starts(from, " to=self<|message|>"));
     }
     let content_headers = syntax.tools.as_ref().is_some_and(|t| t.kind == super::contract::ToolParserKind::TmlJson);
+    let delimited_args = syntax.tools.as_ref().is_some_and(|t| t.kind == super::contract::ToolParserKind::DelimitedArgsJson);
     let start = if content_headers {
         // The last framing token generated as a control token decides whether the
         // prompt ends between frames, inside a header, or inside a frame body.
         crate::output::tml::prompt_start(&rendered.token_ids, &control_tokens)
+    } else if delimited_args {
+        if open_assistant && let Some(r) = syntax.reasoning.as_ref() {
+            let mut boundaries = Vec::new();
+            for marker in [&syntax.assistant_marker]
+                .into_iter()
+                .chain(syntax.message_end_markers.iter())
+            {
+                if let Ok(ids) = frontend.encode(marker, false)
+                    && !ids.is_empty()
+                    && !boundaries.contains(&ids)
+                {
+                    boundaries.push(ids);
+                }
+            }
+            crate::output::delimited_args::prompt_start(
+                &rendered.token_ids,
+                &control_tokens,
+                &boundaries,
+                &r.open,
+                &r.close,
+            )
+        } else {
+            crate::output::tagged::OutputStart::Content
+        }
     } else if recipient && !open_assistant {
         crate::output::tagged::OutputStart::RecipientFrame
     } else if recipient && prefix.is_some_and(|from| find_last("<|message|>", from).is_none()) {
@@ -412,6 +444,7 @@ mod tests {
             "<im_start>", "<im_end>", "<image>", "<img>", "</img>",
             "<|image|>", "<|image>", "<image|>",
             "<|start|>", "<|message|>", "<|eom|>", "<|eot|>",
+            "[IMG]", "[IMG_BREAK]", "[IMG_END]",
         ].map(|text| tokenizers::AddedToken::from(text, true))).unwrap();
         let asset = |name: &str, bytes: &[u8]| {
             let path = root.join(name); std::fs::write(&path, bytes).unwrap();
@@ -428,7 +461,7 @@ mod tests {
     #[test]
     fn every_image_layout_describes_history_larger_than_the_feature_window() {
         use crate::frontend::images::{DeepseekRowMajorImageSettings, ImageSettings,
-            MimoImageSettings, QwenImageSettings};
+            MaxSidePatchMergeImageSettings, MimoImageSettings, QwenImageSettings};
         use crate::model::contract::{ImageSpan, ImageTokenLayout};
         let frontend = image_frontend();
         let token = |text: &str| frontend.encode(text, false).unwrap()[0];
@@ -448,6 +481,13 @@ mod tests {
             (ImageLayoutKind::Step, ImageSettings::Step {}, "<im_patch>", 16),
             (ImageLayoutKind::Radio, ImageSettings::Radio {}, "<image>", 4),
             (ImageLayoutKind::ClassToken, ImageSettings::PaddedGrid {}, "<image>", 4),
+            (ImageLayoutKind::RowBroken, ImageSettings::MaxSidePatchMerge(MaxSidePatchMergeImageSettings {
+                patch_size: 14, spatial_merge_size: 2, max_image_size: 1540,
+                image_mean: [0.48145466, 0.4578275, 0.40821073],
+                image_std: [0.26862954, 0.26130258, 0.27577711],
+                image_token: "[IMG]".into(), image_break_token: "[IMG_BREAK]".into(),
+                image_end_token: "[IMG_END]".into(),
+            }), "[IMG]", 4),
         ];
         for (layout, settings, placeholder, merge) in profiles {
             let initial = ImageProcessor::load(settings.clone(), Default::default()).unwrap();

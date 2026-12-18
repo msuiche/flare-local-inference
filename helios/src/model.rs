@@ -86,6 +86,16 @@ impl VisionCapabilities {
         }
     }
 
+    /// Per-patch float width for `ImageLayoutKind::RowBroken`; `0` inherits the default
+    /// single-frame patch width (`3 * 14² = 588`).
+    pub fn row_broken_patch_features(&self) -> usize {
+        if self.patch_features != 0 {
+            self.patch_features
+        } else {
+            3 * 14 * 14
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self == &Self::disabled() {
             return Ok(());

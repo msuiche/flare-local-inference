@@ -515,8 +515,8 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   completed declared call (missing -> HTTP 500 or terminal SSE error).
   Responses maps text custom tools via `{"input": string}` (with Lark/regex
   grammars enforced during generation on DSML, Qwen/ChatML, and GLM, regex
-  enforced during generation on TMLv0, and post-completion validation across all
-  syntaxes) and flattens
+  enforced during generation on TMLv0 and `DELIMITED_ARGS_JSON`, and
+  post-completion validation across all syntaxes) and flattens
   namespaces to unique `namespace__name` (400 on collision/duplicate; empty
   wrappers omitted). `parallel_tool_calls: false` / `disable_parallel_tool_use:
   true` discards any second call (before name check) and cancels at submission
@@ -528,14 +528,15 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   assistant message).
 - **Strict function tools (`strict: true`) and custom tool grammars.**
   `strict: true` is supported on Chat Completions, Responses function tools, and
-  Anthropic Messages client tools across DSML, Qwen/ChatML, GLM, and TMLv0
-  (rejected on Responses `type: "custom"` tools, `TAGGED_JSON` and other
-  unsupported tool syntaxes, and with Lark answer grammars on DSML/Qwen/GLM).
-  Active Responses `type: "custom"` tools with `format: {type: "grammar"}`
-  compile into the same whole-generation tool grammar (Lark and regex on
-  DSML/Qwen/GLM; regex on TMLv0), while standalone Lark custom tools on TMLv0
-  and custom tool grammars on other syntaxes remain post-validated after
-  completion. All declared strict schemas
+  Anthropic Messages client tools across DSML, Qwen/ChatML, GLM, TMLv0, and
+  `DELIMITED_ARGS_JSON` (rejected on Responses `type: "custom"` tools,
+  `TAGGED_JSON` and other unsupported tool syntaxes, and with Lark answer
+  grammars on DSML/Qwen/GLM). Active Responses `type: "custom"` tools with
+  `format: {type: "grammar"}` compile into the same whole-generation tool
+  grammar (Lark and regex on DSML/Qwen/GLM; regex on TMLv0 and
+  `DELIMITED_ARGS_JSON`), while standalone Lark custom tools on
+  TMLv0/`DELIMITED_ARGS_JSON` and custom tool grammars on other syntaxes remain
+  post-validated after completion. All declared strict schemas
   validate at admission even when unselected: root/nested objects require
   `"type": "object"`, `"additionalProperties": false`, every property in
   `"required"`, no mixed `"string"` + non-string top-level types on
@@ -555,8 +556,8 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   (`invalid_grammar`, or `invalid_request_error` on binary64 JSON overflow such
   as `1e400`). Admitted bounded `number` schemas retain `llguidance` decimal
   spelling rules (no scientific notation; fixed-prefix fractional spellings
-  like `0.20` for `maximum: 0.25`). Under active strict tools, TMLv0 recognizes
-  declared tool names only.
+  like `0.20` for `maximum: 0.25`). Under active strict tools, TMLv0 and
+  `DELIMITED_ARGS_JSON` recognize declared tool names only.
   Reserved delimiters in top-level raw string parameters are rejected in
   `const`/`enum` and excluded by generation grammar:
 
@@ -687,8 +688,11 @@ empty summary; opaque encrypted-only histories are rejected. Plaintext
   retain the exact unsalted root digest.
 - **Grammars & stops.** JSON Schema (`response_format`, `text.format`,
   `output_config.format`) and Lark `grammar` constrain final answers while
-  permitting reasoning and tool calls (conversational JSON injects schema +
-  JSON-only instruction into system prompt). Schema nodes must pass the closed
+  permitting reasoning and tool calls (conversational JSON forwards
+  `json_schema` or `response_format = "json_object"` natively when a Jinja
+  template renders it—or `response_format = "json_object"` on native DeepSeek
+  encoders—and otherwise injects schema + JSON-only instruction into the system
+  prompt). Schema nodes must pass the closed
   allowlist in `helios/src/grammar.rs` (`validate_schema_nodes`), same-document
   `#` `$ref` only, `<= 262,144` bytes, depth `<= 64`, `<= 8,192` nodes (400 on
   violation). Active tools, thinking, and string stops (`stop`, `stop_sequences`)

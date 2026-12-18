@@ -12,7 +12,7 @@ use super::{
 };
 use crate::{
     Result,
-    model::contract::{FrontendContract, ReasoningParserKind, ToolParserKind},
+    model::contract::{FrontendContract, ReasoningParserKind, ToolParser, ToolParserKind},
 };
 
 #[derive(Clone)]
@@ -49,6 +49,7 @@ pub enum OutputPipeline {
     Xtml(super::xtml::XtmlOutput),
     Recipient(super::recipient::RecipientOutput),
     Tml(super::tml::TmlOutput),
+    DelimitedArgsJson(super::delimited_args::DelimitedArgsOutput),
     MiniMaxXml(TaggedOutput<super::minimax_xml::MiniMaxXml>),
     GemmaCall(TaggedOutput<super::gemma_call::GemmaCall>),
     TaggedJson(TaggedOutput<super::tagged_json::TaggedJson>),
@@ -80,6 +81,7 @@ macro_rules! dispatch {
             OutputPipeline::Xtml($parser) => $body,
             OutputPipeline::Recipient($parser) => $body,
             OutputPipeline::Tml($parser) => $body,
+            OutputPipeline::DelimitedArgsJson($parser) => $body,
             OutputPipeline::MiniMaxXml($parser) => $body,
             OutputPipeline::GemmaCall($parser) => $body,
             OutputPipeline::TaggedJson($parser) => $body,
@@ -98,6 +100,15 @@ impl OutputPipeline {
             .map(|t| (t.kind, t.wrapping_newlines, t.tag_separator.as_str()))
         {
             Some((ToolParserKind::TmlJson, _, _)) => Self::Tml(super::tml::TmlOutput::new(config.content, config.control_tokens)),
+            Some((ToolParserKind::DelimitedArgsJson, _, _)) => {
+                let tool = config.syntax.tools.as_ref().unwrap();
+                Self::DelimitedArgsJson(super::delimited_args::DelimitedArgsOutput::new(
+                    config.content,
+                    tool,
+                    reasoning,
+                    config.control_tokens,
+                ))
+            }
             Some((ToolParserKind::Atem, _, _)) => Self::Recipient(super::recipient::RecipientOutput::new(config.content, config.control_tokens)),
             Some((ToolParserKind::QwenCoder, 0, _)) => Self::CompactFunctionTags(
                 TaggedOutput::new(config.content).with_reasoning(reasoning, &config.control_tokens),
@@ -149,31 +160,39 @@ impl OutputPipeline {
                 | ToolParserKind::GlmArgumentTags
                 | ToolParserKind::MiniMaxXml
                 | ToolParserKind::GemmaCall
-                | ToolParserKind::TaggedJson,
+                | ToolParserKind::TaggedJson
+                | ToolParserKind::DelimitedArgsJson,
             )
             | None => true,
         }
     }
 
-    /// The markers of the framing that `kind` writes, each of which must be one tokenizer token.
-    pub(crate) fn envelope_markers(kind: ToolParserKind) -> &'static [&'static str] {
-        match kind {
-            ToolParserKind::Xtml => &["<|open|>", "<|close|>", "<|sep|>"],
-            ToolParserKind::Atem => &["<|start|>", "<|message|>", "<|eom|>", "<|eot|>"],
-            ToolParserKind::TmlJson => &super::tml::CONTROL_MARKERS,
+    /// The markers of the framing that `tool` writes, each of which must be one tokenizer token.
+    pub(crate) fn envelope_markers(tool: &ToolParser) -> Vec<&str> {
+        match tool.kind {
+            ToolParserKind::Xtml => vec!["<|open|>", "<|close|>", "<|sep|>"],
+            ToolParserKind::Atem => vec!["<|start|>", "<|message|>", "<|eom|>", "<|eot|>"],
+            ToolParserKind::TmlJson => super::tml::CONTROL_MARKERS.to_vec(),
+            ToolParserKind::DelimitedArgsJson => {
+                let mut markers = vec![tool.open.as_str(), tool.args_marker.as_str()];
+                if !tool.call_id_marker.is_empty() {
+                    markers.push(tool.call_id_marker.as_str());
+                }
+                markers
+            }
             ToolParserKind::QwenCoder
             | ToolParserKind::GlmArgumentTags
             | ToolParserKind::Dsml
             | ToolParserKind::MiniMaxXml
             | ToolParserKind::GemmaCall
-            | ToolParserKind::TaggedJson => &[],
+            | ToolParserKind::TaggedJson => vec![],
         }
     }
 
     /// The delimiter strings that the prepared syntax names: its reasoning delimiters and terminal
     /// markers, and the delimiters of the tool-call parser the contract selects. Fixed-syntax tool
-    /// kinds list their own markers here, while `TaggedJson` reads `open` and `close` from the
-    /// contract; every new kind must be handled here.
+    /// kinds list their own markers here, while `TaggedJson` and `DelimitedArgsJson` read their
+    /// markers from the contract; every new kind must be handled here.
     pub fn declared_markers(syntax: &FrontendContract) -> Vec<&str> {
         use super::tagged::ToolDialect;
         fn dialect<D: ToolDialect>() -> Vec<&'static str> {
@@ -199,9 +218,10 @@ impl OutputPipeline {
                 ToolParserKind::GemmaCall => dialect::<super::gemma_call::GemmaCall>(),
                 ToolParserKind::TaggedJson => vec![tools.open.as_str(), tools.close.as_str()],
                 ToolParserKind::Dsml => super::dsml::CONTROL_MARKERS.to_vec(),
-                ToolParserKind::Xtml => Self::envelope_markers(ToolParserKind::Xtml).to_vec(),
-                ToolParserKind::Atem => Self::envelope_markers(ToolParserKind::Atem).to_vec(),
-                ToolParserKind::TmlJson => Self::envelope_markers(ToolParserKind::TmlJson).to_vec(),
+                ToolParserKind::Xtml
+                | ToolParserKind::Atem
+                | ToolParserKind::TmlJson
+                | ToolParserKind::DelimitedArgsJson => Self::envelope_markers(tools),
             });
         }
         markers
@@ -219,9 +239,44 @@ impl OutputPipeline {
                     syntax: kind,
                     start: config.content.start,
                     tools: config.content.tools.iter().filter_map(|t| t["function"]["name"].as_str().map(str::to_owned)).collect(),
-                }), reasoning_end: None, tool: None, function: None,
+                }), delimited_args: None, reasoning_end: None, tool: None, function: None,
                 tool_ends_reasoning: false, response: None, message_close: None, tool_body_start: false,
             }),
+            Some((ToolParserKind::DelimitedArgsJson, _, _)) => {
+                let tool = config.syntax.tools.as_ref().unwrap();
+                let has_control =
+                    |marker: &str| config.control_tokens.iter().any(|(_, m)| m == marker);
+                let reasoning = config
+                    .syntax
+                    .reasoning
+                    .as_ref()
+                    .filter(|r| has_control(&r.open) && has_control(&r.close));
+                Some(crate::grammar::OutputEnvelope {
+                    recipient: None,
+                    delimited_args: Some(crate::grammar::DelimitedArgsEnvelope {
+                        start: config.content.start,
+                        call_open: tool.open.clone(),
+                        args_marker: tool.args_marker.clone(),
+                        call_id_marker: (!tool.call_id_marker.is_empty())
+                            .then(|| tool.call_id_marker.clone()),
+                        reasoning_open: reasoning.map(|r| r.open.clone()),
+                        reasoning_close: reasoning.map(|r| r.close.clone()),
+                        tools: config
+                            .content
+                            .tools
+                            .iter()
+                            .filter_map(|t| t["function"]["name"].as_str().map(str::to_owned))
+                            .collect(),
+                    }),
+                    reasoning_end: reasoning.map(|r| r.close.clone().into()),
+                    tool: None,
+                    function: None,
+                    tool_ends_reasoning: false,
+                    response: None,
+                    message_close: None,
+                    tool_body_start: false,
+                })
+            }
             Some((ToolParserKind::QwenCoder, 0, _)) => {
                 TaggedOutput::<super::chatml::FunctionTags<false>>::grammar_envelope(
                     &config.content,
@@ -243,6 +298,7 @@ impl OutputPipeline {
             }
             Some((ToolParserKind::Xtml, _, _)) => Some(crate::grammar::OutputEnvelope {
                 recipient: None,
+                delimited_args: None,
                 reasoning_end: config
                     .content
                     .start
@@ -276,6 +332,7 @@ impl OutputPipeline {
             }
             None => Some(crate::grammar::OutputEnvelope {
                 recipient: None,
+                delimited_args: None,
                 reasoning_end: (config.content.start == super::tagged::OutputStart::Reasoning)
                     .then_some("</think>".into()),
                 tool: None,
@@ -293,6 +350,7 @@ impl OutputPipeline {
                     | ToolParserKind::Xtml
                     | ToolParserKind::Atem
                     | ToolParserKind::TmlJson
+                    | ToolParserKind::DelimitedArgsJson
             )
         );
         if tagged_reasoning && config.content.start == super::tagged::OutputStart::Reasoning {
@@ -401,6 +459,8 @@ mod tests {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         let config = |syntax| OutputConfig {
             syntax,
@@ -432,6 +492,8 @@ mod tests {
                 tag_separator: separator.into(),
                 open: String::new(),
                 close: String::new(),
+                args_marker: String::new(),
+                call_id_marker: String::new(),
             });
             for boundary in ["</think>", opener] {
                 let mut parser = OutputPipeline::new(config(syntax.clone()));
@@ -472,6 +534,8 @@ mod tests {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         let tools = vec![json!({"type":"function","function":{"name":"lookup"}})];
         let result = run(
@@ -504,6 +568,8 @@ mod tests {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         syntax.reasoning = Some(ReasoningParser {
             kind: ReasoningParserKind::MmThink,
@@ -597,6 +663,8 @@ mod tests {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         syntax.reasoning = Some(ReasoningParser {
             kind: ReasoningParserKind::ChannelThought,
@@ -850,6 +918,8 @@ mod tests {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         minimax.reasoning = Some(ReasoningParser {
             kind: ReasoningParserKind::MmThink,
@@ -889,6 +959,8 @@ mod tests {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         gemma.reasoning = Some(ReasoningParser {
             kind: ReasoningParserKind::ChannelThought,
@@ -1009,6 +1081,8 @@ mod tests {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         syntax.reasoning = Some(ReasoningParser {
             kind: ReasoningParserKind::XtmlThink,
@@ -1300,6 +1374,8 @@ mod tests {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         minimax.reasoning = Some(ReasoningParser {
             kind: ReasoningParserKind::MmThink,
@@ -1348,6 +1424,8 @@ mod tests {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         syntax.reasoning = Some(ReasoningParser {
             kind: ReasoningParserKind::ChannelThought,
@@ -1528,6 +1606,8 @@ mod tests {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         gemma.reasoning = Some(ReasoningParser {
             kind: ReasoningParserKind::ChannelThought,
@@ -1573,6 +1653,8 @@ mod tests {
             tag_separator: String::new(),
             open: "<ctrl3>".into(),
             close: "<ctrl4>".into(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         syntax.reasoning = Some(ReasoningParser {
             kind: ReasoningParserKind::ThinkTags,
@@ -1670,6 +1752,8 @@ mod tests {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         let dsml_envelope = OutputPipeline::grammar_envelope(&OutputConfig {
             syntax: dsml,
@@ -1690,6 +1774,8 @@ mod tests {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         let xtml_envelope = OutputPipeline::grammar_envelope(&OutputConfig {
             syntax: xtml,
@@ -1705,5 +1791,137 @@ mod tests {
             xtml_envelope.reasoning_end.as_deref(),
             Some("<|close|>think<|sep|><|open|>response<|sep|>")
         );
+    }
+
+    #[test]
+    fn delimited_args_pipeline_streams_reasoning_and_calls_with_declared_markers() {
+        let syntax = FrontendContract {
+            tools: Some(ToolParser {
+                kind: ToolParserKind::DelimitedArgsJson,
+                wrapping_newlines: 0,
+                tag_separator: String::new(),
+                open: "[TOOL_CALLS]".into(),
+                close: String::new(),
+                args_marker: "[ARGS]".into(),
+                call_id_marker: "[CALL_ID]".into(),
+            }),
+            reasoning: Some(ReasoningParser {
+                kind: ReasoningParserKind::ThinkTags,
+                open: "[THINK]".into(),
+                close: "[/THINK]".into(),
+                wrapping_newlines: 0,
+                terminal_markers: vec!["[TOOL_CALLS]".into()],
+            }),
+            image_preparation: None,
+            image_layout: None,
+            rejected_tokens: vec![],
+            position_dimensions: 0,
+            assistant_marker: "[/INST]".into(),
+            message_end_markers: vec!["</s>".into(), "[/TOOL_RESULTS]".into()],
+            prefix_boundary: None,
+            image_tokens: None,
+            speech: None,
+        };
+        let config = OutputConfig {
+            syntax,
+            control_tokens: vec![
+                (9, "[TOOL_CALLS]".into()),
+                (32, "[ARGS]".into()),
+                (33, "[CALL_ID]".into()),
+                (34, "[THINK]".into()),
+                (35, "[/THINK]".into()),
+            ],
+            content: TaggedConfig {
+                structured: false,
+                start: super::super::tagged::OutputStart::Content,
+                tools: vec![json!({"type": "function", "function": {"name": "search", "parameters": {"type": "object"}}})],
+            },
+        };
+        let envelope = OutputPipeline::grammar_envelope(&config).unwrap();
+        let delimited = envelope.delimited_args.as_ref().unwrap();
+        assert_eq!(delimited.call_open, "[TOOL_CALLS]");
+        assert_eq!(delimited.args_marker, "[ARGS]");
+        assert_eq!(delimited.call_id_marker.as_deref(), Some("[CALL_ID]"));
+        assert_eq!(delimited.reasoning_open.as_deref(), Some("[THINK]"));
+        assert_eq!(delimited.reasoning_close.as_deref(), Some("[/THINK]"));
+        assert_eq!(envelope.reasoning_end.as_deref(), Some("[/THINK]"));
+
+        let mut pipeline = OutputPipeline::new(config);
+        let mut acc = Accumulator::new("delimited-req".into());
+        for (id, text) in [
+            (34, "[THINK]"),
+            (500, "thinking"),
+            (9, "[TOOL_CALLS]"),
+            (501, "search"),
+            (32, "[ARGS]"),
+            (502, "{\"q\":\"helios\"}"),
+        ] {
+            let e1 = pipeline.push(Input::Token(id)).unwrap();
+            acc.apply(e1).unwrap();
+            let e2 = pipeline.push(Input::Text(text)).unwrap();
+            acc.apply(e2).unwrap();
+        }
+        let end = pipeline.finish(Termination::Eos).unwrap();
+        acc.apply(end).unwrap();
+        acc.finish().unwrap();
+        let msg = acc.message();
+        assert_eq!(msg["reasoning_content"], "thinking");
+        assert_eq!(msg["tool_calls"][0]["function"]["name"], "search");
+        assert_eq!(msg["tool_calls"][0]["function"]["arguments"], "{\"q\":\"helios\"}");
+    }
+
+    #[test]
+    fn delimited_args_pipeline_omits_non_control_reasoning_from_grammar_and_parser() {
+        let syntax = FrontendContract {
+            tools: Some(ToolParser {
+                kind: ToolParserKind::DelimitedArgsJson,
+                wrapping_newlines: 0,
+                tag_separator: String::new(),
+                open: "[TOOL_CALLS]".into(),
+                close: String::new(),
+                args_marker: "[ARGS]".into(),
+                call_id_marker: String::new(),
+            }),
+            reasoning: Some(ReasoningParser {
+                kind: ReasoningParserKind::ThinkTags,
+                open: "<multi_think>".into(),
+                close: "</multi_think>".into(),
+                wrapping_newlines: 0,
+                terminal_markers: vec![],
+            }),
+            image_preparation: None,
+            image_layout: None,
+            rejected_tokens: vec![],
+            position_dimensions: 0,
+            assistant_marker: "[/INST]".into(),
+            message_end_markers: vec!["</s>".into()],
+            prefix_boundary: None,
+            image_tokens: None,
+            speech: None,
+        };
+        // Neither `<multi_think>` nor `</multi_think>` is a single-token control.
+        let config = OutputConfig {
+            syntax,
+            control_tokens: vec![(9, "[TOOL_CALLS]".into()), (32, "[ARGS]".into())],
+            content: TaggedConfig {
+                structured: true,
+                start: super::super::tagged::OutputStart::Content,
+                tools: vec![],
+            },
+        };
+        let envelope = OutputPipeline::grammar_envelope(&config).unwrap();
+        let delimited = envelope.delimited_args.as_ref().unwrap();
+        assert_eq!(delimited.reasoning_open, None);
+        assert_eq!(delimited.reasoning_close, None);
+        assert_eq!(envelope.reasoning_end, None);
+
+        let mut pipeline = OutputPipeline::new(config);
+        let mut acc = Accumulator::new("delimited-multi-think".into());
+        acc.apply(pipeline.push(Input::Text("<multi_think>x</multi_think>")).unwrap())
+            .unwrap();
+        acc.apply(pipeline.finish(Termination::Eos).unwrap()).unwrap();
+        acc.finish().unwrap();
+        assert!(acc.message().get("reasoning_content").is_none());
+        assert_eq!(acc.message()["content"], "<multi_think>x</multi_think>");
     }
 }

@@ -90,7 +90,10 @@ def test_prepare_frontend_uses_spec_default_preprocessor_and_rejects_raw_strings
 def test_image_processor_spec_rejects_unknown_profile_and_invalid_mimo_payload():
     with pytest.raises(ValueError, match="unsupported image preprocessing profile"):
         ImageProcessorSpec(profile="unknown_profile")
-    assert {"padded_grid", "glm", "radio", "moonvit", "deepseek_row_major", "deepseek4", "qwen", "mimo", "area_budget"} == IMAGE_PROFILES
+    assert {
+        "padded_grid", "glm", "radio", "moonvit", "deepseek_row_major",
+        "deepseek4", "qwen", "mimo", "area_budget", "max_side_patch_merge",
+    } == IMAGE_PROFILES
     bad_mimo = ImageProcessorSpec(
         profile="mimo",
         extract=lambda image, model: {

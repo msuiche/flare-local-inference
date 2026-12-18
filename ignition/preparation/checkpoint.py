@@ -71,8 +71,7 @@ class IndexedCheckpoint:
 
     @property
     def index_path(self) -> Path | None:
-        path = self.snapshot / "model.safetensors.index.json"
-        return path if path.is_file() else None
+        return safetensors_index_path(self.snapshot)
 
     @property
     def metadata_path(self) -> Path:
@@ -181,13 +180,15 @@ def inspect_indexed_checkpoint(snapshot: str | Path) -> IndexedCheckpoint:
             from .csf_checkpoint import inspect_mxfp4_csf
 
             return inspect_mxfp4_csf(snapshot, description)
-    single = snapshot / "model.safetensors"
-    if not (snapshot / "model.safetensors.index.json").exists() and _file_size_or_none(single, remote) is not None:
-        shard, tensors = _read_header(single, "model.safetensors")
-        return IndexedCheckpoint(snapshot, MappingProxyType(tensors), (shard,))
-    index = _parse_json((snapshot / "model.safetensors.index.json").read_bytes(),
-                        "model.safetensors.index.json")
-    return _inspect_indexed_checkpoint(snapshot, index)
+    index_path = safetensors_index_path(snapshot)
+    if index_path is None:
+        single = safetensors_single_path(snapshot, remote)
+        if single is not None:
+            shard, tensors = _read_header(single, single.name)
+            return IndexedCheckpoint(snapshot, MappingProxyType(tensors), (shard,))
+        index_path = snapshot / "model.safetensors.index.json"
+    index = _parse_json(index_path.read_bytes(), index_path.name)
+    return _inspect_indexed_checkpoint(snapshot, index, source=index_path.name)
 
 
 def parse_safetensors_index(
@@ -244,10 +245,15 @@ def parse_safetensors_index(
     return declared_total_size, tuple(sorted(seen_shards))
 
 
-def _inspect_indexed_checkpoint(snapshot: Path, index: dict) -> IndexedCheckpoint:
+def _inspect_indexed_checkpoint(
+    snapshot: Path,
+    index: dict,
+    *,
+    source: str = "model.safetensors.index.json",
+) -> IndexedCheckpoint:
     declared, shard_names = parse_safetensors_index(
         index,
-        "model.safetensors.index.json",
+        source,
         require_shards=True,
         require_positive_total_size=False,
         require_tensor_names=True,
@@ -275,6 +281,27 @@ def _inspect_indexed_checkpoint(snapshot: Path, index: dict) -> IndexedCheckpoin
 
 _UNSET = object()
 
+_SAFETENSORS_INDEX_NAMES = ("model.safetensors.index.json", "consolidated.safetensors.index.json")
+_SAFETENSORS_SINGLE_NAMES = ("model.safetensors", "consolidated.safetensors")
+
+
+def safetensors_index_path(directory: Path) -> Path | None:
+    """Return the preferred safetensors index path in `directory`, or None when absent."""
+    for name in _SAFETENSORS_INDEX_NAMES:
+        candidate = directory / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def safetensors_single_path(directory: Path, remote=_UNSET) -> Path | None:
+    """Return the preferred single-file safetensors path in `directory`, or None when absent."""
+    for name in _SAFETENSORS_SINGLE_NAMES:
+        candidate = directory / name
+        if _file_size_or_none(candidate, remote) is not None:
+            return candidate
+    return None
+
 
 def _validate_overlay_arg(overlay: object) -> CheckpointOverlay:
     from ignition.declaration import CheckpointOverlay
@@ -299,9 +326,9 @@ def _file_size_or_none(path: Path, remote=_UNSET) -> int | None:
 
 
 def _has_safetensors_assets(directory: Path, remote=_UNSET) -> bool:
-    if (directory / "model.safetensors.index.json").is_file():
+    if safetensors_index_path(directory) is not None:
         return True
-    return _file_size_or_none(directory / "model.safetensors", remote) is not None
+    return safetensors_single_path(directory, remote) is not None
 
 
 def _read_manifest_json(manifest_path: Path) -> dict | None:
@@ -420,9 +447,8 @@ def _validate_carrier_assets(
     remote=_UNSET,
 ) -> int:
     """Validate carrier safetensors metadata (and shards when `check_shards` is True) and return payload bytes."""
-    index_path = assets / "model.safetensors.index.json"
-    single_path = assets / "model.safetensors"
-    if index_path.is_file():
+    index_path = safetensors_index_path(assets)
+    if index_path is not None:
         try:
             raw = index_path.read_bytes()
         except OSError as error:
@@ -467,9 +493,10 @@ def _validate_carrier_assets(
                 f"{assets} lacks carrier tensor files named by its safetensors index: {', '.join(missing)}"
             )
         return 0
-    carrier = _file_size_or_none(single_path, remote)
-    if carrier is not None:
-        if carrier <= 0:
+    single_path = safetensors_single_path(assets, remote)
+    if single_path is not None:
+        carrier = _file_size_or_none(single_path, remote)
+        if carrier is None or carrier <= 0:
             raise CheckpointError(f"{assets} has an invalid safetensors file size: {carrier!r}")
         return carrier
     raise CheckpointError(f"{assets} has no safetensors index or weights file")

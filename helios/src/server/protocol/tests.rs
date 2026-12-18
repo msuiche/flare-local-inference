@@ -550,6 +550,8 @@ fn auto_tool_choice_returns_unknown_calls_across_parsers_and_protocols() {
                     tag_separator: separator.into(),
                     open: String::new(),
                     close: String::new(),
+                    args_marker: String::new(),
+                    call_id_marker: String::new(),
                 });
                 let mut parser = OutputPipeline::new(OutputConfig {
                     syntax,
@@ -696,6 +698,8 @@ fn glm_arguments_that_mismatch_declared_types_complete_every_protocol() {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         let mut parser = OutputPipeline::new(OutputConfig {
             syntax,
@@ -2857,6 +2861,8 @@ fn strict_tool_wires_reach_encoder_only_after_parser_completion() {
                 tag_separator: case.separator.into(),
                 open: String::new(),
                 close: String::new(),
+                args_marker: String::new(),
+                call_id_marker: String::new(),
             });
             OutputPipeline::new(OutputConfig {
                 syntax,
@@ -3084,6 +3090,8 @@ fn unclosed_tagged_tool_calls_at_eos_match_protocol_and_control_semantics() {
                 tag_separator: String::new(),
                 open: String::new(),
                 close: String::new(),
+                args_marker: String::new(),
+                call_id_marker: String::new(),
             });
             OutputPipeline::new(OutputConfig {
                 syntax,
@@ -4677,6 +4685,8 @@ fn dsml_arguments_reach_the_chat_wire_while_the_call_is_open() {
         tag_separator: String::new(),
         open: String::new(),
         close: String::new(),
+        args_marker: String::new(),
+        call_id_marker: String::new(),
     });
     let mut parser = OutputPipeline::new(OutputConfig {
         syntax,

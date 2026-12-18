@@ -228,6 +228,16 @@ pub(super) fn frontend_settings_for(
                     "patch_size": config.patch_size, "pooling_kernel_size": config.pooling_kernel_size,
                     "max_soft_tokens": config.max_soft_tokens,
                 }}),
+                Profile::MaxSidePatchMerge(config) => serde_json::json!({"max_side_patch_merge": {
+                    "patch_size": config.patch_size,
+                    "spatial_merge_size": config.spatial_merge_size,
+                    "max_image_size": config.max_image_size,
+                    "image_mean": config.image_mean,
+                    "image_std": config.image_std,
+                    "image_token": config.image_token,
+                    "image_break_token": config.image_break_token,
+                    "image_end_token": config.image_end_token,
+                }}),
                 Profile::DeepseekRowMajor(config) => serde_json::json!({"deepseek_row_major": {
                     "min_pixels": config.min_pixels, "max_tokens": config.max_tokens,
                     "max_width_height_ratio": config.max_width_height_ratio,
@@ -1674,6 +1684,37 @@ mod tests {
         .unwrap();
         assert_eq!(tagged.open, "<ctrl3>");
         assert_eq!(tagged.close, "<ctrl4>");
+        assert!(tagged.args_marker.is_empty());
+        assert!(tagged.call_id_marker.is_empty());
+
+        // Existing JSON contracts without args_marker/call_id_marker still deserialize into wire::ToolParser.
+        let legacy_json: wire::ToolParser = serde_json::from_value(serde_json::json!({
+            "kind": 1,
+            "wrapping_newlines": 0,
+            "tag_separator": ""
+        }))
+        .unwrap();
+        assert_eq!(legacy_json.kind, 1);
+        assert!(legacy_json.open.is_empty() && legacy_json.args_marker.is_empty() && legacy_json.call_id_marker.is_empty());
+
+        // DelimitedArgsJson JSON round-trips through wire::ToolParser and protobuf wire encoding.
+        let delimited_json: wire::ToolParser = serde_json::from_value(serde_json::json!({
+            "kind": 10,
+            "wrapping_newlines": 0,
+            "tag_separator": "",
+            "open": "[TOOL_CALLS]",
+            "args_marker": "[ARGS]",
+            "call_id_marker": "[CALL_ID]"
+        }))
+        .unwrap();
+        let encoded = delimited_json.encode_to_vec();
+        let decoded = wire::ToolParser::decode(encoded.as_slice()).unwrap();
+        assert_eq!(ToolParserKind::try_from(decoded.kind).unwrap(), ToolParserKind::DelimitedArgsJson);
+        assert_eq!(decoded.open, "[TOOL_CALLS]");
+        assert!(decoded.close.is_empty());
+        assert_eq!(decoded.args_marker, "[ARGS]");
+        assert_eq!(decoded.call_id_marker, "[CALL_ID]");
+
         assert!(ToolParserKind::try_from(wire::ToolParser::decode(&[][..]).unwrap().kind).is_err());
         let syntax: FrontendContract = serde_json::from_value(
             serde_json::to_value(wire::FrontendContract {

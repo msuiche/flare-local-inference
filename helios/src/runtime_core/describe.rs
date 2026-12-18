@@ -574,6 +574,12 @@ pub(super) fn frontend_json(
                 obj.insert("open".into(), json!(t.open));
                 obj.insert("close".into(), json!(t.close));
             }
+            if !t.args_marker.is_empty() {
+                obj.insert("args_marker".into(), json!(t.args_marker));
+            }
+            if !t.call_id_marker.is_empty() {
+                obj.insert("call_id_marker".into(), json!(t.call_id_marker));
+            }
             serde_json::Value::Object(obj)
         }),
         "reasoning": contract.and_then(|c| c.reasoning.as_ref()).map(|r| json!({
@@ -620,6 +626,8 @@ pub(super) fn vision_json(
                 "min_pixels": c.min_pixels, "max_pixels": c.max_pixels}),
             Profile::AreaBudget(c) => json!({"profile": "area_budget", "patch_size": c.patch_size,
                 "pooling_kernel_size": c.pooling_kernel_size, "max_soft_tokens": c.max_soft_tokens}),
+            Profile::MaxSidePatchMerge(c) => json!({"profile": "max_side_patch_merge", "patch_size": c.patch_size,
+                "spatial_merge_size": c.spatial_merge_size, "max_image_size": c.max_image_size}),
             Profile::Glm(_) => json!({"profile": "glm"}),
             Profile::PaddedGrid(_) => json!({"profile": "padded_grid"}),
         }

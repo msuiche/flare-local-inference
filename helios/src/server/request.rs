@@ -655,26 +655,34 @@ pub(super) fn template_inputs<'a>(
         Input::Raw(prompts) => (vec![], Some(&prompts[index / request.choices])),
     };
     frontend.normalize_inline_system_messages(&mut normalized)?;
-    if raw.is_none() {
-        let schema = match &opts.constraint {
-            Some(Constraint::Json(schema)) => Some(schema.clone()),
-            Some(Constraint::JsonObject) if shared_lowering => {
-                Some(serde_json::json!({"type":"object"}))
-            }
-            _ => None,
-        };
-        if let Some(schema) = schema {
-            super::inference::append_system_instruction(
-                &mut normalized,
-                &format!(
-                    "Return the final answer as a JSON value matching this schema. Do not wrap it in Markdown fences or add text outside the JSON value. Tool calls may precede the final answer.\nJSON schema:\n{schema}"
-                ),
-            )?;
-        }
-    }
     let mut options = opts.template.clone();
-    if !shared_lowering && matches!(opts.constraint, Some(Constraint::JsonObject)) {
-        options.insert("response_format".into(), "json_object".into());
+    let mut system_schema = None;
+    match &opts.constraint {
+        Some(Constraint::Json(schema)) => {
+            if frontend.renders_json_schema() {
+                options.insert("json_schema".into(), schema.clone());
+            } else {
+                system_schema = Some(schema.clone());
+            }
+        }
+        Some(Constraint::JsonObject) => {
+            if frontend.renders_json_object_format() || !shared_lowering {
+                options.insert("response_format".into(), "json_object".into());
+            } else {
+                system_schema = Some(serde_json::json!({"type":"object"}));
+            }
+        }
+        _ => {}
+    }
+    if raw.is_none()
+        && let Some(schema) = system_schema
+    {
+        super::inference::append_system_instruction(
+            &mut normalized,
+            &format!(
+                "Return the final answer as a JSON value matching this schema. Do not wrap it in Markdown fences or add text outside the JSON value. Tool calls may precede the final answer.\nJSON schema:\n{schema}"
+            ),
+        )?;
     }
     let tool_choice = match request.tool_choice {
         ToolChoice::Auto => None,

@@ -939,6 +939,8 @@ fn reasoning_budget_injects_content_headers_close_tail_and_accounts_for_capacity
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         ReasoningCut {
             close: vec![end_tok, model_tok, text_tok],
@@ -1157,6 +1159,8 @@ fn reasoning_budget_does_not_inject_a_close_inside_a_tool_call() {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         let mut body = json!({"messages":[{"role":"user","content":"a"}],
             "max_tokens":8,"thinking_token_budget":budget,"add_generation_prompt":true,
@@ -5524,6 +5528,8 @@ async fn disabled_parallel_calls_complete_http_and_stop_decoding() {
                 kind: ToolParserKind::QwenCoder, wrapping_newlines: 0, tag_separator: String::new(),
                 open: String::new(),
                 close: String::new(),
+                args_marker: String::new(),
+                call_id_marker: String::new(),
             });
             let samples = ["</think>", "<tool_call>", "<function=lookup>",
                 "<parameter=n>", "c", "</parameter>", "</function>", "</tool_call>",
@@ -5701,6 +5707,8 @@ async fn responses_http_generate_echoes_tools_and_text_format_across_lifecycle()
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         for graph in &mut fixture.config.contract.graphs {
             graph.inputs.retain(|binding| {
@@ -10009,6 +10017,8 @@ fn prepare_inference_sets_preserve_message_anchor_and_preserves_across_readmissi
         tag_separator: String::new(),
         open: String::new(),
         close: String::new(),
+        args_marker: String::new(),
+        call_id_marker: String::new(),
     });
     atem_fixture.config.contract.frontend.reasoning = Some(ReasoningParser {
         kind: ReasoningParserKind::RecipientHeaders,
@@ -10094,6 +10104,8 @@ fn prepare_inference_sets_preserve_message_anchor_and_preserves_across_readmissi
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         tml_fixture.config.contract.frontend.reasoning = Some(ReasoningParser {
             kind: ReasoningParserKind::ContentHeaders,
@@ -11541,6 +11553,8 @@ fn chatml_tool_fixture() -> Fixture {
         tag_separator: String::new(),
         open: String::new(),
         close: String::new(),
+        args_marker: String::new(),
+        call_id_marker: String::new(),
     });
     fixture
 }
@@ -11859,6 +11873,8 @@ async fn tokenize_matches_prepared_chat_prompt() {
         tag_separator: String::new(),
         open: String::new(),
         close: String::new(),
+        args_marker: String::new(),
+        call_id_marker: String::new(),
     });
     let (sender, receiver) = mpsc::sync_channel(4);
     let state = http_state_for(fixture, sender, None, &[]);
@@ -11928,6 +11944,8 @@ async fn tokenize_continuation_and_strict_tool_validation() {
     fixture.config.contract.frontend.tools = Some(ToolParser {
         kind: ToolParserKind::QwenCoder, wrapping_newlines: 0,
         tag_separator: String::new(), open: String::new(), close: String::new(),
+        args_marker: String::new(),
+        call_id_marker: String::new(),
     });
     let (sender, receiver) = mpsc::sync_channel(4);
     let state = http_state_for(fixture, sender, None, &[]);
@@ -18837,6 +18855,8 @@ async fn chat_multi_choice_parallel_tool_limit_isolates_per_choice() {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         let tok = |text: &str| fixture.frontend.tokenizer().token_to_id(text).unwrap();
         let c0_samples = [

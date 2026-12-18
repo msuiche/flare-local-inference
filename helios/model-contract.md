@@ -363,16 +363,20 @@ and readmission, and packing verifies bit-exact agreement on every upload.
 
 ## Frontend implementations
 
-Independent enums in `proto/runtime_core.proto` (lines 455–501) select tool
+Independent enums in `proto/runtime_core.proto` (lines 515–565) select tool
 parsers, reasoning parsers, image preparation, and image layouts as reusable
 algorithms. `TAGGED_JSON` and `THINK_TAGS` require nonempty distinct `open` and
-`close` delimiters; `DSML` pairs only with fixed `<think>`/`</think>` or no
-reasoning; `XTML` and `XTML_THINK` require each other; and `RECIPIENT_HEADERS`
-pairs with `ATEM`. Wrapping newlines, tag separators, assistant boundaries, and
-reasoning terminal markers (matching the declared tool opener) are explicit
-data. Single-token reasoning delimiters act only when emitted as that token (the
-first close token ends reasoning, later close tokens drop as protocol markup,
-plain-text spellings stay text, and structured answers stay opaque).
+`close` delimiters; `DELIMITED_ARGS_JSON` requires nonempty `open` and
+`args_marker`, empty `close`, optional `call_id_marker`, pairwise-distinct tool
+and reasoning markers, and either `THINK_TAGS` (activated only when both `open`
+and `close` resolve as single-token controls) or no reasoning; `DSML` pairs only
+with fixed `<think>`/`</think>` or no reasoning; `XTML` and `XTML_THINK` require
+each other; and `RECIPIENT_HEADERS` pairs with `ATEM`. Wrapping newlines, tag
+separators, assistant boundaries, and reasoning terminal markers (matching the
+declared tool opener) are explicit data. Single-token reasoning delimiters act
+only when emitted as that token (the first close token ends reasoning, later
+close tokens drop as protocol markup, plain-text spellings stay text, and
+structured answers stay opaque).
 
 Initial reasoning derives from an open assistant envelope excluding completed
 messages (after an embedded tool response, only text past the last message end
@@ -391,6 +395,16 @@ require `image_tokens.span` whenever graphs bind `ImageLeftContext` or
 `ImageRightContext`, bound the maximum image envelope (`max_image_tokens + 2`)
 against `prefill_chunk_size` and `span.max_tokens`, and verify/cache any
 processor-declared envelope token strings against the loaded tokenizer IDs.
+For `RowBroken` vision cores, `MAX_SIDE_PATCH_MERGE` preparation resizes images
+within `max_image_size` on merge-block boundaries and packs CHW patches in
+spatial merge-block order (`patch_features` defaults to `588`), while
+`RowBroken` expands each image into `merged_h` rows of `merged_w` feature tokens
+terminated by row-break and end tokens; load-time validation requires a
+`MAX_SIDE_PATCH_MERGE` processor, checks `patch_features`,
+`patches_per_feature`, maximum expanded envelope (`max_feature_tokens +
+max_rows`) against `prefill_chunk_size` and declared `span.max_tokens`, and
+binds/verifies the feature, row-break, and end token IDs against
+`frontend.image_tokens`.
 
 Recipient-header reasoning uses `<|start|>assistant to=RECIPIENT<|message|>`
 frames (`self` = reasoning; `commentary`/`user` = visible content; tool

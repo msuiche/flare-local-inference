@@ -794,6 +794,8 @@ pub(crate) fn validate_loaded_image_processor(
     }
     let bracketed = model.contract.frontend.image_layout
         == Some(crate::model::contract::ImageLayoutKind::Bracketed);
+    let row_broken = model.contract.frontend.image_layout
+        == Some(crate::model::contract::ImageLayoutKind::RowBroken);
     let image_tokens = model.contract.frontend.image_tokens.as_ref();
     let span = image_tokens.and_then(|layout| layout.span.as_ref());
     if bracketed {
@@ -813,6 +815,11 @@ pub(crate) fn validate_loaded_image_processor(
             );
         }
     }
+    if row_broken && processor.row_broken_spatial_merge_size().is_none() {
+        return Err(
+            "row-broken image layout requires a max-side patch-merge image processor".into(),
+        );
+    }
     let vision = &model.contract.vision;
     let width = processor.patch_features();
     if bracketed {
@@ -820,6 +827,14 @@ pub(crate) fn validate_loaded_image_processor(
         if width != expected {
             return Err(format!(
                 "bracketed image layout patch width ({expected}) differs from image processor ({width}); re-export the core with vision.patch_features"
+            )
+            .into());
+        }
+    } else if row_broken {
+        let expected = vision.row_broken_patch_features();
+        if width != expected {
+            return Err(format!(
+                "row-broken image layout patch width ({expected}) differs from image processor ({width})"
             )
             .into());
         }
@@ -853,10 +868,21 @@ pub(crate) fn validate_loaded_image_processor(
             "graphs binding image context require declared frontend.image_tokens.span".into(),
         );
     }
-    if bracketed && let (Some(span), Some(max_tokens)) = (span, processor.max_image_tokens()) {
-        let max_envelope = max_tokens
-            .checked_add(2)
-            .ok_or("maximum image envelope overflows")?;
+    let max_envelope = if bracketed {
+        processor
+            .max_image_tokens()
+            .map(|max_tokens| {
+                max_tokens
+                    .checked_add(2)
+                    .ok_or("maximum image envelope overflows")
+            })
+            .transpose()?
+    } else if row_broken {
+        processor.max_row_broken_tokens()?
+    } else {
+        None
+    };
+    if let (Some(span), Some(max_envelope)) = (span, max_envelope) {
         if model.limits.prefill_chunk_size > 0 && max_envelope > model.limits.prefill_chunk_size {
             return Err(format!(
                 "maximum image envelope ({max_envelope} tokens) exceeds prefill_chunk_size ({})",
@@ -890,6 +916,29 @@ pub(crate) fn validate_loaded_image_processor(
             return Err(format!(
                 "image envelope token IDs ({}, {}) differ from declared frontend.image_tokens.span ({}, {})",
                 resolved.start_id, resolved.end_id, span.start_token, span.end_token
+            )
+            .into());
+        }
+    }
+    if let Some(frontend) = frontend
+        && let Some(resolved) = processor.bind_row_broken_frontend(frontend)?
+        && let Some(tokens) = image_tokens
+    {
+        if resolved.image_id != tokens.feature_token {
+            return Err(format!(
+                "row-broken image token ID ({}) differs from declared frontend.image_tokens.feature_token ({})",
+                resolved.image_id, tokens.feature_token
+            )
+            .into());
+        }
+        if let Some(span) = tokens.span.as_ref()
+            && (resolved.image_id != span.start_token
+                || resolved.end_id != span.end_token
+                || !span.interior_tokens.contains(&resolved.break_id))
+        {
+            return Err(format!(
+                "row-broken delimiter token IDs ({}, {}, {}) differ from declared frontend.image_tokens.span",
+                resolved.image_id, resolved.break_id, resolved.end_id
             )
             .into());
         }
@@ -1047,6 +1096,8 @@ mod tests {
                 tag_separator: String::new(),
                 open: String::new(),
                 close: String::new(),
+                args_marker: String::new(),
+                call_id_marker: String::new(),
             });
             syntax["reasoning"] = json!(crate::model::contract::ReasoningParser {
                 kind: crate::model::contract::ReasoningParserKind::RecipientHeaders,
@@ -1154,6 +1205,8 @@ mod tests {
                     tag_separator: String::new(),
                     open: String::new(),
                     close: String::new(),
+                    args_marker: String::new(),
+                    call_id_marker: String::new(),
                 });
             let loaded = Bootstrap::load(&configured.to_string(), &manifest).unwrap();
             assert_eq!(loaded.server.thinking_token_budget, Some(16));
@@ -1341,6 +1394,8 @@ mod tests {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         declared["model_contract"]["frontend"]["reasoning"] =
             json!(crate::model::contract::ReasoningParser {
@@ -1968,5 +2023,164 @@ mod tests {
             resolve_server_sleep_wake(idle, false, Some(false), false, false).unwrap(),
             (idle, false)
         );
+    }
+
+    #[test]
+    fn validate_loaded_image_processor_binds_and_checks_row_broken() {
+        use crate::{
+            frontend::{
+                Asset, FrontendAssets,
+                images::{ImageSettings, MaxSidePatchMergeImageSettings},
+            },
+            model::contract::{ImageLayoutKind, ImagePreparationKind, ImageSpan, ImageTokenLayout},
+        };
+        use sha2::{Digest, Sha256};
+
+        let root = std::env::temp_dir().join(format!(
+            "flare-row-broken-config-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let vocab: tokenizers::models::bpe::Vocab = (0..128)
+            .map(|id| ((id as u8 as char).to_string(), id))
+            .collect();
+        let bpe = tokenizers::models::bpe::BPE::builder()
+            .vocab_and_merges(vocab, vec![])
+            .build()
+            .unwrap();
+        let mut tok = tokenizers::Tokenizer::new(bpe);
+        tok.add_special_tokens(
+            ["[IMG]", "[IMG_BREAK]", "[IMG_END]"].map(|t| tokenizers::AddedToken::from(t, true)),
+        )
+        .unwrap();
+        let tok_bytes = tok.to_string(false).unwrap().into_bytes();
+        let tok_path = root.join("tokenizer.json");
+        std::fs::write(&tok_path, &tok_bytes).unwrap();
+        let tpl_bytes = b"{% mark %}{{ messages[0].content }}";
+        let tpl_path = root.join("chat_template.jinja");
+        std::fs::write(&tpl_path, tpl_bytes).unwrap();
+        let frontend = Frontend::load(
+            FrontendAssets {
+                tokenizer: Asset {
+                    range: None,
+                    path: tok_path,
+                    sha256: format!("{:x}", Sha256::digest(&tok_bytes)),
+                },
+                tokens: Default::default(),
+                chat_template: Some(Asset {
+                    range: None,
+                    path: tpl_path,
+                    sha256: format!("{:x}", Sha256::digest(tpl_bytes)),
+                }),
+            },
+            serde_json::Map::new(),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+
+        let img_id = frontend.tokenizer().token_to_id("[IMG]").unwrap();
+        let brk_id = frontend.tokenizer().token_to_id("[IMG_BREAK]").unwrap();
+        let end_id = frontend.tokenizer().token_to_id("[IMG_END]").unwrap();
+
+        let make_model = |patch_features: usize,
+                          patches_per_feature: usize,
+                          end_tok: u32,
+                          prefill_chunk_size: usize,
+                          span_max: usize| {
+            let mut model = crate::frontend::test_support::model_config(
+                crate::model::testing::metadata(),
+            );
+            model.limits.prefill_chunk_size = prefill_chunk_size;
+            model.contract.vision = VisionCapabilities {
+                feature_slots: 1,
+                features_per_request: 3025,
+                max_images: 4,
+                patches_per_feature,
+                patch_capacities: vec![12100],
+                patch_features,
+            };
+            model.contract.frontend.image_preparation = Some(ImagePreparationKind::MaxSidePatchMerge);
+            model.contract.frontend.image_layout = Some(ImageLayoutKind::RowBroken);
+            model.contract.frontend.image_tokens = Some(ImageTokenLayout {
+                feature_token: img_id,
+                span: Some(ImageSpan {
+                    start_token: img_id,
+                    end_token: end_tok,
+                    max_tokens: span_max,
+                    interior_tokens: vec![brk_id],
+                    unscoped_tokens: vec![],
+                }),
+            });
+            model
+        };
+
+        let load_proc = || {
+            ImageProcessor::load(
+                ImageSettings::MaxSidePatchMerge(MaxSidePatchMergeImageSettings {
+                    patch_size: 14,
+                    spatial_merge_size: 2,
+                    max_image_size: 1540,
+                    image_mean: [0.48145466, 0.4578275, 0.40821073],
+                    image_std: [0.26862954, 0.26130258, 0.27577711],
+                    image_token: "[IMG]".into(),
+                    image_break_token: "[IMG_BREAK]".into(),
+                    image_end_token: "[IMG_END]".into(),
+                }),
+                ImageLimits {
+                    max_patches_per_image: 12100,
+                    max_total_patches: 24200,
+                    patches_per_feature: 4,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+
+        let mut proc = load_proc();
+        assert!(validate_loaded_image_processor(&make_model(588, 4, end_id, 4096, 3080), &mut proc, Some(&frontend)).is_ok());
+        assert!(validate_loaded_image_processor(&make_model(0, 4, end_id, 3080, 3080), &mut proc, Some(&frontend)).is_ok());
+        assert!(validate_loaded_image_processor(&make_model(588, 4, end_id, 0, 3080), &mut proc, Some(&frontend)).is_ok());
+
+        let width_err = validate_loaded_image_processor(&make_model(768, 4, end_id, 4096, 3080), &mut proc, Some(&frontend))
+            .unwrap_err()
+            .to_string();
+        assert!(width_err.contains("patch width"), "{width_err}");
+
+        let merge_err = validate_loaded_image_processor(&make_model(588, 9, end_id, 4096, 3080), &mut proc, Some(&frontend))
+            .unwrap_err()
+            .to_string();
+        assert!(merge_err.contains("patches_per_feature"), "{merge_err}");
+
+        let span_err = validate_loaded_image_processor(&make_model(588, 4, end_id + 1, 4096, 3080), &mut proc, Some(&frontend))
+            .unwrap_err()
+            .to_string();
+        assert!(span_err.contains("image_tokens.span"), "{span_err}");
+
+        let chunk_err = validate_loaded_image_processor(&make_model(588, 4, end_id, 3079, 3080), &mut proc, Some(&frontend))
+            .unwrap_err()
+            .to_string();
+        assert!(chunk_err.contains("prefill_chunk_size"), "{chunk_err}");
+
+        let max_tokens_err = validate_loaded_image_processor(&make_model(588, 4, end_id, 4096, 3079), &mut proc, Some(&frontend))
+            .unwrap_err()
+            .to_string();
+        assert!(max_tokens_err.contains("span max_tokens"), "{max_tokens_err}");
+
+        let mut wrong_proc = ImageProcessor::load(
+            ImageSettings::Moonvit {},
+            ImageLimits {
+                max_patches_per_image: 12100,
+                max_total_patches: 24200,
+                patches_per_feature: 4,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut wrong_model = make_model(588, 4, end_id, 4096, 3080);
+        wrong_model.contract.frontend.image_preparation = None;
+        let wrong_proc_err = validate_loaded_image_processor(&wrong_model, &mut wrong_proc, Some(&frontend))
+            .unwrap_err()
+            .to_string();
+        assert!(wrong_proc_err.contains("max-side patch-merge"), "{wrong_proc_err}");
     }
 }

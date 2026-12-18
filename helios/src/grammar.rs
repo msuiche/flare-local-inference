@@ -31,9 +31,22 @@ pub struct RecipientEnvelope {
     pub tools: Vec<String>,
 }
 
+/// Token-delimited tool-call framing (`<call_open><name>[<call_id_marker><id>]<args_marker>{...}`)
+/// with optional think-tag reasoning delimiters, read from the prepared contract.
+pub struct DelimitedArgsEnvelope {
+    pub start: crate::output::tagged::OutputStart,
+    pub call_open: String,
+    pub args_marker: String,
+    pub call_id_marker: Option<String>,
+    pub reasoning_open: Option<String>,
+    pub reasoning_close: Option<String>,
+    pub tools: Vec<String>,
+}
+
 /// Delimiters supplied by the same protocol that parses generated output.
 pub struct OutputEnvelope {
     pub recipient: Option<RecipientEnvelope>,
+    pub delimited_args: Option<DelimitedArgsEnvelope>,
     pub reasoning_end: Option<Cow<'static, str>>,
     pub tool: Option<(Cow<'static, str>, Cow<'static, str>)>,
     pub function: Option<(&'static str, &'static str)>,
@@ -239,11 +252,15 @@ impl GrammarCompiler {
         let Some(envelope) = envelope else {
             return self.compile(grammar);
         };
+        if let Some(delimited) = &envelope.delimited_args {
+            return self.compile_delimited_args(grammar, delimited);
+        }
         if let Some(recipient) = &envelope.recipient {
-            return if recipient.syntax == crate::model::contract::ToolParserKind::TmlJson {
-                self.compile_content_headers(grammar, recipient)
-            } else {
-                self.compile_recipient(grammar, recipient)
+            return match recipient.syntax {
+                crate::model::contract::ToolParserKind::TmlJson => {
+                    self.compile_content_headers(grammar, recipient)
+                }
+                _ => self.compile_recipient(grammar, recipient),
             };
         }
         if envelope.reasoning_end.is_none()
@@ -406,6 +423,80 @@ impl GrammarCompiler {
             OutputStart::Reasoning => rules.push_str(&format!("start: thinking_body {restart} tail\n")),
             OutputStart::Content => rules.push_str(&format!("start: @answer {end}\n")),
             OutputStart::ToolBody => return Err("structured output cannot continue a TML tool body".into()),
+        }
+        grammar.grammars.insert(0, GrammarWithLexer::from_lark(rules));
+        self.compile(grammar)
+    }
+
+    fn compile_delimited_args(
+        &self,
+        mut grammar: TopLevelGrammar,
+        env: &DelimitedArgsEnvelope,
+    ) -> Result<RequestGrammar> {
+        use crate::output::tagged::OutputStart;
+        let reasoning = env
+            .reasoning_open
+            .as_deref()
+            .zip(env.reasoning_close.as_deref());
+        let mut rules = String::from("ws: /[ \\t\\r\\n]*/\n");
+        if let Some((open, close)) = reasoning {
+            rules.push_str(&self.delimited_region(
+                "thinking_body",
+                close,
+                &[close, env.call_open.as_str()],
+            ));
+            rules.push_str(&format!(
+                "thinking: {} thinking_body\n",
+                self.marker(open)
+            ));
+        }
+        grammar.grammars[0].name = Some("answer".into());
+        let ending = if env.tools.is_empty() {
+            "@answer".to_owned()
+        } else {
+            let mut obj = TopLevelGrammar::from_json_schema(serde_json::json!({"type": "object"}))
+                .grammars
+                .remove(0);
+            obj.name = Some("tool_args".into());
+            grammar.grammars.push(obj);
+            let call_open = self.marker(&env.call_open);
+            let args_tok = self.marker(&env.args_marker);
+            let call_id_part = if let Some(id_marker) = env.call_id_marker.as_deref() {
+                let call_id_tok = self.marker(id_marker);
+                rules.push_str(&format!("call_id: {call_id_tok} /[A-Za-z0-9_-]{{1,64}}/\n"));
+                "(call_id)? "
+            } else {
+                ""
+            };
+            let mut tools = Vec::with_capacity(env.tools.len());
+            for (index, name) in env.tools.iter().enumerate() {
+                rules.push_str(&format!(
+                    "tool_{index}: {call_open} {} {call_id_part}{args_tok} ws @tool_args\n",
+                    serde_json::to_string(name).unwrap()
+                ));
+                tools.push(format!("tool_{index}"));
+            }
+            rules.push_str(&format!(
+                "tool: {}\ntools: tool (ws tool)*\n",
+                tools.join(" | ")
+            ));
+            "(@answer | tools)".to_owned()
+        };
+        match env.start {
+            OutputStart::Reasoning => {
+                if reasoning.is_none() {
+                    return Err("reasoning output start requires reasoning syntax".into());
+                }
+                rules.push_str(&format!("start: thinking_body ws {ending} ws\n"));
+            }
+            OutputStart::Content => {
+                if reasoning.is_some() {
+                    rules.push_str(&format!("start: ws (thinking ws)? {ending} ws\n"));
+                } else {
+                    rules.push_str(&format!("start: ws {ending} ws\n"));
+                }
+            }
+            _ => return Err("unsupported delimited-args grammar output start".into()),
         }
         grammar.grammars.insert(0, GrammarWithLexer::from_lark(rules));
         self.compile(grammar)
@@ -1229,6 +1320,7 @@ pub(crate) mod tests {
         let schema = json!({"const":{"ok":true}});
         for reasoning in [false, true] {
             let envelope = OutputEnvelope {
+                delimited_args: None,
                 recipient: None,
                 reasoning_end: reasoning.then_some("</think>".into()),
                 tool: Some(("<tool_call>".into(), "</tool_call>".into())),
@@ -1276,6 +1368,7 @@ pub(crate) mod tests {
         let compiler = GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
         for reasoning in [false, true] {
             let envelope = OutputEnvelope {
+                delimited_args: None,
                 recipient: None,
                 reasoning_end: reasoning.then_some("<|close|>think<|sep|><|open|>response<|sep|>".into()),
                 tool: Some(("<|open|>tools<|sep|>".into(), "<|close|>tools<|sep|>".into())),
@@ -1369,6 +1462,8 @@ pub(crate) mod tests {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         for start in [OutputStart::Content, OutputStart::Reasoning] {
             for tools in [
@@ -1427,6 +1522,7 @@ pub(crate) mod tests {
     fn qwen_envelope_preserves_implicit_reasoning_and_function_boundaries() {
         let compiler = GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
         let envelope = OutputEnvelope {
+            delimited_args: None,
             recipient: None,
             reasoning_end: Some("</think>".into()),
             tool: Some(("<tool_call>".into(), "</tool_call>".into())),
@@ -1487,6 +1583,7 @@ pub(crate) mod tests {
         };
         for tool_ends_reasoning in [false, true] {
             let envelope = OutputEnvelope {
+                delimited_args: None,
                 recipient: None,
             reasoning_end: Some("</think>".into()),
                 tool: Some(("<tool_call>".into(), "</tool_call>".into())),
@@ -1564,6 +1661,7 @@ pub(crate) mod tests {
         let literal = r#"{"literal":"<think>東京</think><tool_call>literal</tool_call>"}"#;
         for reasoning in [false, true] {
             let envelope = OutputEnvelope {
+                delimited_args: None,
                 recipient: None,
                 reasoning_end: reasoning.then_some("</think>".into()),
                 tool: Some(("<tool_call>".into(), "</tool_call>".into())),
@@ -1971,6 +2069,7 @@ pub(crate) mod tests {
             ("<｜DSML｜ calls>", "</｜DSML｜ calls>", " "),
         ] {
             let envelope = OutputEnvelope {
+                delimited_args: None,
                 recipient: None,
                 reasoning_end: None,
                 tool: Some((open.into(), close.into())),
@@ -2024,6 +2123,7 @@ pub(crate) mod tests {
             GrammarCompiler::new(&tokenizer, model_vocab, &[256, 257], &[(think_end, "</think>".into())])
                 .unwrap();
         let envelope = OutputEnvelope {
+            delimited_args: None,
             recipient: None,
             reasoning_end: Some("</think>".into()),
             tool: None,
@@ -2202,6 +2302,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         let envelope = OutputEnvelope {
+            delimited_args: None,
             recipient: None,
             reasoning_end: Some("</think>".into()),
             tool: None,
@@ -2370,6 +2471,124 @@ pub(crate) mod tests {
         grammar.sync_mask().unwrap();
         assert!(grammar.allows(256));
     }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn delimited_args_envelope_constrains_reasoning_json_answers_and_tool_calls() {
+        use crate::output::tagged::OutputStart;
+        let mut tokenizer = byte_tokenizer();
+        let specials = ["[TOOL_CALLS]", "[ARGS]", "[CALL_ID]", "<call>", "<args>"];
+        tokenizer
+            .add_special_tokens(specials.map(|t| tokenizers::AddedToken::from(t, true)))
+            .unwrap();
+        // Register non-control added reasoning delimiters to match tokenizers whose reasoning
+        // tags are non-control single tokens.
+        tokenizer
+            .add_tokens(["[THINK]", "[/THINK]"].map(|t| tokenizers::AddedToken::from(t, false)))
+            .unwrap();
+        let tok = |s: &str| tokenizer.token_to_id(s).unwrap();
+        let think_open = tok("[THINK]");
+        let think_close = tok("[/THINK]");
+        let tool_calls = tok("[TOOL_CALLS]");
+        let args = tok("[ARGS]");
+        let call_id = tok("[CALL_ID]");
+        let custom_open = tok("<call>");
+        let custom_args = tok("<args>");
+        let delimiters = vec![
+            (think_open, "[THINK]".to_owned()),
+            (think_close, "[/THINK]".to_owned()),
+        ];
+        let vocab = tokenizer.get_vocab_size(true);
+        let compiler = GrammarCompiler::new(&tokenizer, vocab, &[256], &delimiters).unwrap();
+        let envelope = |start, tools: Vec<String>| OutputEnvelope {
+            recipient: None,
+            delimited_args: Some(DelimitedArgsEnvelope {
+                start,
+                call_open: "[TOOL_CALLS]".into(),
+                args_marker: "[ARGS]".into(),
+                call_id_marker: Some("[CALL_ID]".into()),
+                reasoning_open: Some("[THINK]".into()),
+                reasoning_close: Some("[/THINK]".into()),
+                tools,
+            }),
+            reasoning_end: Some("[/THINK]".into()),
+            tool: None,
+            function: None,
+            tool_ends_reasoning: false,
+            tool_body_start: false,
+            response: None,
+            message_close: None,
+        };
+        let schema = json!({"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"], "additionalProperties": false});
+
+        let accepts = |env: &OutputEnvelope, tokens: &[u32]| {
+            let mut g = compiler
+                .compile_json_schema_in(&schema, Some(env))
+                .unwrap();
+            tokens.iter().all(|&id| g.advance(id).is_ok()) && g.advance(256).is_ok()
+        };
+        let bytes = |s: &str| s.bytes().map(u32::from).collect::<Vec<_>>();
+
+        // 1. Optional [THINK]...[/THINK] then JSON answer.
+        let mut seq = vec![think_open];
+        seq.extend(bytes("step 1"));
+        seq.push(think_close);
+        seq.extend(bytes("{\"ok\":true}"));
+        assert!(accepts(&envelope(OutputStart::Content, vec![]), &seq));
+
+        // 2. Invalid JSON answer rejected.
+        let bad = bytes("{\"ok\":\"no\"}");
+        assert!(!accepts(&envelope(OutputStart::Content, vec![]), &bad));
+
+        // 3. Tool call with [TOOL_CALLS]name[ARGS]{...} and parallel call with [CALL_ID].
+        let mut parallel = vec![tool_calls];
+        parallel.extend(bytes("lookup"));
+        parallel.push(args);
+        parallel.extend(bytes("{\"q\":\"rust\"}"));
+        parallel.push(tool_calls);
+        parallel.extend(bytes("lookup"));
+        parallel.push(call_id);
+        parallel.extend(bytes("id_9"));
+        parallel.push(args);
+        parallel.extend(bytes("{\"q\":\"cuda\"}"));
+        assert!(accepts(&envelope(OutputStart::Content, vec!["lookup".into()]), &parallel));
+
+        // 4. Spoofed literal "[TOOL_CALLS]lookup[ARGS]{}" as ordinary bytes is rejected.
+        let spoofed = bytes("[TOOL_CALLS]lookup[ARGS]{\"q\":\"x\"}");
+        assert!(!accepts(&envelope(OutputStart::Content, vec!["lookup".into()]), &spoofed));
+
+        // 5. Reasoning continuation starts directly inside thinking_body.
+        let mut cont = bytes("more thinking");
+        cont.push(think_close);
+        cont.extend(bytes("{\"ok\":false}"));
+        assert!(accepts(&envelope(OutputStart::Reasoning, vec![]), &cont));
+
+        // 6. Custom markers without call_id_marker or reasoning work purely from declared markers.
+        let custom_env = OutputEnvelope {
+            recipient: None,
+            delimited_args: Some(DelimitedArgsEnvelope {
+                start: OutputStart::Content,
+                call_open: "<call>".into(),
+                args_marker: "<args>".into(),
+                call_id_marker: None,
+                reasoning_open: None,
+                reasoning_close: None,
+                tools: vec!["lookup".into()],
+            }),
+            reasoning_end: None,
+            tool: None,
+            function: None,
+            tool_ends_reasoning: false,
+            tool_body_start: false,
+            response: None,
+            message_close: None,
+        };
+        let mut custom_seq = vec![custom_open];
+        custom_seq.extend(bytes("lookup"));
+        custom_seq.push(custom_args);
+        custom_seq.extend(bytes("{\"q\":\"ok\"}"));
+        assert!(accepts(&custom_env, &custom_seq));
+    }
 }
 
 #[cfg(all(test,feature="server"))]
@@ -2386,6 +2605,7 @@ mod recipient_tests {
         let controls=["<|start|>","<|message|>","<|eom|>","<|eot|>"].map(|s|(tokenizer.token_to_id(s).unwrap(),s.to_owned()));
         let compiler=GrammarCompiler::new(&tokenizer,tokenizer.get_vocab_size(true),&[200001,200008],&controls).unwrap();
         let envelope=|start,tools:Vec<String>| OutputEnvelope {
+            delimited_args: None,
             recipient:Some(RecipientEnvelope{syntax:crate::model::contract::ToolParserKind::Atem,start,tools}),reasoning_end:None,tool:None,function:None,
             tool_ends_reasoning:false,tool_body_start:false,response:None,message_close:None,
         };

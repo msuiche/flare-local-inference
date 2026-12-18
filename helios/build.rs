@@ -67,6 +67,8 @@ fn main() {
             .field_attribute(".flare.runtime.Sizing.pin_in_device", "#[serde(default)]")
             .field_attribute(".flare.runtime.ToolParser.open", "#[serde(default)]")
             .field_attribute(".flare.runtime.ToolParser.close", "#[serde(default)]")
+            .field_attribute(".flare.runtime.ToolParser.args_marker", "#[serde(default)]")
+            .field_attribute(".flare.runtime.ToolParser.call_id_marker", "#[serde(default)]")
             .field_attribute(".flare.runtime.ModelContract.iteration_bounds", "#[serde(default)]")
             .field_attribute(".flare.runtime.ModelContract.audio_input", "#[serde(default)]")
             .field_attribute(".flare.runtime.AudioInputCapacity.feature_slots", "#[serde(default)]")

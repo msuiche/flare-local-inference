@@ -523,6 +523,7 @@ enum ToolParserKind {
   ATEM = 7;
   TML_JSON = 8;
   TAGGED_JSON = 9;
+  DELIMITED_ARGS_JSON = 10;
 }
 enum ReasoningParserKind {
   REASONING_PARSER_UNSPECIFIED = 0;
@@ -546,6 +547,7 @@ enum ImagePreparationKind {
   PATCH_MERGE_IMAGE_PREPARATION = 9;
   PADDED_GRID_IMAGE_PREPARATION = 10;
   AREA_BUDGET_IMAGE_PREPARATION = 11;
+  MAX_SIDE_PATCH_MERGE_IMAGE_PREPARATION = 12;
 }
 enum ImageLayoutKind {
   IMAGE_LAYOUT_UNSPECIFIED = 0;
@@ -559,6 +561,7 @@ enum ImageLayoutKind {
   GLM_IMAGE_LAYOUT = 8;
   BRACKETED_IMAGE_LAYOUT = 9;
   CLASS_TOKEN_IMAGE_LAYOUT = 10;
+  ROW_BROKEN_IMAGE_LAYOUT = 11;
 }
 message ToolParser {
   ToolParserKind kind = 1;
@@ -566,6 +569,8 @@ message ToolParser {
   string tag_separator = 3;
   string open = 4;
   string close = 5;
+  string args_marker = 6;
+  string call_id_marker = 7;
 }
 message ReasoningParser {
   ReasoningParserKind kind = 1;
@@ -692,7 +697,18 @@ message ImageSettings {
     PatchMergeImageSettings patch_merge = 9;
     Empty padded_grid = 10;
     AreaBudgetImageSettings area_budget = 11;
+    MaxSidePatchMergeImageSettings max_side_patch_merge = 12;
   }
+}
+message MaxSidePatchMergeImageSettings {
+  uint32 patch_size = 1;
+  uint32 spatial_merge_size = 2;
+  uint32 max_image_size = 3;
+  repeated float image_mean = 4;
+  repeated float image_std = 5;
+  string image_token = 6;
+  string image_break_token = 7;
+  string image_end_token = 8;
 }
 message PatchMergeImageSettings {
   uint32 patch_size = 1;

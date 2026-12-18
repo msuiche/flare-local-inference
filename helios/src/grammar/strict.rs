@@ -34,7 +34,7 @@ pub(crate) fn compiles_custom_tool_grammar(kind: ToolParserKind, syntax: &str) -
         ToolParserKind::Dsml
         | ToolParserKind::QwenCoder
         | ToolParserKind::GlmArgumentTags => matches!(syntax, "lark" | "regex"),
-        ToolParserKind::TmlJson => syntax == "regex",
+        ToolParserKind::TmlJson | ToolParserKind::DelimitedArgsJson => syntax == "regex",
         _ => false,
     }
 }
@@ -2529,7 +2529,7 @@ impl GrammarCompiler {
             let before = budget.0;
             budget.value(schema)?;
             let source_bytes = before - budget.0;
-            if kind == ToolParserKind::TmlJson {
+            if kind == ToolParserKind::TmlJson || kind == ToolParserKind::DelimitedArgsJson {
                 budget.charge(source_bytes)?;
             } else if let Some(props) = schema.get("properties").and_then(Value::as_object) {
                 for prop in props.values() {
@@ -2543,6 +2543,9 @@ impl GrammarCompiler {
         match kind {
             ToolParserKind::TmlJson => {
                 self.compile_strict_tml(answer_constraint, envelope, plan, &mut budget)
+            }
+            ToolParserKind::DelimitedArgsJson => {
+                self.compile_strict_delimited_args(answer_constraint, envelope, plan, &mut budget)
             }
             ToolParserKind::Dsml => {
                 self.compile_strict_dsml(answer_constraint, envelope, plan, sep == " ")
@@ -2748,6 +2751,162 @@ impl GrammarCompiler {
             OutputStart::ToolBody => {
                 return Err(grammar_err(
                     "strict tool grammar cannot continue an already-opened TMLv0 tool body",
+                ));
+            }
+        }
+        self.finish_composed(rules, subgrammars)
+    }
+
+    fn compile_strict_delimited_args(
+        &self,
+        answer_constraint: Option<AnswerConstraint<'_>>,
+        envelope: &OutputEnvelope,
+        plan: &ToolGrammarPlan,
+        budget: &mut ExpansionBudget,
+    ) -> Result<RequestGrammar> {
+        use crate::output::tagged::OutputStart;
+        let delimited = envelope
+            .delimited_args
+            .as_ref()
+            .ok_or_else(|| grammar_err("missing delimited-args output envelope"))?;
+        let reasoning = delimited
+            .reasoning_open
+            .as_deref()
+            .zip(delimited.reasoning_close.as_deref());
+        let mut rules = String::from("ws: /[ \\t\\r\\n]*/\n");
+        let mut subgrammars = Vec::new();
+        let has_structured_answer =
+            self.prepare_answer_subgrammar(answer_constraint, false, &mut subgrammars)?;
+        if let Some((open, close)) = reasoning {
+            rules.push_str(&self.delimited_region(
+                "thinking_body",
+                close,
+                &[close, delimited.call_open.as_str()],
+            ));
+            rules.push_str(&format!(
+                "thinking: {} thinking_body\n",
+                self.marker(open)
+            ));
+        }
+        if !plan.require_call {
+            if has_structured_answer {
+                rules.push_str("answer: ws @answer ws\n");
+            } else {
+                let mut excluded = Vec::new();
+                for marker in [
+                    Some(delimited.call_open.as_str()),
+                    Some(delimited.args_marker.as_str()),
+                    delimited.call_id_marker.as_deref(),
+                    delimited.reasoning_open.as_deref(),
+                    delimited.reasoning_close.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if let Some(id) = self.token_id(marker) {
+                        excluded.push(id);
+                    }
+                }
+                let specials: Vec<String> = self
+                    .special_tokens
+                    .iter()
+                    .filter(|(id, _)| !excluded.contains(id) && !self.eos_ids.contains(id))
+                    .map(|(id, _)| id.to_string())
+                    .collect();
+                if specials.is_empty() {
+                    rules.push_str("answer: /(?s:.*)/\n");
+                } else {
+                    rules.push_str(&format!(
+                        "answer: (/(?s:.+)/ | <[{}]>)*\n",
+                        specials.join(",")
+                    ));
+                }
+            }
+        }
+        let call_open = self.marker(&delimited.call_open);
+        let args_tok = self.marker(&delimited.args_marker);
+        let call_id_part = if let Some(id_marker) = delimited.call_id_marker.as_deref() {
+            let call_id_tok = self.marker(id_marker);
+            rules.push_str(&format!("call_id: {call_id_tok} /[A-Za-z0-9_-]{{1,64}}/\n"));
+            "(call_id)? "
+        } else {
+            ""
+        };
+        let mut tool_rules = Vec::with_capacity(plan.tools.len());
+        for (index, tool) in plan.tools.iter().enumerate() {
+            let schema = match tool.constraint {
+                ToolConstraint::StrictSchema(schema) => schema.clone(),
+                ToolConstraint::CustomGrammar {
+                    syntax: "regex",
+                    source,
+                } => serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "input": {
+                            "type": "string",
+                            "pattern": anchored_full_string_regex(source),
+                        }
+                    },
+                    "required": ["input"],
+                    "additionalProperties": false,
+                }),
+                ToolConstraint::CustomGrammar { .. } => serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "input": { "type": "string" }
+                    },
+                    "required": ["input"],
+                    "additionalProperties": false,
+                }),
+                ToolConstraint::Free => serde_json::json!({"type": "object"}),
+            };
+            budget.value(&schema)?;
+            let mut payload = TopLevelGrammar::from_json_schema(schema)
+                .grammars
+                .remove(0);
+            payload.name = Some(format!("payload_{index}"));
+            subgrammars.push(payload);
+            rules.push_str(&format!(
+                "tool_{index}: {call_open} {} {call_id_part}{args_tok} ws @payload_{index}\n",
+                serde_json::to_string(&tool.name).unwrap()
+            ));
+            tool_rules.push(format!("tool_{index}"));
+        }
+        if tool_rules.is_empty() {
+            return Err(grammar_err(
+                "strict tool grammar requires at least one active tool",
+            ));
+        }
+        rules.push_str(&format!("tool: {}\n", tool_rules.join(" | ")));
+        if plan.single_call {
+            rules.push_str("tools: ws tool ws\n");
+        } else {
+            rules.push_str("tools: ws tool (ws tool)* ws\n");
+        }
+        let ending = if plan.require_call {
+            "tools"
+        } else {
+            "(answer | tools)"
+        };
+        match delimited.start {
+            OutputStart::Reasoning => {
+                if reasoning.is_none() {
+                    return Err(grammar_err(
+                        "reasoning output start requires reasoning syntax",
+                    ));
+                }
+                rules.push_str(&format!("start: thinking_body {ending}\n"));
+            }
+            OutputStart::Content => {
+                if reasoning.is_some() {
+                    rules.push_str(&format!("start: (ws thinking)? {ending}\n"));
+                } else {
+                    rules.push_str(&format!("start: {ending}\n"));
+                }
+            }
+            _ => {
+                return Err(grammar_err(
+                    "strict tool grammar cannot continue this delimited-args output state",
                 ));
             }
         }
@@ -3803,6 +3962,8 @@ mod tests {
                 tag_separator: String::new(),
                 open: String::new(),
                 close: String::new(),
+                args_marker: String::new(),
+                call_id_marker: String::new(),
             });
             let mut out_cfg = OutputConfig {
                 syntax,
@@ -3922,6 +4083,8 @@ mod tests {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         let mut glm_cfg = OutputConfig {
             syntax: glm_syntax,
@@ -4057,6 +4220,8 @@ mod tests {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         syntax.reasoning = Some(ReasoningParser {
             kind: ReasoningParserKind::ContentHeaders,
@@ -4169,6 +4334,7 @@ mod tests {
     fn unsupported_dialects_reject_strict_tools_explicitly() {
         let compiler = GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
         let env = OutputEnvelope {
+            delimited_args: None,
             recipient: None,
             reasoning_end: None,
             tool: Some(("<tool>".into(), "</tool>".into())),
@@ -4814,6 +4980,7 @@ mod tests {
             single_call: true,
         };
         let env = OutputEnvelope {
+            delimited_args: None,
             recipient: None,
             reasoning_end: None,
             tool: Some(("<tool_call>".into(), "</tool_call>".into())),
@@ -4927,6 +5094,8 @@ mod tests {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         let mut out_cfg = OutputConfig {
             syntax,
@@ -5051,6 +5220,8 @@ mod tests {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         let mut out_cfg = OutputConfig {
             syntax,
@@ -5122,6 +5293,8 @@ mod tests {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         let mut out_cfg = OutputConfig {
             syntax,
@@ -5179,6 +5352,8 @@ mod tests {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         let mut out_cfg = OutputConfig {
             syntax,
@@ -5249,6 +5424,8 @@ mod tests {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         OutputConfig {
             syntax,
@@ -5487,6 +5664,8 @@ mod tests {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         let mut out_cfg = OutputConfig {
             syntax,
@@ -5633,6 +5812,8 @@ mod tests {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         let mut out_cfg = OutputConfig {
             syntax,
@@ -5797,6 +5978,8 @@ mod tests {
                 tag_separator: String::new(),
                 open: String::new(),
                 close: String::new(),
+                args_marker: String::new(),
+                call_id_marker: String::new(),
             });
             let mut cfg = OutputConfig {
                 syntax: syn,
@@ -5886,6 +6069,8 @@ mod tests {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         let mut cfg = OutputConfig {
             syntax: syn,
@@ -5968,6 +6153,8 @@ mod tests {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         let mut out_cfg = OutputConfig {
             syntax,
@@ -6127,6 +6314,8 @@ mod tests {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         let mut out_cfg = OutputConfig {
             syntax,
@@ -6297,6 +6486,8 @@ mod tests {
                 tag_separator: case.separator.into(),
                 open: String::new(),
                 close: String::new(),
+                args_marker: String::new(),
+                call_id_marker: String::new(),
             });
             let config = OutputConfig {
                 syntax,
@@ -6393,6 +6584,8 @@ mod tests {
             tag_separator: " ".into(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         let config = OutputConfig {
             syntax,
@@ -6565,6 +6758,7 @@ mod tests {
         let _validator =
             validate_strict_tool_schema(&compiler, "plan_local_code_search", &schema).unwrap();
         let envelope = OutputEnvelope {
+            delimited_args: None,
             recipient: None,
             reasoning_end: None,
             tool: Some(("<｜DSML｜ calls>".into(), "</｜DSML｜ calls>".into())),
@@ -6705,6 +6899,8 @@ eof_line: \"*** End of File\" LF
                 tag_separator: String::new(),
                 open: String::new(),
                 close: String::new(),
+                args_marker: String::new(),
+                call_id_marker: String::new(),
             });
             let mut out_cfg = OutputConfig {
                 syntax,
@@ -6851,6 +7047,8 @@ eof_line: \"*** End of File\" LF
                 tag_separator: sep.into(),
                 open: String::new(),
                 close: String::new(),
+                args_marker: String::new(),
+                call_id_marker: String::new(),
             });
             let mut out_cfg = OutputConfig {
                 syntax,
@@ -6980,6 +7178,8 @@ eof_line: \"*** End of File\" LF
                 tag_separator: String::new(),
                 open: String::new(),
                 close: String::new(),
+                args_marker: String::new(),
+                call_id_marker: String::new(),
             });
             let mut out_cfg = OutputConfig {
                 syntax,
@@ -7079,6 +7279,8 @@ eof_line: \"*** End of File\" LF
                 tag_separator: String::new(),
                 open: String::new(),
                 close: String::new(),
+                args_marker: String::new(),
+                call_id_marker: String::new(),
             });
             syntax.reasoning = Some(ReasoningParser {
                 kind: ReasoningParserKind::ContentHeaders,
@@ -7155,6 +7357,8 @@ eof_line: \"*** End of File\" LF
                 tag_separator: String::new(),
                 open: String::new(),
                 close: String::new(),
+                args_marker: String::new(),
+                call_id_marker: String::new(),
             });
             let out_cfg = OutputConfig {
                 syntax,
@@ -7253,6 +7457,8 @@ eof_line: \"*** End of File\" LF
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         let qwen_cfg = OutputConfig {
             syntax: qwen_syntax,
@@ -7332,6 +7538,8 @@ eof_line: \"*** End of File\" LF
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         let glm_cfg = OutputConfig {
             syntax: glm_syntax,
@@ -7442,5 +7650,107 @@ eof_line: \"*** End of File\" LF
         assert!(rg.allows(u32::from(b'a')));
         assert!(!rg.allows(u32::from(b']')));
         assert!(!rg.allows(u32::from(b'|')));
+    }
+
+    #[test]
+    fn delimited_args_strict_tools_enforce_required_auto_single_and_schema() {
+        use crate::output::tagged::OutputStart;
+        let mut tokenizer = crate::grammar::tests::byte_tokenizer();
+        tokenizer
+            .add_special_tokens(
+                ["[TOOL_CALLS]", "[ARGS]", "[CALL_ID]"]
+                    .map(|t| tokenizers::AddedToken::from(t, true)),
+            )
+            .unwrap();
+        tokenizer
+            .add_tokens(["[THINK]", "[/THINK]"].map(|t| tokenizers::AddedToken::from(t, false)))
+            .unwrap();
+        let tok = |s: &str| tokenizer.token_to_id(s).unwrap();
+        let think_open = tok("[THINK]");
+        let think_close = tok("[/THINK]");
+        let tool_calls = tok("[TOOL_CALLS]");
+        let args = tok("[ARGS]");
+        let delimiters = vec![
+            (think_open, "[THINK]".to_owned()),
+            (think_close, "[/THINK]".to_owned()),
+        ];
+        let vocab = tokenizer.get_vocab_size(true);
+        let compiler = GrammarCompiler::new(&tokenizer, vocab, &[256], &delimiters).unwrap();
+        let schema = json!({
+            "type": "object",
+            "properties": {"city": {"type": "string"}},
+            "required": ["city"],
+            "additionalProperties": false
+        });
+        let envelope = OutputEnvelope {
+            recipient: None,
+            delimited_args: Some(crate::grammar::DelimitedArgsEnvelope {
+                start: OutputStart::Content,
+                call_open: "[TOOL_CALLS]".into(),
+                args_marker: "[ARGS]".into(),
+                call_id_marker: Some("[CALL_ID]".into()),
+                reasoning_open: Some("[THINK]".into()),
+                reasoning_close: Some("[/THINK]".into()),
+                tools: vec!["weather".into()],
+            }),
+            reasoning_end: Some("[/THINK]".into()),
+            tool: None,
+            function: None,
+            tool_ends_reasoning: false,
+            tool_body_start: false,
+            response: None,
+            message_close: None,
+        };
+        let bytes = |s: &str| s.bytes().map(u32::from).collect::<Vec<_>>();
+        let compile = |require_call: bool, single_call: bool| {
+            let plan = ToolGrammarPlan {
+                tools: vec![StrictToolSpec {
+                    name: "weather".into(),
+                    constraint: ToolConstraint::StrictSchema(&schema),
+                }],
+                syntax: Some((ToolParserKind::DelimitedArgsJson, 0, String::new())),
+                dsml_token: None,
+                allow_undeclared: !require_call,
+                require_call,
+                single_call,
+            };
+            compiler
+                .compile_presented_strict_tools(None, Some(&envelope), &plan, None)
+                .unwrap()
+        };
+        let accepts = |mut g: RequestGrammar, tokens: &[u32]| {
+            tokens.iter().all(|&id| g.advance(id).is_ok()) && g.advance(256).is_ok()
+        };
+
+        let mut valid_call = vec![tool_calls];
+        valid_call.extend(bytes("weather"));
+        valid_call.push(args);
+        valid_call.extend(bytes("{\"city\":\"Paris\"}"));
+
+        let mut invalid_call = vec![tool_calls];
+        invalid_call.extend(bytes("weather"));
+        invalid_call.push(args);
+        invalid_call.extend(bytes("{\"city\":123}"));
+
+        let mut two_calls = valid_call.clone();
+        two_calls.extend_from_slice(&valid_call);
+
+        // Required single call accepts one valid call, rejects plain text, invalid args, and parallel calls.
+        assert!(accepts(compile(true, true), &valid_call));
+        assert!(!accepts(compile(true, true), &bytes("plain answer")));
+        assert!(!accepts(compile(true, true), &invalid_call));
+        assert!(!accepts(compile(true, true), &two_calls));
+
+        // Parallel calls accepted when single_call=false.
+        assert!(accepts(compile(true, false), &two_calls));
+
+        // Auto allows either plain text (with optional [THINK]...[/THINK]) or strict tool call.
+        let mut auto_text = vec![think_open];
+        auto_text.extend(bytes("thinking"));
+        auto_text.push(think_close);
+        auto_text.extend(bytes("No tool needed."));
+        assert!(accepts(compile(false, false), &auto_text));
+        assert!(accepts(compile(false, false), &valid_call));
+        assert!(!accepts(compile(false, false), &invalid_call));
     }
 }

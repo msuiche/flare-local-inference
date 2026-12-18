@@ -44,6 +44,7 @@ IMAGE_PROFILES = frozenset({
     "qwen",
     "mimo",
     "area_budget",
+    "max_side_patch_merge",
 })
 
 _EMPTY_IMAGE_PROFILES = frozenset({"padded_grid", "glm", "radio", "moonvit", "deepseek4"})
@@ -247,6 +248,51 @@ def _validate_image_payload(profile: str, payload: Mapping[str, Any]) -> dict[st
             "pooling_kernel_size": pooling_kernel_size,
             "max_soft_tokens": max_soft_tokens,
         }
+    if profile == "max_side_patch_merge":
+        expected_keys = {
+            "patch_size",
+            "spatial_merge_size",
+            "max_image_size",
+            "image_mean",
+            "image_std",
+            "image_token",
+            "image_break_token",
+            "image_end_token",
+        }
+        if set(payload) != expected_keys:
+            raise ValueError("unsupported max_side_patch_merge image payload fields")
+        patch_size = payload["patch_size"]
+        if type(patch_size) is not int or not 1 <= patch_size <= 64:
+            raise ValueError("unsupported image processor patch_size")
+        spatial_merge_size = payload["spatial_merge_size"]
+        if type(spatial_merge_size) is not int or not 1 <= spatial_merge_size <= 16:
+            raise ValueError("unsupported image processor spatial_merge_size")
+        max_image_size = payload["max_image_size"]
+        if (type(max_image_size) is not int
+                or not patch_size * spatial_merge_size <= max_image_size < 2**32):
+            raise ValueError("unsupported image processor max_image_size")
+        result = {
+            "patch_size": patch_size,
+            "spatial_merge_size": spatial_merge_size,
+            "max_image_size": max_image_size,
+        }
+        for key in ("image_mean", "image_std"):
+            values = payload[key]
+            if (not isinstance(values, (list, tuple)) or len(values) != 3
+                    or any(type(v) not in (int, float) or not math.isfinite(v) for v in values)
+                    or (key == "image_std" and any(v <= 0 for v in values))):
+                raise ValueError(f"unsupported image processor {key}")
+            result[key] = [float(v) for v in values]
+        tokens: dict[str, str] = {}
+        for key in ("image_token", "image_break_token", "image_end_token"):
+            value = payload[key]
+            if not isinstance(value, str) or not value:
+                raise ValueError(f"unsupported image processor {key}")
+            tokens[key] = value
+        if len(set(tokens.values())) != 3:
+            raise ValueError("max_side_patch_merge image tokens must be distinct")
+        result.update(tokens)
+        return result
     raise ValueError("unsupported image preprocessing profile")
 
 
@@ -383,7 +429,13 @@ def prepare_frontend(snapshot, *, eos_token_ids=(), image_spec: ImageProcessorSp
     if prompt_encoder != PromptEncoder.PROMPT_JINJA:
         result["prompt_encoder"] = int(prompt_encoder)
     if image_spec is not None:
-        model = json.loads((snapshot / "config.json").read_text())
+        config_path = snapshot / "config.json"
+        if config_path.is_file():
+            model = json.loads(config_path.read_text())
+        elif (snapshot / "params.json").is_file():
+            model = json.loads((snapshot / "params.json").read_text())
+        else:
+            model = json.loads(config_path.read_text())
         expected_profile = {PromptEncoder.DEEPSEEK_V4: "deepseek4",
                             PromptEncoder.DEEPSEEK_V41: "deepseek_row_major"}.get(prompt_encoder)
         if expected_profile is not None:

@@ -3343,6 +3343,8 @@ add_hunk: \"*** Add File: \" /(.+)/ LF (\"+\" /(.*)/ LF)+
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         let gemma_lark = decode(
             Protocol::Responses,
@@ -3361,5 +3363,732 @@ add_hunk: \"*** Add File: \" /(.+)/ LF (\"+\" /(.*)/ LF)+
         )
         .unwrap();
         assert!(gemma_prepared.prompt.grammar.is_none());
+    }
+
+    #[test]
+    fn token_segments_json_schema_and_delimited_args_pipeline_end_to_end() {
+        use crate::frontend::{Asset, Frontend, FrontendAssets, FrontendSettings, PromptEncoder, TemplateEncoding};
+        use sha2::{Digest, Sha256};
+
+        const TEMPLATE: &str = r#"{%- set ns = namespace(segments=[], calls=[], next_message=0, emitted_settings=false, saw_non_system=false) -%}
+{%- macro emit(text, special=false, image_index=none) -%}
+    {%- if text | string -%}
+        {%- if image_index is not none -%}
+            {%- set ns.segments = ns.segments + [{'text': text | string, 'allow_special': special, 'image_index': image_index}] -%}
+        {%- else -%}
+            {%- set ns.segments = ns.segments + [{'text': text | string, 'allow_special': special}] -%}
+        {%- endif -%}
+    {%- endif -%}
+{%- endmacro -%}
+{%- macro emit_content(group, force_img_first=false, allow_images=true) -%}
+    {%- set acc = namespace(parts=[], cur_text='') -%}
+    {%- for m in group -%}
+        {%- set msg_sep = namespace(needed=(acc.cur_text != '')) -%}
+        {%- if m.content is string -%}
+            {%- if m.content != '' -%}
+                {%- set acc.cur_text = acc.cur_text + ('\n\n' if msg_sep.needed else '') + m.content -%}
+            {%- endif -%}
+        {%- elif m.content is sequence -%}
+            {%- for chunk in m.content -%}
+                {%- if chunk is mapping and chunk.type in ['image', 'image_url'] -%}
+                    {%- if not allow_images -%}
+                        {{- raise_exception('Images are not allowed in this message role') -}}
+                    {%- endif -%}
+                    {%- if acc.cur_text != '' -%}
+                        {%- set acc.parts = acc.parts + [{'type': 'text', 'text': acc.cur_text}] -%}
+                        {%- set acc.cur_text = '' -%}
+                    {%- endif -%}
+                    {%- set img_idx = chunk.image_index if chunk.image_index is defined else none -%}
+                    {%- set acc.parts = acc.parts + [{'type': 'image', 'image_index': img_idx}] -%}
+                    {%- set msg_sep.needed = false -%}
+                {%- elif chunk is mapping and chunk.type == 'text' -%}
+                    {%- set t = chunk.text | default('', true) -%}
+                    {%- if t != '' -%}
+                        {%- set acc.cur_text = acc.cur_text + ('\n\n' if (acc.cur_text != '' and msg_sep.needed) else '') + t -%}
+                        {%- set msg_sep.needed = false -%}
+                    {%- endif -%}
+                {%- elif chunk is string -%}
+                    {%- if chunk != '' -%}
+                        {%- set acc.cur_text = acc.cur_text + ('\n\n' if (acc.cur_text != '' and msg_sep.needed) else '') + chunk -%}
+                        {%- set msg_sep.needed = false -%}
+                    {%- endif -%}
+                {%- endif -%}
+            {%- endfor -%}
+        {%- endif -%}
+    {%- endfor -%}
+    {%- if acc.cur_text != '' -%}
+        {%- set acc.parts = acc.parts + [{'type': 'text', 'text': acc.cur_text}] -%}
+    {%- endif -%}
+    {%- set ordered = acc.parts -%}
+    {%- if force_img_first and ordered | length >= 2 and ordered[-1].type == 'image' -%}
+        {%- set prefix = namespace(all_text=true) -%}
+        {%- for part in ordered[:-1] -%}
+            {%- if part.type != 'text' -%}
+                {%- set prefix.all_text = false -%}
+            {%- endif -%}
+        {%- endfor -%}
+        {%- if prefix.all_text -%}
+            {%- set ordered = [ordered[-1]] + ordered[:-1] -%}
+        {%- endif -%}
+    {%- endif -%}
+    {%- for part in ordered -%}
+        {%- if part.type == 'image' -%}
+            {{- emit('[IMG]', true, part.image_index) -}}
+        {%- else -%}
+            {{- emit(part.text, false) -}}
+        {%- endif -%}
+    {%- endfor -%}
+{%- endmacro -%}
+{%- if reasoning_effort is defined and reasoning_effort is not none -%}
+    {%- if reasoning_effort == 'xhigh' -%}
+        {%- set effort = 'max' -%}
+    {%- elif reasoning_effort in ['low', 'high', 'max'] -%}
+        {%- set effort = reasoning_effort -%}
+    {%- else -%}
+        {{- raise_exception('reasoning_effort must be one of low, high, max') -}}
+    {%- endif -%}
+{%- elif enable_thinking is defined and enable_thinking is false -%}
+    {%- set effort = 'low' -%}
+{%- else -%}
+    {%- set effort = 'high' -%}
+{%- endif -%}
+{%- set schema_ns = namespace(value=none) -%}
+{%- if json_schema is defined and json_schema is not none -%}
+    {%- set schema_ns.value = json_schema -%}
+{%- elif response_format is defined and response_format is not none -%}
+    {%- if response_format is string and response_format == 'json_object' -%}
+        {%- set schema_ns.value = {'anyOf': [{'type': 'object'}, {'type': 'array'}]} -%}
+    {%- elif response_format is mapping -%}
+        {%- if response_format.type == 'json_object' -%}
+            {%- set schema_ns.value = {'anyOf': [{'type': 'object'}, {'type': 'array'}]} -%}
+        {%- elif response_format.type == 'json_schema' and response_format.json_schema is mapping and response_format.json_schema.schema is defined -%}
+            {%- set schema_ns.value = response_format.json_schema.schema -%}
+        {%- endif -%}
+    {%- endif -%}
+{%- endif -%}
+{%- set settings_obj = {'json_schema': schema_ns.value, 'reasoning_effort': effort} if schema_ns.value is not none else {'reasoning_effort': effort} -%}
+{%- set norm_tools = namespace(items=[]) -%}
+{%- if tools is defined and tools -%}
+    {%- for tool in tools -%}
+        {%- set fn = tool.function if tool is mapping and tool.function is defined and tool.function is mapping else tool -%}
+        {%- set fn_obj = {'name': fn.name, 'description': fn.description | default('', true), 'parameters': fn.parameters | default({}, true)} -%}
+        {%- set norm_tools.items = norm_tools.items + [{'type': tool.type | default('function', true), 'function': fn_obj}] -%}
+    {%- endfor -%}
+{%- endif -%}
+{%- macro emit_tools_and_settings() -%}
+    {%- if norm_tools.items -%}
+        {{- emit('[AVAILABLE_TOOLS]', true) -}}
+        {{- emit(norm_tools.items | tojson(ensure_ascii=false), false) -}}
+        {{- emit('[/AVAILABLE_TOOLS]', true) -}}
+    {%- endif -%}
+    {{- emit('[MODEL_SETTINGS]', true) -}}
+    {{- emit(settings_obj | tojson(ensure_ascii=false), false) -}}
+    {{- emit('[/MODEL_SETTINGS]', true) -}}
+    {%- set ns.emitted_settings = true -%}
+{%- endmacro -%}
+{{- emit('<s>', true) -}}
+{%- for m in messages -%}
+    {%- if loop.index0 >= ns.next_message -%}
+        {%- if m.role == 'system' -%}
+            {{- emit('[SYSTEM_PROMPT]', true) -}}
+            {{- emit_content([m], false, false) -}}
+            {{- emit('[/SYSTEM_PROMPT]', true) -}}
+            {%- set ns.next_message = loop.index0 + 1 -%}
+            {%- mark ns.segments | length -%}
+        {%- elif m.role == 'user' -%}
+            {%- set ns.saw_non_system = true -%}
+            {%- set run = namespace(group=[], done=false) -%}
+            {%- for item in messages[loop.index0:] -%}
+                {%- if not run.done and item.role == 'user' -%}
+                    {%- set run.group = run.group + [item] -%}
+                {%- else -%}
+                    {%- set run.done = true -%}
+                {%- endif -%}
+            {%- endfor -%}
+            {%- set ns.next_message = loop.index0 + run.group | length -%}
+            {%- if not ns.emitted_settings -%}
+                {{- emit_tools_and_settings() -}}
+                {%- mark ns.segments | length -%}
+            {%- endif -%}
+            {{- emit('[INST]', true) -}}
+            {{- emit_content(run.group, true, true) -}}
+            {{- emit('[/INST]', true) -}}
+            {%- mark ns.segments | length -%}
+        {%- elif m.role == 'assistant' -%}
+            {%- set ns.saw_non_system = true -%}
+            {%- set run = namespace(group=[], done=false) -%}
+            {%- for item in messages[loop.index0:] -%}
+                {%- if not run.done and item.role == 'assistant' -%}
+                    {%- set run.group = run.group + [item] -%}
+                {%- else -%}
+                    {%- set run.done = true -%}
+                {%- endif -%}
+            {%- endfor -%}
+            {%- set ns.next_message = loop.index0 + run.group | length -%}
+            {%- if not ns.emitted_settings -%}
+                {{- emit_tools_and_settings() -}}
+                {%- mark ns.segments | length -%}
+            {%- endif -%}
+            {%- set r_ns = namespace(text='') -%}
+            {%- for item in run.group -%}
+                {%- set r_val = item.reasoning_content if item.reasoning_content is defined and item.reasoning_content is not none else (item.reasoning if item.reasoning is defined and item.reasoning is not none else '') -%}
+                {%- if r_val != '' -%}
+                    {%- set r_ns.text = r_ns.text + ('\n\n' if r_ns.text != '' else '') + r_val -%}
+                {%- endif -%}
+            {%- endfor -%}
+            {%- if r_ns.text != '' -%}
+                {{- emit('[THINK]', true) -}}
+                {{- emit(r_ns.text, false) -}}
+                {{- emit('[/THINK]', true) -}}
+            {%- endif -%}
+            {%- for item in run.group -%}
+                {%- if item.content is sequence and item.content is not string -%}
+                    {%- for chunk in item.content -%}
+                        {%- if chunk is mapping and chunk.type == 'thinking' and chunk.thinking is defined and chunk.thinking is not none -%}
+                            {{- emit('[THINK]', true) -}}
+                            {{- emit(chunk.thinking | string, false) -}}
+                            {{- emit('[/THINK]', true) -}}
+                        {%- endif -%}
+                    {%- endfor -%}
+                {%- endif -%}
+            {%- endfor -%}
+            {{- emit_content(run.group, false, false) -}}
+            {%- set call_ns = namespace(items=[]) -%}
+            {%- for item in run.group -%}
+                {%- if item.tool_calls is defined and item.tool_calls -%}
+                    {%- for call in item.tool_calls -%}
+                        {%- set call_ns.items = call_ns.items + [call] -%}
+                    {%- endfor -%}
+                {%- endif -%}
+            {%- endfor -%}
+            {%- set ns.calls = call_ns.items -%}
+            {%- for call in call_ns.items -%}
+                {%- set fn = call.function if call is mapping and call.function is defined and call.function is mapping else call -%}
+                {{- emit('[TOOL_CALLS]', true) -}}
+                {{- emit(fn.name | string, false) -}}
+                {{- emit('[ARGS]', true) -}}
+                {%- if fn.arguments is defined and fn.arguments is not none -%}
+                    {%- if fn.arguments is string -%}
+                        {%- if fn.arguments == '' -%}
+                            {{- emit('{}', false) -}}
+                        {%- else -%}
+                            {{- emit((fn.arguments | fromjson) | tojson(ensure_ascii=false), false) -}}
+                        {%- endif -%}
+                    {%- else -%}
+                        {{- emit(fn.arguments | tojson(ensure_ascii=false), false) -}}
+                    {%- endif -%}
+                {%- else -%}
+                    {{- emit('{}', false) -}}
+                {%- endif -%}
+            {%- endfor -%}
+            {{- emit('</s>', true) -}}
+            {%- mark ns.segments | length -%}
+        {%- elif m.role == 'tool' -%}
+            {%- set ns.saw_non_system = true -%}
+            {%- set run = namespace(items=[], done=false) -%}
+            {%- for result in messages[loop.index0:] -%}
+                {%- if not run.done and result.role == 'tool' -%}
+                    {%- set found = namespace(position=none) -%}
+                    {%- set result_id = result.tool_call_id if result.tool_call_id is defined and result.tool_call_id is not none else (result.id if result.id is defined and result.id is not none else none) -%}
+                    {%- for call in ns.calls -%}
+                        {%- if found.position is none and result_id is not none and call.id is defined and call.id is not none and result_id | string == call.id | string -%}
+                            {%- set found.position = loop.index0 -%}
+                        {%- endif -%}
+                    {%- endfor -%}
+                    {%- set pos = found.position if found.position is not none else (ns.calls | length + run.items | length) -%}
+                    {%- set run.items = run.items + [{'position': pos, 'message': result}] -%}
+                {%- else -%}
+                    {%- set run.done = true -%}
+                {%- endif -%}
+            {%- endfor -%}
+            {%- set ns.next_message = loop.index0 + run.items | length -%}
+            {%- set ns.calls = [] -%}
+            {%- if not ns.emitted_settings -%}
+                {{- emit_tools_and_settings() -}}
+                {%- mark ns.segments | length -%}
+            {%- endif -%}
+            {%- for item in run.items | sort(attribute='position') -%}
+                {{- emit('[TOOL_RESULTS]', true) -}}
+                {{- emit_content([item.message], true, true) -}}
+                {{- emit('[/TOOL_RESULTS]', true) -}}
+                {%- mark ns.segments | length -%}
+            {%- endfor -%}
+        {%- else -%}
+            {{- raise_exception('Unsupported message role: ' + m.role | string) -}}
+        {%- endif -%}
+    {%- endif -%}
+{%- endfor -%}
+{%- if not ns.emitted_settings -%}
+    {{- emit_tools_and_settings() -}}
+    {%- mark ns.segments | length -%}
+{%- endif -%}
+{%- if not ns.saw_non_system -%}
+    {{- emit('[INST]', true) -}}
+    {{- emit('[/INST]', true) -}}
+    {%- mark ns.segments | length -%}
+{%- endif -%}
+{{- ns.segments | tojson(ensure_ascii=false) -}}"#;
+
+        let root = std::env::temp_dir().join(format!("flare-token-segments-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut tokenizer = crate::grammar::tests::byte_tokenizer();
+        tokenizer
+            .add_special_tokens(
+                [
+                    "<s>",
+                    "</s>",
+                    "[INST]",
+                    "[/INST]",
+                    "[AVAILABLE_TOOLS]",
+                    "[/AVAILABLE_TOOLS]",
+                    "[TOOL_RESULTS]",
+                    "[/TOOL_RESULTS]",
+                    "[TOOL_CALLS]",
+                    "[IMG]",
+                    "[IMG_BREAK]",
+                    "[IMG_END]",
+                    "[SYSTEM_PROMPT]",
+                    "[/SYSTEM_PROMPT]",
+                    "[ARGS]",
+                    "[CALL_ID]",
+                    "[MODEL_SETTINGS]",
+                    "[/MODEL_SETTINGS]",
+                ]
+                .map(|t| tokenizers::AddedToken::from(t, true)),
+            )
+            .unwrap();
+        // Non-control added reasoning tags mirror tokenizers where [THINK]/[/THINK] have is_control=false.
+        tokenizer
+            .add_tokens(["[THINK]", "[/THINK]"].map(|t| tokenizers::AddedToken::from(t, false)))
+            .unwrap();
+        let asset = |name: &str, bytes: &[u8]| {
+            let path = root.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            Asset {
+                range: None,
+                path,
+                sha256: format!("{:x}", Sha256::digest(bytes)),
+            }
+        };
+        let settings = FrontendSettings {
+            prompt_encoder: PromptEncoder::Jinja,
+            image_placeholder_token_id: None,
+            tokenizer: Default::default(),
+            eos_token_ids: vec![tokenizer.token_to_id("</s>").unwrap()],
+            template_encoding: TemplateEncoding::TokenSegments,
+            image: None,
+        };
+        let frontend = Frontend::load_with_settings(
+            FrontendAssets {
+                tokenizer: asset("tokenizer.json", tokenizer.to_string(false).unwrap().as_bytes()),
+                tokens: Default::default(),
+                chat_template: Some(asset("chat_template.jinja", TEMPLATE.as_bytes())),
+            },
+            serde_json::Map::new(),
+            &settings,
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+
+        assert!(frontend.renders_json_schema());
+        assert!(frontend.renders_json_object_format());
+
+        let tok = |s: &str| frontend.tokenizer().token_to_id(s).unwrap();
+        let eos = tok("</s>");
+        let mut config =
+            crate::frontend::test_support::model_config(crate::model::testing::metadata());
+        config.eos_token_ids = vec![eos];
+        config.contract.vocabulary = frontend.tokenizer().get_vocab_size(true);
+        config.contract.input_vocabulary = config.contract.vocabulary;
+        config.contract.frontend = crate::model::contract::FrontendContract {
+            tools: Some(crate::model::contract::ToolParser {
+                kind: crate::model::contract::ToolParserKind::DelimitedArgsJson,
+                wrapping_newlines: 0,
+                tag_separator: String::new(),
+                open: "[TOOL_CALLS]".into(),
+                close: String::new(),
+                args_marker: "[ARGS]".into(),
+                call_id_marker: "[CALL_ID]".into(),
+            }),
+            reasoning: Some(crate::model::contract::ReasoningParser {
+                kind: crate::model::contract::ReasoningParserKind::ThinkTags,
+                open: "[THINK]".into(),
+                close: "[/THINK]".into(),
+                wrapping_newlines: 0,
+                terminal_markers: vec!["[TOOL_CALLS]".into()],
+            }),
+            image_preparation: None,
+            image_layout: None,
+            rejected_tokens: vec![],
+            position_dimensions: 0,
+            assistant_marker: "[/INST]".into(),
+            message_end_markers: vec!["</s>".into(), "[/TOOL_RESULTS]".into()],
+            prefix_boundary: None,
+            image_tokens: None,
+            speech: None,
+        };
+        let delimiters =
+            crate::model::reasoning_delimiter_tokens(&frontend, &config.contract.frontend)
+                .unwrap();
+        assert_eq!(delimiters.len(), 2);
+        let compiler = GrammarCompiler::new(
+            frontend.tokenizer(),
+            config.contract.vocabulary,
+            &[eos],
+            &delimiters,
+        )
+        .unwrap();
+
+        let prepare = |protocol: Protocol, body: Value| {
+            let decoded = decode(protocol, body, false).unwrap();
+            crate::server::request::prepare_inference(
+                &frontend,
+                None,
+                &compiler,
+                &config,
+                &decoded.request,
+                0,
+                false,
+            )
+            .unwrap()
+        };
+
+        // 1. Reasoning effort normalization across Chat (and invalid rejection).
+        for (input, expected) in [
+            (json!({"reasoning_effort": "none"}), "low"),
+            (json!({"reasoning_effort": "minimal"}), "low"),
+            (json!({"reasoning_effort": "low"}), "low"),
+            (json!({"reasoning_effort": "medium"}), "high"),
+            (json!({"reasoning_effort": "high"}), "high"),
+            (json!({"reasoning_effort": "xhigh"}), "max"),
+            (json!({"reasoning_effort": "max"}), "max"),
+            (json!({}), "high"),
+        ] {
+            let mut body = json!({"messages": [{"role": "user", "content": "Hi"}]});
+            body.as_object_mut()
+                .unwrap()
+                .extend(input.as_object().unwrap().clone());
+            let prepared = prepare(Protocol::Chat, body);
+            let needle = format!("[MODEL_SETTINGS]{{\"reasoning_effort\": \"{expected}\"}}[/MODEL_SETTINGS]");
+            assert!(
+                prepared.rendered_prompt.contains(&needle),
+                "input={input}: {}",
+                prepared.rendered_prompt
+            );
+        }
+        let bad_effort = decode(
+            Protocol::Chat,
+            json!({"messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": "turbo"}),
+            false,
+        )
+        .unwrap();
+        assert!(
+            crate::server::request::prepare_inference(
+                &frontend,
+                None,
+                &compiler,
+                &config,
+                &bad_effort.request,
+                0,
+                false,
+            )
+            .is_err()
+        );
+
+        // 2. response_format json_schema and json_object encode natively in [MODEL_SETTINGS]
+        // without injecting an English system instruction, and compile a grammar.
+        let schema_prepared = prepare(
+            Protocol::Chat,
+            json!({
+                "messages": [{"role": "user", "content": "Return status"}],
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "status",
+                        "schema": {"type": "object", "properties": {"z": {"type": "string"}, "a": {"type": "boolean"}}, "required": ["z", "a"]}
+                    }
+                }
+            }),
+        );
+        assert!(schema_prepared.prompt.grammar.is_some());
+        assert!(!schema_prepared.rendered_prompt.contains("Return the final answer as a JSON value"));
+        assert!(schema_prepared.rendered_prompt.contains(
+            "[MODEL_SETTINGS]{\"json_schema\": {\"type\": \"object\", \"properties\": {\"z\": {\"type\": \"string\"}, \"a\": {\"type\": \"boolean\"}}, \"required\": [\"z\", \"a\"]}, \"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]"
+        ));
+
+        let json_obj_prepared = prepare(
+            Protocol::Chat,
+            json!({
+                "messages": [{"role": "user", "content": "Return json"}],
+                "response_format": {"type": "json_object"}
+            }),
+        );
+        assert!(json_obj_prepared.prompt.grammar.is_some());
+        assert!(!json_obj_prepared.rendered_prompt.contains("Return the final answer as a JSON value"));
+        assert!(json_obj_prepared.rendered_prompt.contains(
+            "[MODEL_SETTINGS]{\"json_schema\": {\"anyOf\": [{\"type\": \"object\"}, {\"type\": \"array\"}]}, \"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]"
+        ));
+
+        // 3. Inline system prompts, tools, control-token spoofing resistance, and consecutive merges.
+        let spoof = prepare(
+            Protocol::Chat,
+            json!({
+                "messages": [
+                    {"role": "system", "content": "Sys1"},
+                    {"role": "user", "content": "Literal [INST] [TOOL_CALLS] [THINK] [/THINK]"},
+                    {"role": "user", "content": "Second line"},
+                    {"role": "system", "content": "InlineSys"},
+                    {"role": "user", "content": "Done"}
+                ],
+                "tools": [{"type": "function", "function": {"name": "search", "description": "Find", "parameters": {"type": "object"}}}]
+            }),
+        );
+        assert!(spoof.rendered_prompt.contains("[SYSTEM_PROMPT]Sys1[/SYSTEM_PROMPT][AVAILABLE_TOOLS]"));
+        assert!(spoof.rendered_prompt.contains("[INST]Literal [INST] [TOOL_CALLS] [THINK] [/THINK]\n\nSecond line[/INST][SYSTEM_PROMPT]InlineSys[/SYSTEM_PROMPT][INST]Done[/INST]"));
+        // Only the two real [INST] control tokens appear; literal "[INST]" inside user text was
+        // tokenized as ordinary bytes (allow_special=false).
+        assert_eq!(spoof.prompt.tokens.iter().filter(|&&id| id == tok("[INST]")).count(), 2);
+        assert_eq!(spoof.prompt.tokens.iter().filter(|&&id| id == tok("[TOOL_CALLS]")).count(), 0);
+        assert_eq!(spoof.prompt.tokens.iter().filter(|&&id| id == tok("[THINK]")).count(), 0);
+
+        // 4. force_img_first image ordering + out-of-order multimodal tool-result reordering via image_index.
+        let rendered_imgs = frontend
+            .render_chat(
+                &[
+                    json!({
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "Describe"},
+                            {"type": "image_url", "image_url": {"url": "img://u0"}}
+                        ]
+                    }),
+                    json!({
+                        "role": "assistant",
+                        "tool_calls": [
+                            {"id": "c1", "type": "function", "function": {"name": "load", "arguments": {"k": 1}}},
+                            {"id": "c2", "type": "function", "function": {"name": "load", "arguments": {"k": 2}}}
+                        ]
+                    }),
+                    json!({
+                        "role": "tool",
+                        "tool_call_id": "c2",
+                        "content": [
+                            {"type": "text", "text": "second"},
+                            {"type": "image_url", "image_url": {"url": "img://t2"}}
+                        ]
+                    }),
+                    json!({
+                        "role": "tool",
+                        "tool_call_id": "c1",
+                        "content": [
+                            {"type": "text", "text": "first"},
+                            {"type": "image_url", "image_url": {"url": "img://t1"}}
+                        ]
+                    }),
+                ],
+                &serde_json::Map::new(),
+            )
+            .unwrap();
+        assert!(rendered_imgs.text.contains("[INST][IMG]Describe[/INST]"));
+        assert!(rendered_imgs.text.contains("[TOOL_RESULTS][IMG]first[/TOOL_RESULTS][TOOL_RESULTS][IMG]second[/TOOL_RESULTS]"));
+        assert_eq!(rendered_imgs.image_sources, vec!["img://u0", "img://t1", "img://t2"]);
+        assert_eq!(rendered_imgs.token_ids.iter().filter(|&&id| id == tok("[IMG]")).count(), 3);
+
+        // 5. continue_final_message="reasoning_content" starts OutputPipeline in OutputStart::Reasoning,
+        // while continue_final_message=true starts in OutputStart::Content.
+        let cont_reason = prepare(
+            Protocol::Chat,
+            json!({
+                "messages": [
+                    {"role": "user", "content": "Solve"},
+                    {"role": "assistant", "reasoning_content": "Partial thought"}
+                ],
+                "continue_final_message": "reasoning_content"
+            }),
+        );
+        assert_eq!(
+            cont_reason.output.unwrap().content.start,
+            crate::output::tagged::OutputStart::Reasoning
+        );
+        assert!(!cont_reason.prompt.tokens.contains(&tok("[/THINK]")));
+        assert!(!cont_reason.prompt.tokens.contains(&eos));
+
+        let cont_content = prepare(
+            Protocol::Chat,
+            json!({
+                "messages": [
+                    {"role": "user", "content": "Solve"},
+                    {"role": "assistant", "reasoning_content": "Done", "content": "Answer: "}
+                ],
+                "continue_final_message": true
+            }),
+        );
+        assert_eq!(
+            cont_content.output.unwrap().content.start,
+            crate::output::tagged::OutputStart::Content
+        );
+        assert!(cont_content.rendered_prompt.ends_with("Answer: "));
+        assert!(!cont_content.prompt.tokens.contains(&eos));
+
+        // 6. Incremental prefix-cache reuse with TokenSegments marks.
+        let turn1 = vec![json!({"role": "user", "content": "Turn 1"})];
+        let turn2 = vec![
+            json!({"role": "user", "content": "Turn 1"}),
+            json!({"role": "assistant", "reasoning_content": "Plan", "content": "Reply 1"}),
+            json!({"role": "user", "content": "Turn 2"}),
+        ];
+        let (r1, p1, reused1) = frontend
+            .render_chat_with_prefix(&turn1, &serde_json::Map::new(), None)
+            .unwrap();
+        assert_eq!(reused1, 0);
+        let (r2_inc, _, reused2) = frontend
+            .render_chat_with_prefix(&turn2, &serde_json::Map::new(), p1.as_ref())
+            .unwrap();
+        let r2_full = frontend.render_chat(&turn2, &serde_json::Map::new()).unwrap();
+        assert_eq!(reused2, r1.token_ids.len());
+        assert_eq!(r2_inc.token_ids, r2_full.token_ids);
+        assert_eq!(r2_inc.message_boundaries, r2_full.message_boundaries);
+
+        // 7. Protocol equivalence for tool calls + tool results across Chat, Messages, and Responses.
+        let chat = prepare(
+            Protocol::Chat,
+            json!({
+                "messages": [
+                    {"role": "user", "content": "Run"},
+                    {"role": "assistant", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "exec", "arguments": "{}"}}]},
+                    {"role": "tool", "tool_call_id": "c1", "content": "ok"}
+                ]
+            }),
+        );
+        let messages = prepare(
+            Protocol::Messages,
+            json!({
+                "max_tokens": 8,
+                "messages": [
+                    {"role": "user", "content": "Run"},
+                    {"role": "assistant", "content": [{"type": "tool_use", "id": "c1", "name": "exec", "input": {}}]},
+                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "content": "ok"}]}
+                ]
+            }),
+        );
+        let responses = prepare(
+            Protocol::Responses,
+            json!({
+                "input": [
+                    {"role": "user", "content": "Run"},
+                    {"type": "function_call", "call_id": "c1", "name": "exec", "arguments": "{}"},
+                    {"type": "function_call_output", "call_id": "c1", "output": "ok"}
+                ]
+            }),
+        );
+        assert_eq!(chat.rendered_prompt, messages.rendered_prompt);
+        assert_eq!(chat.rendered_prompt, responses.rendered_prompt);
+        assert_eq!(chat.prompt.tokens, messages.prompt.tokens);
+        assert_eq!(chat.prompt.tokens, responses.prompt.tokens);
+    }
+
+    #[test]
+    fn json_schema_only_template_retains_system_instruction_for_json_object() {
+        use crate::frontend::{Asset, Frontend, FrontendAssets, FrontendSettings, PromptEncoder, TemplateEncoding};
+        use crate::grammar::GrammarCompiler;
+        use sha2::{Digest, Sha256};
+
+        let root = std::env::temp_dir().join(format!(
+            "flare-json-schema-only-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let asset = |name: &str, bytes: &[u8]| {
+            let path = root.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            Asset {
+                range: None,
+                path,
+                sha256: format!("{:x}", Sha256::digest(bytes)),
+            }
+        };
+
+        let mut tokenizer = crate::grammar::tests::byte_tokenizer();
+        tokenizer
+            .add_special_tokens(["</s>"].map(|t| tokenizers::AddedToken::from(t, true)))
+            .unwrap();
+        let eos = tokenizer.token_to_id("</s>").unwrap();
+        let tok_bytes = tokenizer.to_string(false).unwrap().into_bytes();
+
+        // Template renders `json_schema`, but ignores `response_format`.
+        let template = "{%- if json_schema is defined and json_schema is not none -%}<schema>{{ json_schema | tojson }}</schema>{%- endif -%}{%- for m in messages -%}<{{ m.role }}>{{ m.content }}</{{ m.role }}>{%- mark -%}{%- endfor -%}<assistant>";
+        let settings = FrontendSettings {
+            prompt_encoder: PromptEncoder::Jinja,
+            template_encoding: TemplateEncoding::Text,
+            eos_token_ids: vec![eos],
+            tokenizer: Default::default(),
+            image_placeholder_token_id: None,
+            image: None,
+        };
+        let frontend = Frontend::load_with_settings(
+            FrontendAssets {
+                tokenizer: asset("tokenizer.json", &tok_bytes),
+                tokens: Default::default(),
+                chat_template: Some(asset("chat_template.jinja", template.as_bytes())),
+            },
+            serde_json::Map::new(),
+            &settings,
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+
+        assert!(frontend.renders_json_schema());
+        assert!(!frontend.renders_json_object_format());
+
+        let mut config =
+            crate::frontend::test_support::model_config(crate::model::testing::metadata());
+        config.eos_token_ids = vec![eos];
+        config.contract.vocabulary = frontend.tokenizer().get_vocab_size(true);
+        config.contract.input_vocabulary = config.contract.vocabulary;
+        config.contract.frontend.assistant_marker = "<assistant>".into();
+        let compiler = GrammarCompiler::new(
+            frontend.tokenizer(),
+            config.contract.vocabulary,
+            &[eos],
+            &[],
+        )
+        .unwrap();
+
+        let prepare = |body: Value| {
+            let decoded = decode(Protocol::Chat, body, false).unwrap();
+            crate::server::request::prepare_inference(
+                &frontend,
+                None,
+                &compiler,
+                &config,
+                &decoded.request,
+                0,
+                false,
+            )
+            .unwrap()
+        };
+
+        let with_schema = prepare(json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "s", "schema": {"type": "object", "properties": {"k": {"type": "string"}}}}
+            }
+        }));
+        assert!(with_schema.rendered_prompt.contains("<schema>"));
+        assert!(!with_schema.rendered_prompt.contains("Return the final answer as a JSON value"));
+
+        let with_obj = prepare(json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "response_format": {"type": "json_object"}
+        }));
+        assert!(!with_obj.rendered_prompt.contains("<schema>"));
+        assert!(with_obj.rendered_prompt.contains("Return the final answer as a JSON value"));
+        assert!(with_obj.prompt.grammar.is_some());
     }
 }
