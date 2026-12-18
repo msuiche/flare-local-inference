@@ -58,6 +58,25 @@ revocation, and first-use consent follow [production signing](../docs/signing.md
 and [downloading published cores](../docs/cli-design.md#downloading-published-cores)
 (profiles stored in `desktop-state.json` remain readable).
 
+**For this PC** defaults on in Discover and off in On this PC. Each tab keeps
+its own selection while the app is open. Discover checks the selected GPU's
+platform revision and the same `-tp1` fallback and primary-file rules used by
+downloads. With the filter checked, Discover shows downloads only when the
+repository lists a single-GPU build for the selected GPU. This includes
+the Recommended section. Clear the filter to see builds with unknown or
+unavailable GPU support and the reason on each card.
+
+With an empty library, Home checks the recommended repository in the
+background. Home shows the recommendation only when the repository lists
+a single-GPU build for the selected GPU, even if **For this PC** is off in
+Discover. Otherwise Home offers **Discover models** and **Add model**.
+
+Discover groups published rank graphs by deployment. A single-GPU deployment
+keeps the core visible even when it shares a revision with multi-GPU builds.
+Repository size includes files that may stay on disk or in host memory with
+offload. Only loading checks memory fit. For an installed core, the filter
+uses the local compatibility result from Details, independent of Hub changes.
+
 For cached cores with a recorded Hugging Face branch/tag origin, startup,
 Models refresh, and Run model check the tracked revision and offer
 update-and-run when another commit contains the core file (failed checks still

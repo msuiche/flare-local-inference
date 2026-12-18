@@ -28,7 +28,9 @@
         if(!model.available()&&(model.metadata_known&FLARE_MODEL_REVISION_SIZE))metadata=bytes(model.revision_bytes)+L" repository files";
         if(!model.revision_updated_at.empty())metadata+=(metadata.empty()?L"":L" · ")+std::wstring(L"Hub updated ")+updated_text(model.revision_updated_at,true);
         if(!model.error.empty())metadata=L"Needs attention";
-        if(!metadata.empty()){auto caption=label(metadata,12,true);caption.MaxLines(2);info.Children().Append(caption);}row.Children().Append(info);
+        if(!metadata.empty()){auto caption=label(metadata,12,true);caption.MaxLines(2);info.Children().Append(caption);}
+        if(include_details&&!model.available())info.Children().Append(label(model.published_build_reason,12,true));
+        row.Children().Append(info);
         StackPanel actions;actions.Orientation(Orientation::Horizontal);actions.Spacing(8);actions.VerticalAlignment(VerticalAlignment::Center);Grid::SetColumn(actions,2);
         if(include_details){Button details;details.Content(box_value(L"Details"));details.Style(theme_resources_.Lookup(box_value(L"TextAction")).as<Style>());details.Click([this,model](auto const&,auto const&){model_details(model);});actions.Children().Append(details);}
         Button use;use.Content(box_value(model.flags&FLARE_MODEL_ACTIVE?L"In use":model.available()?L"Run model":home_inventory_pending_?L"Checking…":L"Download"));use.Style(control<Button>(L"ChooseModelButton").Style());
@@ -44,7 +46,7 @@
         std::vector<ModelItem const*> local,recommended;
         auto fingerprint=std::to_wstring(can_change_model_)+L"/"+std::to_wstring(current_operation_)+L"/"+std::to_wstring(session_state_)+L"/"+std::to_wstring(home_inventory_pending_)+L"/"+std::to_wstring(card_padding_);
         for (auto const& model : models_) {
-            if (model.catalog() && model.recommended()) recommended.push_back(&model);
+            if (model.catalog() && model.recommended() && model.has_single_gpu_build()) recommended.push_back(&model);
             else if (!model.catalog() && (model.flags & (FLARE_MODEL_HOME | FLARE_MODEL_EXTERNAL))) local.push_back(&model);
             else continue;
             for(auto const& field:{std::wstring(to_hstring(model.id)),model.name,model.source,model.error,model.revision_updated_at,std::wstring(to_hstring(model.update_commit)),model.update_updated_at})fingerprint+=std::to_wstring(field.size())+L":"+field;

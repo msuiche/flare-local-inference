@@ -10,6 +10,7 @@ use crate::{
     application::{
         AuthorizedModel, ModelStore, Source, TrustAcceptance, TrustOptions, TrustReview,
     },
+    catalog::{CatalogEntry, PublishedBuild},
     hub::{HubOrigin, HubRevision, HubRevisionKey, InstalledHubCore, RevisionClient, update_notice},
     settings::{Settings, RuntimeIdentity},
 };
@@ -85,7 +86,7 @@ pub struct ModelMetadata {
     pub license: String,
     pub quantization: String,
     pub hardware: String,
-    pub build_target_match: Option<bool>,
+    pub published_build: PublishedBuild,
     pub revision: String,
     pub revision_commit: String,
     pub revision_updated_at: String,
@@ -109,6 +110,34 @@ pub struct ModelView {
     pub metadata: ModelMetadata,
     pub update: Option<ModelUpdateNotice>,
     pub installed_updated_at: String,
+}
+
+impl From<CatalogEntry> for ModelView {
+    fn from(entry: CatalogEntry) -> Self {
+        Self {
+            id: format!("hub:{}", entry.id),
+            name: entry.id.split_once('/').map_or(entry.id.as_str(), |(_, name)| name).into(),
+            source: entry.id,
+            metadata: ModelMetadata {
+                author: entry.author,
+                task: entry.task,
+                license: entry.license,
+                quantization: entry.quantization,
+                hardware: entry.hardware,
+                published_build: entry.published_build,
+                revision: entry.revision,
+                revision_commit: entry.revision_commit,
+                revision_updated_at: entry.revision_updated_at,
+                base_model: entry.base_model,
+                context_tokens: entry.context_tokens,
+                parameter_count: entry.parameter_count,
+                revision_bytes: entry.revision_bytes,
+                ..Default::default()
+            },
+            flags: 16,
+            ..Default::default()
+        }
+    }
 }
 
 const MODEL_SELECTED: u32 = 64;
@@ -1213,6 +1242,7 @@ struct Worker {
     persistent: Persistent,
     sources: HashMap<String, Source>,
     catalog: Vec<ModelView>,
+    recommendation_check: Option<JoinHandle<(i32, Option<CatalogEntry>)>>,
     pending: Option<PendingReview>,
     pending_key: Option<PublisherKeyRequest>,
     active: Option<Arc<ActiveSession>>,
@@ -1374,6 +1404,7 @@ impl Worker {
             persistent,
             sources: HashMap::new(),
             catalog: Vec::new(),
+            recommendation_check: None,
             pending: None,
             pending_key: None,
             active: None,
@@ -1406,6 +1437,7 @@ impl Worker {
     fn run(&mut self, receiver: mpsc::Receiver<Envelope>) {
         while !self.shared.closing.load(Ordering::Acquire) {
             self.collect_downloads();
+            self.collect_recommendation();
             self.collect_update_checks();
             if self
                 .pending_key
@@ -1521,6 +1553,7 @@ impl Worker {
                 });
                 if gpu_changed {
                     self.catalog.clear();
+                    self.check_recommendation();
                 }
                 Ok(())
             }
@@ -1537,36 +1570,14 @@ impl Worker {
             Command::Discover(query) => {
                 self.shared.update(|s| s.view.catalog_loading = true);
                 let hardware = crate::hardware::desktop_platform(self.settings.runtime.gpu).ok();
-                let result = crate::catalog::search_for_hardware(&query, hardware.as_deref())
-                    .map_err(|e| e.to_string());
+                let result = crate::catalog::search_with_recommendation(
+                    &query,
+                    hardware.as_deref(),
+                    Some(recommendations::PREPARED_REPOSITORY),
+                ).map_err(|e| e.to_string());
                 self.shared.update(|s| s.view.catalog_loading = false);
                 let entries = result?;
-                self.catalog = entries
-                    .into_iter()
-                    .map(|entry| ModelView {
-                        id: format!("hub:{}", entry.id),
-                        name: entry.id.split_once('/').map_or(entry.id.as_str(), |(_, name)| name).into(),
-                        source: entry.id,
-                        metadata: ModelMetadata {
-                            author: entry.author,
-                            task: entry.task,
-                            license: entry.license,
-                            quantization: entry.quantization,
-                            hardware: entry.hardware,
-                            build_target_match: entry.build_target_match,
-                            revision: entry.revision,
-                            revision_commit: entry.revision_commit,
-                            revision_updated_at: entry.revision_updated_at,
-                            base_model: entry.base_model,
-                            context_tokens: entry.context_tokens,
-                            parameter_count: entry.parameter_count,
-                            revision_bytes: entry.revision_bytes,
-                            ..Default::default()
-                        },
-                        flags: 16,
-                        ..ModelView::default()
-                    })
-                    .collect();
+                self.catalog = entries.into_iter().map(ModelView::from).collect();
                 self.refresh()
             }
             Command::OpenModel(path) => {
@@ -1851,7 +1862,7 @@ fn catalog_with_library(
     models: &[ModelView],
     active: Option<&str>,
 ) -> Vec<ModelView> {
-    catalog
+    let mut results: Vec<_> = catalog
         .iter()
         .map(|candidate| {
             let installed = entries
@@ -1885,11 +1896,20 @@ fn catalog_with_library(
                 result.metadata.context_tokens = local.metadata.context_tokens;
                 result.metadata.hardware = local.metadata.hardware.clone();
                 result.metadata.rank_count = local.metadata.rank_count;
+                result.metadata.published_build = PublishedBuild::Unknown;
                 result.flags |= 1;
             }
             result
         })
-        .collect()
+        .collect();
+    // Preserve Hub popularity order within each group.
+    results.sort_by_key(|model| match model.metadata.published_build {
+        PublishedBuild::SingleGpu => 0,
+        PublishedBuild::Unknown if model.flags & 1 != 0 => 0,
+        PublishedBuild::Unknown => 1,
+        PublishedBuild::Unavailable(_) => 2,
+    });
+    results
 }
 
 fn apply_settings_to_server_config(settings: &Settings, config: &mut serde_json::Value) {
@@ -2007,6 +2027,28 @@ mod tests {
     }
 
     #[test]
+    fn discovery_groups_single_gpu_builds_before_unknown_and_unavailable_builds() {
+        let catalog = [
+            PublishedBuild::Unknown,
+            PublishedBuild::Unavailable("Other platform"),
+            PublishedBuild::SingleGpu,
+            PublishedBuild::Unknown,
+            PublishedBuild::SingleGpu,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, published_build)| ModelView {
+            id: index.to_string(),
+            metadata: ModelMetadata { published_build, ..Default::default() },
+            ..Default::default()
+        })
+        .collect::<Vec<_>>();
+        let results = catalog_with_library(&catalog, &[], &[], None);
+        let ids: Vec<_> = results.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(ids, ["2", "4", "0", "3", "1"]);
+    }
+
+    #[test]
     fn discovery_uses_acquisition_provenance_and_preserves_the_local_choice() {
         let repository = "publisher/Model-FLARE";
         let entries: Vec<_> = ["older", "selected", "unreadable"]
@@ -2047,7 +2089,14 @@ mod tests {
                 id: format!("hub:{source}"),
                 name: source.into(),
                 source: source.into(),
-                metadata: ModelMetadata { context_tokens: Some(1048576), hardware: "GB202".into(), build_target_match: Some(false), revision: "gb202".into(), revision_updated_at: "2026-11-05T18:06:29Z".into(), ..Default::default() },
+                metadata: ModelMetadata {
+                    context_tokens: Some(1048576),
+                    hardware: "GB202".into(),
+                    published_build: PublishedBuild::Unavailable("Other platform"),
+                    revision: "gb202".into(),
+                    revision_updated_at: "2026-11-05T18:06:29Z".into(),
+                    ..Default::default()
+                },
                 flags: 16,
                 ..Default::default()
             })
@@ -2057,7 +2106,8 @@ mod tests {
         assert_eq!(matched[0].id, "local:local-model@selected");
         assert_eq!(matched[0].metadata.context_tokens, Some(262144));
         assert_eq!(matched[0].metadata.hardware, "GB10");
-        assert_eq!(matched[0].metadata.build_target_match, Some(false));
+        assert_eq!(matched[0].metadata.published_build, PublishedBuild::Unknown);
+        assert_eq!(matched[1].metadata.published_build, PublishedBuild::Unavailable("Other platform"));
         assert_eq!(matched[0].metadata.rank_count, Some(1));
         assert_eq!(matched[0].metadata.revision, "gb202");
         assert_eq!(matched[0].metadata.revision_updated_at, "2026-11-05T18:06:29Z");
@@ -2634,7 +2684,48 @@ impl Worker {
                     .unwrap_or_default();
             }
         });
+        self.check_recommendation();
         Ok(())
+    }
+
+    fn check_recommendation(&mut self) {
+        if !self.sources.is_empty() || !self.catalog.is_empty() || self.settings.hub.offline
+            || self.recommendation_check.is_some() || self.shared.closing.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let gpu = self.settings.runtime.gpu;
+        let shared = self.shared.clone();
+        self.recommendation_check = thread::Builder::new()
+            .name("flare-recommendation".into())
+            .spawn(move || {
+                let entry = crate::hardware::desktop_platform(gpu).ok().and_then(|platform| {
+                    crate::catalog::recommendation(
+                        recommendations::PREPARED_REPOSITORY, &platform, &shared.closing,
+                    )
+                });
+                (gpu, entry)
+            })
+            .ok();
+    }
+
+    fn collect_recommendation(&mut self) {
+        let Some(check) = self.recommendation_check.take_if(|check| check.is_finished()) else {
+            return;
+        };
+        let Ok((gpu, entry)) = check.join() else { return; };
+        if gpu != self.settings.runtime.gpu {
+            self.check_recommendation();
+            return;
+        }
+        // A library change or a full Discover search takes precedence over the
+        // background lookup that started with an empty library.
+        if self.sources.is_empty() && self.catalog.is_empty() {
+            if let Some(entry) = entry {
+                self.catalog.push(ModelView::from(entry));
+                self.shared.update(|s| s.view.models = recommendations::catalog(&self.catalog));
+            }
+        }
     }
 
     fn attach_hub_metadata(&self, models: &mut [ModelView]) {
@@ -3391,6 +3482,9 @@ impl Worker {
         self.collect_downloads();
         if let Some(scan) = self.update_scan.take() {
             let _ = scan.worker.join();
+        }
+        if let Some(check) = self.recommendation_check.take() {
+            let _ = check.join();
         }
         while !self.shared.preview.is_closed() {
             thread::sleep(Duration::from_millis(5));

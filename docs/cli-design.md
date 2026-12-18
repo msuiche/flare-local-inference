@@ -389,11 +389,21 @@ from `ignition export` and `debug-serve`.
 flare download ORG/MODEL --gpus 0,1,2,3
 flare run ORG/MODEL@gb202 --filename model.safetensors --gpus 0,1,2,3
 ```
-Repositories hold prepared cores on GPU-platform revisions (`ga100`..`ga10b`,
-`gb10`..`gb300`). Auto-detection queries PCI IDs via NVML in a short-lived
-process without CUDA init (CUDA CC fallback for `ga10b`/`gb10b`); GPUs must be
-homogeneous, or pass `--revision` (works without GPUs). Any `gb*` revision
-retries `<revision>-tp1` on HTTP 404 (`ga*` does not retry). Primary selection ignores SHA-256 blobs and `*-data-NN-of-NN.safetensors`
+Repositories hold prepared cores on GPU platform revisions such as `ad102`,
+`ga100` and `gb202`. Auto-detection queries PCI IDs via NVML in a short-lived
+process without initializing CUDA. It falls back to CUDA compute capability for
+`ga10b` and `gb10b`. Select GPUs of one platform or pass `--revision`, which
+also works without GPUs.
+
+If the Hub returns HTTP 404 for an exact platform name in
+[`PLATFORMS`](../helios/src/core/naming.rs), Flare tries `<platform>-tp<K>`
+in descending order through `-tp1`. Flare starts at the largest requested
+`--tensor-parallel` size. Without that option it starts at the number of
+GPUs selected with `--gpus` or the detected compatible GPU count, with a
+minimum of one. A successful lookup or an error other than HTTP 404 stops
+the search.
+
+Primary selection ignores SHA-256 blobs and `*-data-NN-of-NN.safetensors`
 companions (multiple primaries need `--filename`); companions resolve from the
 primary's directory at the pinned commit. `--rank N` fetches only rank `N`'s
 payload closure for a single `--tensor-parallel` deployment (payload-format

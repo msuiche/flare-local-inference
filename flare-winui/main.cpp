@@ -167,13 +167,15 @@ struct ModelItem {
     uint64_t context_tokens{}, parameter_count{}, revision_bytes{};
     uint32_t rank_count{}, metadata_known{};
     std::wstring revision_updated_at;
-    bool published_build_mismatch{};
+    uint32_t published_build{};
+    std::wstring published_build_reason;
     std::string update_commit;
     std::wstring update_updated_at;
     std::wstring installed_updated_at;
     bool catalog() const { return (flags & FLARE_MODEL_CATALOG) != 0; }
     bool available() const { return (flags & (FLARE_MODEL_LOCAL | FLARE_MODEL_EXTERNAL)) != 0; }
     bool recommended() const { return (flags & FLARE_MODEL_RECOMMENDED) != 0; }
+    bool has_single_gpu_build() const { return published_build == FLARE_BUILD_SINGLE_GPU; }
     bool previous() const { return (flags & FLARE_MODEL_PREVIOUS) != 0; }
 };
 
@@ -324,7 +326,8 @@ struct DesktopApp : ApplicationT<DesktopApp, Markup::IXamlMetadataProvider> {
         clicked(L"DiscoverTab", [this] { select_source(true); });
         clicked(L"LibraryTab", [this] { select_source(false); });
         clicked(L"ViewDownloadsButton", [this] { select_page(2); });
-        clicked(L"DownloadsFindButton", [this] { select_source(true); select_page(1); });
+        for (auto name : { L"DownloadsFindButton", L"HomeDiscoverButton" })
+            clicked(name, [this] { select_source(true); select_page(1); });
         clicked(L"DownloadsClearFailedButton", [this] { accepted(flare_app_clear_failed_downloads(app_)); });
         clicked(L"CopyEndpointButton",[this]{if(endpoint_.empty())return;copy_text(endpoint_+L"/v1");copied_endpoint_=endpoint_;endpoint_copy_until_=std::chrono::steady_clock::now()+std::chrono::seconds(2);text(L"EndpointCopyStatus",L"Copied");});
         clicked(L"CopyErrorButton",[this]{
@@ -343,11 +346,19 @@ struct DesktopApp : ApplicationT<DesktopApp, Markup::IXamlMetadataProvider> {
         initialize_runtime_settings();
         control<TextBox>(L"ModelSearch").TextChanged([this](auto const&, auto const&) { model_fingerprint_.clear(); render_model_cards(); });
         control<TextBox>(L"ModelSearch").KeyDown([this](auto const&, auto const& args) { if (args.Key() == Windows::System::VirtualKey::Enter && discover_tab_) search_catalog(); });
-        control<GridView>(L"ModelList").SizeChanged([this](auto const&, auto const&) { resize_cards(); });
+        control<ListView>(L"ModelList").SizeChanged([this](auto const&, SizeChangedEventArgs const& args) {
+            auto columns = args.NewSize().Width >= 650 ? 2u : 1u;
+            if (model_columns_ != columns) {
+                model_columns_ = columns;
+                render_model_cards();
+            }
+        });
         for(auto name:{L"PrefillChart",L"GenerationChart",L"VerifyChart",L"DraftChart"})control<Canvas>(name).SizeChanged([this](auto const&, auto const&) { draw_chart(); });
         control<ComboBox>(L"DensityChoice").SelectionChanged([this](auto const&, auto const&) { apply_density(); });
-        control<CheckBox>(L"CompatibleFilter").Checked([this](auto const&,auto const&){filter_incompatible_=true;render_model_cards();});
-        control<CheckBox>(L"CompatibleFilter").Unchecked([this](auto const&,auto const&){filter_incompatible_=false;render_model_cards();});
+        auto filter = control<CheckBox>(L"CompatibleFilter");
+        filter.IsChecked(filter_for_pc());
+        filter.Checked([this](auto const&,auto const&){filter_for_pc()=true;render_model_cards();});
+        filter.Unchecked([this](auto const&,auto const&){filter_for_pc()=false;render_model_cards();});
         root_.ActualThemeChanged([this](auto const&, auto const&) { apply_caption_theme(); });
         root_.AllowDrop(true);
         root_.DragOver([](auto const&, DragEventArgs const& args) { if (args.DataView().Contains(Windows::ApplicationModel::DataTransfer::StandardDataFormats::StorageItems())) args.AcceptedOperation(Windows::ApplicationModel::DataTransfer::DataPackageOperation::Link); });
@@ -586,7 +597,7 @@ struct DesktopApp : ApplicationT<DesktopApp, Markup::IXamlMetadataProvider> {
         if (secondary) result.Style(theme_resources_.Lookup(box_value(L"Secondary")).as<Style>());
         return result;
     }
-    Border card(StackPanel const& content) {
+    Border card(UIElement const& content) {
         Border result;
         result.Style(theme_resources_.Lookup(box_value(L"Card")).as<Style>());
         result.Padding(Thickness{card_padding_,card_padding_,card_padding_,card_padding_});
@@ -664,8 +675,10 @@ struct DesktopApp : ApplicationT<DesktopApp, Markup::IXamlMetadataProvider> {
         auto lifetime=get_strong();
         ModalScope modal_scope{modal_open_};if(!modal_scope)co_return;try {auto modal=dialog(L"Hugging Face access");modal.Content(label(L"Public cores can be discovered without an account. Private and gated repositories require Hugging Face credentials configured for Flare. Publisher trust and license review remain separate from repository access.",14,true));co_await modal.ShowAsync();}catch(hresult_error const& error){show_error(std::wstring(error.message()));}
     }
+    bool& filter_for_pc() { return discover_tab_ ? filter_discovery_ : filter_library_; }
     void select_source(bool discover) {
         discover_tab_=discover;
+        control<CheckBox>(L"CompatibleFilter").IsChecked(filter_for_pc());
         control<TextBox>(L"ModelSearch").Text(L"");
         control<TextBox>(L"ModelSearch").PlaceholderText(discover?L"Search Hugging Face models":L"Search downloaded models");
         control<Button>(L"SearchButton").Visibility(discover?Visibility::Visible:Visibility::Collapsed);
@@ -702,7 +715,7 @@ struct DesktopApp : ApplicationT<DesktopApp, Markup::IXamlMetadataProvider> {
         auto workspace_padding=compact?16.0:24.0;
         control<Grid>(L"Workspace").Padding(Thickness{workspace_padding,workspace_padding,workspace_padding,workspace_padding});
         for(auto name:{L"MetricsCard",L"KVCacheCard",L"HostCacheCard",L"LoadingCard",L"MemoryCard",L"DownloadSummaryCard",L"DownloadsStorageCard",L"DisplayCard",L"SettingsStorageCard",L"ServerSettingsCard",L"MemorySettingsCard",L"LoadSettingsCard",L"PrefixSettingsCard",L"AdvancedSettingsCard"}) control<Border>(name).Padding(Thickness{card_padding_,card_padding_,card_padding_,card_padding_});
-        render_model_cards(); resize_cards();render_home_models();
+        render_model_cards();render_home_models();
         save_density();
     }
     void save_density() {
@@ -770,6 +783,7 @@ struct DesktopApp : ApplicationT<DesktopApp, Markup::IXamlMetadataProvider> {
     void render_models(flare_snapshot const* snapshot) {
         auto count = flare_snapshot_model_count(snapshot);
         std::wstring fingerprint = model_directory_ + (can_change_model_ ? L";enabled;" : L";disabled;");
+        if (catalog_loading_) fingerprint += L"searching;";
         std::vector<ModelItem> models;
         for (size_t i = 0; i < std::min(count, size_t{200}); ++i) {
             flare_model view{};
@@ -778,14 +792,15 @@ struct DesktopApp : ApplicationT<DesktopApp, Markup::IXamlMetadataProvider> {
             auto& item=models.back();item.author=wide(view.author);item.task=wide(view.task);item.license=wide(view.license);item.quantization=wide(view.quantization);item.hardware=wide(view.hardware);item.revision=wide(view.revision);item.revision_commit=wide(view.revision_commit);item.base_model=wide(view.base_model);
             item.context_tokens=view.context_tokens;item.parameter_count=view.parameter_count;item.revision_bytes=view.revision_bytes;item.rank_count=view.rank_count;item.metadata_known=view.metadata_known;
             item.revision_updated_at=wide(view.revision_updated_at);
-            item.published_build_mismatch=view.published_build_mismatch!=0;
+            item.published_build=view.published_build;
+            item.published_build_reason=wide(view.published_build_reason);
             item.update_commit=utf8(view.update_commit);
             item.update_updated_at=wide(view.update_updated_at);
             item.installed_updated_at=wide(view.installed_updated_at);
             for (auto field : { view.id, view.name, view.source, view.version, view.path, view.description, view.error }) fingerprint += std::to_wstring(field.length) + L":" + wide(field);
             for (auto field : { view.author, view.task, view.license, view.quantization, view.hardware, view.revision, view.revision_commit, view.base_model }) fingerprint += std::to_wstring(field.length) + L":" + wide(field);
-            for (auto field : {view.revision_updated_at, view.update_commit, view.update_updated_at, view.installed_updated_at}) fingerprint+=std::to_wstring(field.length)+L":"+wide(field);
-            fingerprint+=L"/"+std::to_wstring(view.published_build_mismatch);
+            for (auto field : {view.revision_updated_at, view.published_build_reason, view.update_commit, view.update_updated_at, view.installed_updated_at}) fingerprint+=std::to_wstring(field.length)+L":"+wide(field);
+            fingerprint+=L"/"+std::to_wstring(view.published_build);
             fingerprint += L"/"+std::to_wstring(view.context_tokens)+L"/"+std::to_wstring(view.parameter_count)+L"/"+std::to_wstring(view.revision_bytes)+L"/"+std::to_wstring(view.rank_count)+L"/"+std::to_wstring(view.metadata_known);
             fingerprint += L"/" + std::to_wstring(view.flags) + L"/" + std::to_wstring(view.logical_bytes) + L"/" + std::to_wstring(view.size_known) + L";";
         }
@@ -801,31 +816,45 @@ struct DesktopApp : ApplicationT<DesktopApp, Markup::IXamlMetadataProvider> {
     }
     void render_model_cards() {
         if (!root_) return;
-        auto list = control<GridView>(L"ModelList");
+        auto list = control<ListView>(L"ModelList");
         list.Items().Clear();
+        Grid row{nullptr};
         auto recommended=control<StackPanel>(L"RecommendedModelList");recommended.Children().Clear();
         auto query = std::wstring(control<TextBox>(L"ModelSearch").Text());
         std::transform(query.begin(), query.end(), query.begin(), [](wchar_t c){return static_cast<wchar_t>(std::towlower(c));});
-        size_t count = 0,recommended_count=0,other_count=0;
+        size_t count = 0,recommended_count=0,other_count=0,hidden=0;
         for (auto const& model : models_) {
             if (model.catalog() != discover_tab_) continue;
-            if(filter_incompatible_) {
-                if(model.catalog()&&!model.available()&&model.published_build_mismatch)continue;
-                auto match=compatibilities_.find(model.id);if(match!=compatibilities_.end()&&match->second==FLARE_COMPATIBILITY_INCOMPATIBLE)continue;
-            }
             auto searchable = model.name + L" " + model.description + L" " + model.source + L" " + model.author + L" " + model.task + L" " + model.quantization;
             std::transform(searchable.begin(), searchable.end(), searchable.begin(), [](wchar_t c){return static_cast<wchar_t>(std::towlower(c));});
             if (!query.empty() && searchable.find(query) == std::wstring::npos) continue;
+            if (filter_for_pc()) {
+                auto match = compatibilities_.find(model.id);
+                bool excluded = model.available()
+                    ? match != compatibilities_.end() && match->second == FLARE_COMPATIBILITY_INCOMPATIBLE
+                    : !model.has_single_gpu_build();
+                if (excluded) { ++hidden; continue; }
+            }
             ++count;
             if(discover_tab_&&model.recommended()){
                 recommended.Children().Append(home_model_card(model,L"ModelsRecommendedAction"+std::to_wstring(recommended_count++),true));
                 continue;
             }
-            ++other_count;
+            // Each list item measures one row, including any extra status or
+            // management controls on the taller card.
+            auto column = other_count++ % model_columns_;
+            if (column == 0) {
+                row = Grid();
+                row.ColumnSpacing(14);
+                row.Margin(Thickness{0,0,24,16});
+                for (uint32_t i = 0; i < model_columns_; ++i)
+                    row.ColumnDefinitions().Append(ColumnDefinition());
+                list.Items().Append(row);
+            }
             StackPanel content;
             content.Spacing(10);
             Grid hero;
-            hero.Height(62);
+            hero.MinHeight(62);
             hero.ColumnDefinitions().Append(ColumnDefinition());
             ColumnDefinition name_column; name_column.Width(GridLength{ 1, GridUnitType::Star }); hero.ColumnDefinitions().Append(name_column);
             hero.ColumnDefinitions().GetAt(0).Width(GridLength{44,GridUnitType::Pixel});
@@ -848,6 +877,7 @@ struct DesktopApp : ApplicationT<DesktopApp, Markup::IXamlMetadataProvider> {
             else if(model.metadata_known&FLARE_MODEL_REVISION_SIZE)model_fact(facts,L"Hub files",bytes(model.revision_bytes)+L" · "+model.revision);
             auto hardware=model.hardware;if(model.metadata_known&FLARE_MODEL_RANKS)hardware+=(hardware.empty()?L"":L" · ")+std::to_wstring(model.rank_count)+(model.rank_count==1?L" GPU":L" GPUs");
             if(!hardware.empty())model_fact(facts,model.available()?L"Core target":L"Builds",hardware);
+            if(model.catalog()&&!model.available())model_fact(facts,L"For this PC",model.published_build_reason);
             if(!model.license.empty())model_fact(facts,L"License",model.license);
             if (!model.catalog() && !model.version.empty()) {
                 model_fact(facts, L"Core version", model.version);
@@ -874,7 +904,8 @@ struct DesktopApp : ApplicationT<DesktopApp, Markup::IXamlMetadataProvider> {
             actions.Children().Append(action);
             const bool managed = !model.catalog() && (model.flags & FLARE_MODEL_LOCAL) && !model.version.empty();
             if (!managed && !model.update_commit.empty()) actions.Children().Append(model_update_button(model));
-            content.Children().Append(actions);
+            StackPanel commands; commands.Spacing(10);
+            commands.Children().Append(actions);
             if (managed) {
                 StackPanel management; management.Orientation(Orientation::Horizontal); management.Spacing(8);
                 if (!model.update_commit.empty()) management.Children().Append(model_update_button(model));
@@ -886,28 +917,31 @@ struct DesktopApp : ApplicationT<DesktopApp, Markup::IXamlMetadataProvider> {
                     confirm_delete_model(model, directory);
                 });
                 management.Children().Append(remove);
-                content.Children().Append(management);
+                commands.Children().Append(management);
             }
-            list.Items().Append(card(content));
+            Grid body; body.RowSpacing(10);
+            body.RowDefinitions().Append(RowDefinition());
+            RowDefinition footer; footer.Height(GridLength{1,GridUnitType::Auto});
+            body.RowDefinitions().Append(footer);
+            body.Children().Append(content);
+            Grid::SetRow(commands,1);
+            body.Children().Append(commands);
+            auto tile = card(body);
+            Grid::SetColumn(tile,static_cast<int32_t>(column));
+            row.Children().Append(tile);
         }
-        text(L"LibrarySummary",discover_tab_?L"Hugging Face · Prepared Flare cores":std::to_wstring(count)+(count==1?L" core on this PC":L" cores on this PC"));
+        auto summary = discover_tab_
+            ? L"Hugging Face · " + std::to_wstring(count) + (count==1 ? L" model" : L" models")
+            : std::to_wstring(count) + (count==1 ? L" core on this PC" : L" cores on this PC");
+        const bool searching = discover_tab_ && catalog_loading_;
+        if (searching && !count) summary = L"Hugging Face";
+        else if (hidden) summary += L" · " + std::to_wstring(hidden) + L" hidden";
+        text(L"LibrarySummary",summary);
         control<StackPanel>(L"RecommendedSection").Visibility(discover_tab_&&recommended_count?Visibility::Visible:Visibility::Collapsed);
         control<TextBlock>(L"RecommendedMoreLabel").Visibility(other_count?Visibility::Visible:Visibility::Collapsed);
-        control<StackPanel>(L"ModelsEmpty").Visibility(count?Visibility::Collapsed:Visibility::Visible);
-        text(L"ModelsEmptyTitle",discover_tab_?L"Find your next local model":L"Your local library is ready");
-        text(L"ModelsEmptyDetail",discover_tab_?L"Search Hugging Face for prepared Flare cores, or add a repository directly.":L"Open a downloaded core file or folder to use it in place.");
-        resize_cards();
-    }
-    void resize_cards() {
-        if (!root_) return;
-        auto list=control<GridView>(L"ModelList");
-        auto width=list.ActualWidth();
-        if(width<=0) return;
-        auto columns=width>=650?2.0:1.0;
-        constexpr double gap=14,scrollbar_space=24;
-        auto card_width=std::max(220.0,std::floor((width-scrollbar_space-gap*(columns-1))/columns));
-        control<StackPanel>(L"RecommendedSection").Width(card_width*columns+gap*(columns-1));
-        for(auto const& item:list.Items()) if(auto border=item.try_as<Border>()) { border.Width(card_width); border.Margin(Thickness{0,0,gap,16}); }
+        control<StackPanel>(L"ModelsEmpty").Visibility(count || searching ? Visibility::Collapsed : Visibility::Visible);
+        text(L"ModelsEmptyTitle",hidden?L"All results are hidden":discover_tab_?L"Find your next local model":L"Your local library is ready");
+        text(L"ModelsEmptyDetail",hidden?L"Clear “For this PC” to see all results and their requirements.":discover_tab_?L"Search Hugging Face for prepared Flare cores, or add a repository directly.":L"Open a downloaded core file or folder to use it in place.");
     }
 
     struct DownloadView { uint64_t id; StackPanel panel; TextBlock title, phase, detail; ProgressBar progress; Button pause,cancel,resume,use; std::string installed_model; };
@@ -1082,6 +1116,7 @@ struct DesktopApp : ApplicationT<DesktopApp, Markup::IXamlMetadataProvider> {
             flare_status status{};
             if (!flare_snapshot_status(snapshot.get(), &status)) { show_error(wide(flare_last_error())); return; }
             if(!control<InfoBar>(L"Notice").IsOpen())control<InfoBar>(L"Notice").Margin(Thickness{0,0,0,0});
+            catalog_loading_ = status.catalog_loading != 0;
             render_status(status);
             render_dashboard(snapshot.get(),status);
             update_runtime_settings(snapshot.get(),status);
@@ -1138,6 +1173,7 @@ struct DesktopApp : ApplicationT<DesktopApp, Markup::IXamlMetadataProvider> {
     std::vector<std::wstring> observed_steps_;
     std::unordered_map<std::string,uint32_t> compatibilities_;
     double card_padding_{16},chat_last_offset_{};
+    uint32_t model_columns_{1};
     uint64_t active_requests_{},waiting_requests_{};
     uint64_t chat_operation_{},chat_session_{UINT64_MAX},chat_conversation_{UINT64_MAX};
     std::wstring chat_error_,chat_submitted_text_;
@@ -1145,7 +1181,7 @@ struct DesktopApp : ApplicationT<DesktopApp, Markup::IXamlMetadataProvider> {
     bool chat_ready_{},chat_busy_{},chat_submit_pending_{},chat_stop_pending_{},chat_composing_{};
     bool chat_follow_{true},chat_scroll_pending_{},chat_auto_scrolling_{};
     bool modal_open_{},applying_preferences_{},preferences_pending_{},preferences_initialized_{},pending_compact_{},persisted_compact_{};
-    bool discover_tab_{true},catalog_requested_{},filter_incompatible_{},detail_open_{};
+    bool discover_tab_{true},catalog_requested_{},catalog_loading_{},filter_discovery_{true},filter_library_{},detail_open_{};
     bool home_inventory_pending_{true};
     bool runtime_settings_initialized_{},runtime_settings_applying_{},runtime_settings_dirty_{},runtime_settings_busy_{},runtime_reload_pending_{};
     uint64_t runtime_settings_operation_{};

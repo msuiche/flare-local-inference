@@ -79,7 +79,7 @@ mod tests {
         assert!(!is_recommended(&[]));
     }
     #[test]
-    fn recommendation_is_available_offline_without_invented_capabilities() {
+    fn offline_catalog_keeps_the_display_identity_with_unknown_gpu_support() {
         let entries = catalog(&[]);
         assert_eq!(entries.len(), 1);
         let model = &entries[0];
@@ -93,8 +93,32 @@ mod tests {
         assert_eq!(model.metadata.revision_bytes, None);
         assert!(model.metadata.revision_updated_at.is_empty());
         assert!(model.metadata.hardware.is_empty());
+        assert_eq!(
+            model.metadata.published_build,
+            crate::catalog::PublishedBuild::Unknown
+        );
         assert_eq!(model.metadata.author, "local-inference-lab");
         assert_eq!(model.metadata.base_model, DISPLAY_MODEL);
+    }
+    #[test]
+    fn selected_gpu_build_reaches_the_recommended_card_before_discovery() {
+        use crate::catalog::{CatalogEntry, PublishedBuild};
+
+        let entry = CatalogEntry {
+            id: PREPARED_REPOSITORY.into(),
+            hardware: "GB10".into(),
+            revision: "gb10".into(),
+            published_build: PublishedBuild::SingleGpu,
+            ..Default::default()
+        };
+        let models = catalog(&[ModelView::from(entry)]);
+        assert_eq!(models.len(), 1);
+        let model = &models[0];
+        assert_eq!(model.name, DISPLAY_MODEL);
+        assert_eq!(model.source, PREPARED_REPOSITORY);
+        assert_eq!(model.flags, 16 | RECOMMENDED);
+        assert_eq!(model.metadata.revision, "gb10");
+        assert_eq!(model.metadata.published_build, PublishedBuild::SingleGpu);
     }
     #[test]
     fn network_enrichment_is_preserved_and_recommendation_is_deduplicated() {
@@ -109,7 +133,7 @@ mod tests {
                 context_tokens: Some(262144),
                 revision_bytes: Some(123),
                 revision_updated_at: "2026-11-05T18:06:29Z".into(),
-                build_target_match: Some(false),
+                published_build: crate::catalog::PublishedBuild::Unavailable("Other platform"),
                 ..Default::default()
             },
             ..Default::default()
@@ -126,8 +150,14 @@ mod tests {
         assert_eq!(merged[0].metadata.license, "declared-license");
         assert_eq!(merged[0].metadata.context_tokens, Some(262144));
         assert_eq!(merged[0].metadata.revision_bytes, Some(123));
-        assert_eq!(merged[0].metadata.revision_updated_at, "2026-11-05T18:06:29Z");
-        assert_eq!(merged[0].metadata.build_target_match, Some(false));
+        assert_eq!(
+            merged[0].metadata.revision_updated_at,
+            "2026-11-05T18:06:29Z"
+        );
+        assert_eq!(
+            merged[0].metadata.published_build,
+            crate::catalog::PublishedBuild::Unavailable("Other platform")
+        );
         assert_eq!(merged[1].name, "other model");
     }
 }
@@ -182,7 +212,7 @@ mod cached_tests {
         assert_eq!(view.metadata.license, "");
     }
     #[test]
-    fn application_starts_with_an_offline_recommendation_without_a_cached_model() {
+    fn application_starts_with_the_catalog_identity_without_a_cached_model() {
         let temp = tempfile::tempdir().unwrap();
         let config = temp.path().join("config.toml");
         std::fs::write(

@@ -15,6 +15,7 @@
             bool hub_only=model.catalog()&&!model.available();
             if(hub_only) {
                 property(detail_rows_,L"Repository",model.source);
+                property(detail_rows_,L"For this PC",model.published_build_reason);
                 if(!model.author.empty())property(detail_rows_,L"Author",model.author);
                 if(!model.task.empty())property(detail_rows_,L"Task",model.task);
                 if(!model.base_model.empty())property(detail_rows_,L"Base model",model.base_model);

@@ -129,6 +129,8 @@ typedef struct flare_chat_message {
     flare_string role, content, reasoning, error;
     uint32_t cancelled;
 } flare_chat_message;
+/* Hub inventory hints are independent of verified local compatibility. */
+enum { FLARE_BUILD_UNKNOWN=0, FLARE_BUILD_SINGLE_GPU=1, FLARE_BUILD_UNAVAILABLE=2 };
 typedef struct flare_model {
     flare_string id;
     flare_string name;
@@ -145,7 +147,8 @@ typedef struct flare_model {
     uint32_t rank_count;
     uint32_t metadata_known;
     flare_string revision_updated_at;
-    uint32_t published_build_mismatch;
+    uint32_t published_build;
+    flare_string published_build_reason;
     flare_string update_commit, update_updated_at, installed_updated_at;
 } flare_model;
 typedef struct flare_model_update_check {
