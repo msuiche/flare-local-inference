@@ -13,7 +13,8 @@ Clients execute tools and return results in subsequent turns.
 | `POST /v1/completions` | Raw text or token IDs (optionally batched) | Text choices or completion SSE chunks |
 | `POST /v1/messages` | Anthropic messages and system blocks | Content blocks or named SSE events |
 | `POST /v1/messages/count_tokens` | Anthropic message request | Exact prepared input token count |
-| `POST /v1/responses` | Stateless Responses input items and instructions | Ordered output items or named SSE events |
+| `POST /v1/responses` | Responses input items, optional `previous_response_id`, `store` (default `false`), and `instructions` | Ordered output items or named SSE events |
+| `GET /v1/responses/{id}` / `DELETE /v1/responses/{id}` | Stored response ID (`store: true`) | Stored `response` object or `response.deleted` confirmation |
 | `GET /v1/responses` | WebSocket upgrade (`response.create`, `response.cancel`) | Named Responses JSON events over the persistent socket |
 | `POST /v1/systemone` / `POST /v1/decisions` | Structured classification questions | Exact-ID logprob probabilities and scores |
 | `POST /v1/images/generations` | Text prompt, `size` (`WxH` snapped to nearest prepared resolution or `auto`), steps, seed, format | Base64 PNG/JPEG/WebP JSON or progress/completion SSE |
@@ -600,11 +601,38 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   thinking blocks carry a `flare-thinking-v1:` local round-trip check (readable
   thinking from other providers replays normally).
 
-## Stateless Responses and WebSocket mode
+## Responses storage, chaining, and WebSocket mode
 
-`store` defaults to `false`; `store: true`, `conversation`, background
-requests, and automatic truncation are rejected. On HTTP `POST /v1/responses`,
-`previous_response_id` is also rejected (`unsupported_feature`).
+`store` defaults to `false` (explicit `null` normalizes to `false`);
+`conversation`, background requests, and automatic truncation are rejected.
+Setting `store: true` on HTTP `POST /v1/responses` (buffered JSON, streaming
+SSE, or `generate: false` warmup) or WebSocket `response.create` retains the
+completed or incomplete response in a bounded, process-local in-memory LRU and
+idle-TTL store (`1,024` entries, `256 MiB` estimated total bytes, `3,600 s`
+idle TTL, refreshed on lookup; `helios/src/server/responses.rs`). Entries are
+dropped on process restart, eviction, or expiration, and responses whose
+estimated size exceeds `256 MiB` are not retained. Failed and cancelled
+requests are never stored.
+
+Stored entries hold canonical conversation items (excluding per-request
+top-level `instructions`), a verified rendered-prompt prefix handle, and the
+serialized `response` object. `POST /v1/responses` and WebSocket
+`response.create` resolve `previous_response_id` (checking the WebSocket
+connection-local entry first when on a socket, then the server-wide store),
+splice only the delta `input` items, and reuse verified rendered token prefixes
+without re-tokenizing unchanged prior turns. Multiple responses may chain from
+the same `previous_response_id` to branch a conversation. A request with
+`store: false` may chain from a stored response without retaining its own
+output. Unresolved, expired, evicted, or deleted IDs fail with HTTP 400
+(`status: 400` WebSocket error event), `code: "previous_response_not_found"`,
+and `param: "previous_response_id"`.
+
+`GET /v1/responses/{id}` returns the stored `response` object (omitting the
+transient `timings` extension) or HTTP 404 `not_found_error`.
+`DELETE /v1/responses/{id}` removes the entry and returns
+`{"id": "...", "object": "response.deleted", "deleted": true}` (or HTTP 404
+`not_found_error`). Both routes require the configured serving API key and
+bypass generation admission slots.
 
 `GET /v1/responses` accepts authenticated WebSocket upgrades (bounded by
 `max_body_bytes` per frame/message). Clients send `{"type": "response.create",
@@ -615,33 +643,31 @@ JSON event stream (`response.created` through `response.completed`,
 Each `response.create` turn acquires an HTTP generation admission slot only while
 running (idle sockets hold no generation slots). Sending a second
 `response.create` while a response is already running emits a `status: 400`
-WebSocket error event while leaving the active turn and socket open. Each
-WebSocket connection retains at most one connection-local response entry (capped
-at `64 MiB`, dropped on disconnect, never shared across sockets or HTTP) holding
-canonical conversation items (excluding per-request top-level `instructions`) and
-a verified rendered-prompt prefix handle. The connection-local entry updates only
-after the terminal `response.completed` or `response.incomplete` event is sent;
-if the completed entry exceeds `64 MiB`, the connection-local entry is cleared so
-a subsequent chained turn returns `previous_response_not_found`. Chaining
-`previous_response_id` over the same socket splices only the delta `input` items
-and reuses verified rendered token prefixes without re-tokenizing unchanged prior
-turns; unresolved IDs return a WebSocket error event with `status: 400`,
-`code: "previous_response_not_found"`, and `param: "previous_response_id"`.
-Setting `generate: false` validates and tokenizes the request (updating the
-connection-local entry) without submitting GPU decode, completing with
-`output: []`. Sending `{"type": "response.cancel"}` while a turn is active
-cancels the active generation immediately, drains native work without modifying
-connection-local state, and emits `{"type": "response.cancelled",
+WebSocket error event while leaving the active turn and socket open. For
+`store: false` turns, each WebSocket connection retains at most one
+connection-local response entry (capped at `64 MiB`, dropped on disconnect, and
+never visible to other sockets or HTTP). The connection-local entry updates only
+after the terminal `response.completed` or `response.incomplete` event is sent.
+If a `store: false` entry exceeds `64 MiB`, the connection-local entry is
+cleared so a subsequent chained turn returns `previous_response_not_found`.
+Completing a `store: true` turn also clears the connection-local entry; those
+entries live exclusively in the server-wide store so deletion, expiration, and
+eviction invalidate chaining on the originating socket as well. Setting
+`generate: false` validates and tokenizes the request (updating retained state)
+without submitting GPU decode, completing with `output: []`. Sending `{"type": "response.cancel"}` while a
+turn is active cancels the active generation immediately, drains native work
+without modifying retained state, and emits `{"type": "response.cancelled",
 "sequence_number": N, "response": {"id": "...", "object": "response",
 "status": "cancelled"}}`; sending `response.cancel` when no response is active
 emits a `status: 400` WebSocket error event. Closing the socket cancels active
-generation immediately and drops connection-local state. Pre-generation WebSocket
-rejections emit `{"type": "error", "status": <HTTP status>, "error": {...}}`.
+generation immediately and drops connection-local state. Pre-generation
+WebSocket rejections emit `{"type": "error", "status": <HTTP status>,
+"error": {...}}`.
 
 Output items keep stable IDs across SSE and WebSocket events
 (`response.completed`, `response.incomplete`/`max_output_tokens`,
 `response.failed`, and WebSocket `response.cancelled`; no `[DONE]`). Responses
-echo `store: false`, `previous_response_id`, `tools`, and `text.format` (default
+echo `store`, `previous_response_id`, `tools`, and `text.format` (default
 `{"type":"text"}`); `function_call_output` / `custom_tool_call_output` honor
 optional boolean `is_error`. Readable reasoning emits as `reasoning_text` with
 empty summary; opaque encrypted-only histories are rejected. Plaintext

@@ -247,7 +247,7 @@ async fn read_ws_json(
 }
 
 #[tokio::test]
-async fn http_responses_remains_stateless_and_rejects_plain_get() {
+async fn http_responses_rejects_unknown_previous_id_unsupported_controls_and_plain_get() {
     let (sender, _receiver) = mpsc::sync_channel::<WorkerMessage>(4);
     let state = ws_test_state(sender, None);
     let app = router(state.clone(), &[], state.max_body_bytes);
@@ -258,17 +258,35 @@ async fn http_responses_remains_stateless_and_rejects_plain_get() {
     });
 
     for body in [
-        json!({"model": "qwen-worker-phases", "input": "hi", "store": true}),
-        json!({"model": "qwen-worker-phases", "input": "hi", "previous_response_id": "resp-1"}),
+        json!({"model": "qwen-worker-phases", "input": "hi", "background": true}),
+        json!({"model": "qwen-worker-phases", "input": "hi", "conversation": "c"}),
     ] {
         let (status, resp) = send_http(addr, "POST", "/v1/responses", Some(body), None).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{resp}");
         assert_eq!(resp["error"]["code"], "unsupported_feature", "{resp}");
     }
 
+    let (missing_status, missing_resp) = send_http(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(json!({"model": "qwen-worker-phases", "input": "hi", "previous_response_id": "resp-1"})),
+        None,
+    )
+    .await;
+    assert_eq!(missing_status, StatusCode::BAD_REQUEST, "{missing_resp}");
+    assert_eq!(missing_resp["error"]["code"], "previous_response_not_found");
+    assert_eq!(missing_resp["error"]["param"], "previous_response_id");
+
     let (get_status, get_resp) = send_http(addr, "GET", "/v1/responses", None, None).await;
     assert_eq!(get_status, StatusCode::BAD_REQUEST, "{get_resp}");
     assert_eq!(get_resp["error"]["code"], "invalid_request_error");
+
+    for method in ["GET", "DELETE"] {
+        let (status, resp) = send_http(addr, method, "/v1/responses/resp-missing", None, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method}: {resp}");
+        assert_eq!(resp["error"]["code"], "not_found_error");
+    }
 
     server_task.abort();
 }
@@ -315,12 +333,12 @@ async fn websocket_responses_multi_turn_tool_loop_local_cache_warmup_parity_and_
     let mut ws = idle_sockets.pop().unwrap();
     let mut ws2 = idle_sockets.pop().unwrap();
 
-    // store: true is rejected over WebSocket as well.
+    // background: true is rejected over WebSocket as well.
     ws.send(WsMessage::Text(
         json!({
             "type": "response.create",
             "model": "qwen-worker-phases",
-            "store": true,
+            "background": true,
             "input": "hi"
         })
         .to_string()
@@ -328,10 +346,10 @@ async fn websocket_responses_multi_turn_tool_loop_local_cache_warmup_parity_and_
     ))
     .await
     .unwrap();
-    let store_err = read_ws_json(&mut ws).await;
-    assert_eq!(store_err["type"], "error");
-    assert_eq!(store_err["status"], 400);
-    assert_eq!(store_err["error"]["code"], "unsupported_feature");
+    let bg_err = read_ws_json(&mut ws).await;
+    assert_eq!(bg_err["type"], "error");
+    assert_eq!(bg_err["status"], 400);
+    assert_eq!(bg_err["error"]["code"], "unsupported_feature");
 
     // 1. Warmup (`generate: false`) does not touch the worker and yields a chainable response ID.
     ws.send(WsMessage::Text(
@@ -1012,6 +1030,585 @@ async fn websocket_oversized_entry_clears_connection_local_cache() {
     assert_eq!(err_ev["error"]["code"], "previous_response_not_found");
 
     drop(ws);
+    let _ = state.shutdown_tx.send(true);
+    server_task.abort();
+}
+
+async fn send_http_raw(
+    addr: SocketAddr,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+    auth: Option<&str>,
+) -> (StatusCode, String) {
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let payload = body.as_ref().map(Value::to_string).unwrap_or_default();
+    let mut req = format!("{method} {uri} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
+    if let Some(token) = auth {
+        req.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
+    if body.is_some() {
+        req.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            payload.len()
+        ));
+    }
+    req.push_str("\r\n");
+    req.push_str(&payload);
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("missing HTTP header terminator");
+    let head = std::str::from_utf8(&raw[..split]).unwrap();
+    let status_code: u16 = head
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let body_bytes = &raw[split + 4..];
+    let decoded = if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        decode_chunked(body_bytes)
+    } else {
+        body_bytes.to_vec()
+    };
+    (
+        StatusCode::from_u16(status_code).unwrap(),
+        String::from_utf8(decoded).unwrap(),
+    )
+}
+
+fn parse_sse_data(body: &str) -> Vec<Value> {
+    body.lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|data| serde_json::from_str(data).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn http_stateful_responses_store_chain_branch_get_delete_and_auth() {
+    let (sender, receiver) = mpsc::sync_channel::<WorkerMessage>(16);
+    let state = ws_test_state(sender, Some("secret-key".into()));
+    let frontend = state.frontend.clone();
+    let app = router(state.clone(), &[], state.max_body_bytes);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let captured_prompts = Arc::new(Mutex::new(Vec::<Vec<u32>>::new()));
+    let worker_prompts = captured_prompts.clone();
+    let worker = thread::spawn(move || {
+        let replies = [
+            "ephemeral reply",
+            "<think>Need lookup.</think><tool_call><function=lookup><parameter=city>NYC</parameter></function></tool_call>",
+            "NYC is 65F.",
+            "Stateless baseline.",
+            "Branch answer.",
+            "Streamed branch.",
+            "Unstored leaf.",
+        ];
+        for reply in replies {
+            let Ok(message) = receiver.recv() else { break };
+            let incoming = message.into_text().remove(0);
+            worker_prompts
+                .lock()
+                .unwrap()
+                .push(incoming.prompt.tokens.clone());
+            feed_reply(incoming, &frontend, reply);
+        }
+    });
+
+    let auth = Some("secret-key");
+    // 1. Default store=false is not retained.
+    let (st, eph) = send_http(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(json!({"model": "qwen-worker-phases", "input": "hello"})),
+        auth,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{eph}");
+    assert_eq!(eph["store"], false);
+    let eph_id = eph["id"].as_str().unwrap();
+    let (st, _) = send_http(addr, "GET", &format!("/v1/responses/{eph_id}"), None, auth).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, _) = send_http(addr, "DELETE", &format!("/v1/responses/{eph_id}"), None, auth).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // 2. Warmup with store=true and generate=false is retained without invoking worker.
+    let (st, warmup) = send_http(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(json!({
+            "model": "qwen-worker-phases",
+            "instructions": "Be terse.",
+            "input": "Project context loaded.",
+            "generate": false,
+            "store": true
+        })),
+        auth,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{warmup}");
+    assert_eq!(warmup["store"], true);
+    assert_eq!(warmup["status"], "completed");
+    assert_eq!(warmup["output"], json!([]));
+    let warmup_id = warmup["id"].as_str().unwrap().to_owned();
+
+    // GET/DELETE require bearer authentication when api_key is configured.
+    let (st, _) = send_http(addr, "GET", &format!("/v1/responses/{warmup_id}"), None, None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _) = send_http(addr, "DELETE", &format!("/v1/responses/{warmup_id}"), None, None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // GET succeeds even while all generation ingress slots are exhausted.
+    let held_permits = state
+        .ingress_slots
+        .acquire_many(state.ingress_capacity as u32)
+        .await
+        .unwrap();
+    let (st, fetched_warmup) = send_http(
+        addr,
+        "GET",
+        &format!("/v1/responses/{warmup_id}"),
+        None,
+        auth,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{fetched_warmup}");
+    assert_eq!(fetched_warmup, warmup);
+    drop(held_permits);
+
+    let tools = json!([{
+        "type": "function",
+        "name": "lookup",
+        "description": "Look up weather.",
+        "parameters": {
+            "type": "object",
+            "properties": {"city": {"type": "string"}},
+            "required": ["city"]
+        }
+    }]);
+
+    // 3. Turn 1 chains from warmup with store=true and returns reasoning + tool call.
+    let (st, turn1) = send_http(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(json!({
+            "model": "qwen-worker-phases",
+            "store": true,
+            "previous_response_id": warmup_id,
+            "instructions": "Be terse.",
+            "input": "Check NYC.",
+            "tools": tools
+        })),
+        auth,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{turn1}");
+    assert_eq!(turn1["store"], true);
+    assert_eq!(turn1["previous_response_id"], warmup_id);
+    let turn1_id = turn1["id"].as_str().unwrap().to_owned();
+    let output1 = turn1["output"].as_array().unwrap();
+    let call_id = output1[1]["call_id"].as_str().unwrap().to_owned();
+
+    // 4. Turn 2 chains from turn1 with delta function_call_output only.
+    let (st, turn2) = send_http(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(json!({
+            "model": "qwen-worker-phases",
+            "store": true,
+            "previous_response_id": turn1_id,
+            "instructions": "Be terse.",
+            "input": [{"type": "function_call_output", "call_id": call_id, "output": "65F"}],
+            "tools": tools
+        })),
+        auth,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{turn2}");
+    assert_eq!(turn2["output"][0]["content"][0]["text"], "NYC is 65F.");
+    let turn2_id = turn2["id"].as_str().unwrap().to_owned();
+    let (st, fetched_turn2) =
+        send_http(addr, "GET", &format!("/v1/responses/{turn2_id}"), None, auth).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(fetched_turn2["id"], turn2_id);
+    assert_eq!(fetched_turn2["store"], true);
+    assert_eq!(fetched_turn2["output"], turn2["output"]);
+
+    // 5. Stateless baseline matching Turn 2 tokenizes identically.
+    let (st, _) = send_http(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(json!({
+            "model": "qwen-worker-phases",
+            "instructions": "Be terse.",
+            "input": [
+                {"type": "message", "role": "user", "content": "Project context loaded."},
+                {"type": "message", "role": "user", "content": "Check NYC."},
+                output1[0],
+                output1[1],
+                {"type": "function_call_output", "call_id": call_id, "output": "65F"}
+            ],
+            "tools": tools
+        })),
+        auth,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 6. Branching from earlier turn1_id remains valid after turn2 completed.
+    let (st, branch) = send_http(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(json!({
+            "model": "qwen-worker-phases",
+            "store": true,
+            "previous_response_id": turn1_id,
+            "instructions": "Be terse.",
+            "input": [{"type": "function_call_output", "call_id": call_id, "output": "70F"}],
+            "tools": tools
+        })),
+        auth,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{branch}");
+    assert_eq!(branch["previous_response_id"], turn1_id);
+
+    // 7. Streaming SSE with store=true emits store=true and retains the completed response.
+    let (st, sse_raw) = send_http_raw(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(json!({
+            "model": "qwen-worker-phases",
+            "stream": true,
+            "store": true,
+            "previous_response_id": turn1_id,
+            "input": [{"type": "function_call_output", "call_id": call_id, "output": "72F"}]
+        })),
+        auth,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{sse_raw}");
+    let sse_events = parse_sse_data(&sse_raw);
+    assert_eq!(sse_events[0]["type"], "response.created");
+    assert_eq!(sse_events[0]["response"]["store"], true);
+    let sse_done = sse_events
+        .iter()
+        .find(|ev| ev["type"] == "response.completed")
+        .expect("missing response.completed SSE event");
+    assert_eq!(sse_done["response"]["store"], true);
+    let sse_id = sse_done["response"]["id"].as_str().unwrap().to_owned();
+    let (st, fetched_sse) =
+        send_http(addr, "GET", &format!("/v1/responses/{sse_id}"), None, auth).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(fetched_sse["output"][0]["content"][0]["text"], "Streamed branch.");
+
+    // 8. store=false request can chain from a stored response without retaining itself.
+    let (st, leaf) = send_http(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(json!({
+            "model": "qwen-worker-phases",
+            "store": false,
+            "previous_response_id": sse_id,
+            "input": "one-off"
+        })),
+        auth,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{leaf}");
+    assert_eq!(leaf["store"], false);
+    let leaf_id = leaf["id"].as_str().unwrap();
+    let (st, _) = send_http(addr, "GET", &format!("/v1/responses/{leaf_id}"), None, auth).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // 9. DELETE removes the entry and blocks subsequent GET, DELETE, and chaining.
+    let (st, deleted) = send_http(
+        addr,
+        "DELETE",
+        &format!("/v1/responses/{turn1_id}"),
+        None,
+        auth,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{deleted}");
+    assert_eq!(
+        deleted,
+        json!({"id": turn1_id, "object": "response.deleted", "deleted": true})
+    );
+    let (st, _) = send_http(addr, "GET", &format!("/v1/responses/{turn1_id}"), None, auth).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, _) = send_http(addr, "DELETE", &format!("/v1/responses/{turn1_id}"), None, auth).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, err) = send_http(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(json!({
+            "model": "qwen-worker-phases",
+            "previous_response_id": turn1_id,
+            "input": "after delete"
+        })),
+        auth,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(err["error"]["code"], "previous_response_not_found");
+
+    worker.join().unwrap();
+    let prompts = captured_prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 7);
+    assert_eq!(
+        prompts[2], prompts[3],
+        "HTTP delta previous_response_id turn must tokenize identically to stateless full history"
+    );
+
+    let _ = state.shutdown_tx.send(true);
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn failed_http_and_websocket_store_true_cross_transport_behavior() {
+    let (sender, receiver) = mpsc::sync_channel::<WorkerMessage>(8);
+    let state = ws_test_state(sender, None);
+    let frontend = state.frontend.clone();
+    let app = router(state.clone(), &[], state.max_body_bytes);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let worker = thread::spawn(move || {
+        // 1. Fail the first HTTP store=true generation.
+        let failed = receiver.recv().unwrap().into_text().remove(0);
+        if let Some(admission) = failed.admission.lock().unwrap().take() {
+            let _ = admission.send(Ok(()));
+        }
+        let _ = failed
+            .events
+            .blocking_send(GenerationEvent::Error(crate::Error::execution(
+                crate::ExecutionError::Worker,
+                "boom",
+            )));
+        // 2. Complete the HTTP turn chained from the WebSocket store=true warmup.
+        let chained = receiver.recv().unwrap().into_text().remove(0);
+        feed_reply(chained, &frontend, "from http after ws");
+    });
+
+    // Failed store=true request must not retain an entry.
+    let failed_seq = state.ids.load(Ordering::Relaxed);
+    let (st, fail_body) = send_http(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(json!({"model": "qwen-worker-phases", "input": "fail", "store": true})),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{fail_body}");
+    let failed_id = format!("resp-{:016x}-{failed_seq}", state.run);
+    assert!(state.responses.get(&failed_id).is_none());
+
+    // WebSocket store=true warmup is visible via HTTP GET and chainable from HTTP.
+    let (mut ws, _) = connect_async(format!("ws://{addr}/v1/responses"))
+        .await
+        .unwrap();
+    ws.send(WsMessage::Text(
+        json!({
+            "type": "response.create",
+            "model": "qwen-worker-phases",
+            "generate": false,
+            "store": true,
+            "input": "shared context"
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let ws_id = loop {
+        let ev = read_ws_json(&mut ws).await;
+        if ev["type"] == "response.completed" {
+            assert_eq!(ev["response"]["store"], true);
+            break ev["response"]["id"].as_str().unwrap().to_owned();
+        }
+    };
+    drop(ws);
+
+    // Remains retrievable and chainable after the WebSocket disconnects.
+    let (st, fetched) = send_http(addr, "GET", &format!("/v1/responses/{ws_id}"), None, None).await;
+    assert_eq!(st, StatusCode::OK, "{fetched}");
+    assert_eq!(fetched["id"], ws_id);
+    assert_eq!(fetched["store"], true);
+
+    let (st, chained) = send_http(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(json!({
+            "model": "qwen-worker-phases",
+            "previous_response_id": ws_id,
+            "input": "follow up over http"
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{chained}");
+    assert_eq!(chained["output"][0]["content"][0]["text"], "from http after ws");
+
+    let (st, _) = send_http(addr, "GET", &format!("/v1/responses/{failed_id}"), None, None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_ne!(failed_id, ws_id);
+
+    // WebSocket store=false (default) warmup stays connection-local and is invisible over HTTP.
+    let (mut ws_local, _) = connect_async(format!("ws://{addr}/v1/responses"))
+        .await
+        .unwrap();
+    ws_local
+        .send(WsMessage::Text(
+            json!({
+                "type": "response.create",
+                "model": "qwen-worker-phases",
+                "generate": false,
+                "input": "local only"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let local_id = loop {
+        let ev = read_ws_json(&mut ws_local).await;
+        if ev["type"] == "response.completed" {
+            assert_eq!(ev["response"]["store"], false);
+            break ev["response"]["id"].as_str().unwrap().to_owned();
+        }
+    };
+    let (st, _) = send_http(addr, "GET", &format!("/v1/responses/{local_id}"), None, None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // A subsequent store=true turn on the same socket clears the connection-local
+    // cache and lives exclusively in ResponseStore: chaining works while present,
+    // and DELETE invalidates chaining on the originating socket (as well as the
+    // cleared prior store=false entry).
+    ws_local
+        .send(WsMessage::Text(
+            json!({
+                "type": "response.create",
+                "model": "qwen-worker-phases",
+                "generate": false,
+                "store": true,
+                "input": "stored on ws"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let ws_stored_id = loop {
+        let ev = read_ws_json(&mut ws_local).await;
+        if ev["type"] == "response.completed" {
+            assert_eq!(ev["response"]["store"], true);
+            break ev["response"]["id"].as_str().unwrap().to_owned();
+        }
+    };
+    ws_local
+        .send(WsMessage::Text(
+            json!({
+                "type": "response.create",
+                "model": "qwen-worker-phases",
+                "generate": false,
+                "previous_response_id": local_id,
+                "input": "stale local"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let stale_ev = read_ws_json(&mut ws_local).await;
+    assert_eq!(stale_ev["type"], "error");
+    assert_eq!(stale_ev["status"], 400);
+    assert_eq!(stale_ev["error"]["code"], "previous_response_not_found");
+
+    // Chaining from ws_stored_id succeeds via ResponseStore before DELETE.
+    ws_local
+        .send(WsMessage::Text(
+            json!({
+                "type": "response.create",
+                "model": "qwen-worker-phases",
+                "generate": false,
+                "store": true,
+                "previous_response_id": ws_stored_id,
+                "input": "still stored"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let ws_chained_id = loop {
+        let ev = read_ws_json(&mut ws_local).await;
+        if ev["type"] == "response.completed" {
+            assert_eq!(ev["response"]["previous_response_id"], ws_stored_id);
+            break ev["response"]["id"].as_str().unwrap().to_owned();
+        }
+    };
+
+    // Deleting the most recent store=true response must invalidate chaining on
+    // the originating socket (proving it was not duplicated into local_cache).
+    let (st, _) = send_http(
+        addr,
+        "DELETE",
+        &format!("/v1/responses/{ws_chained_id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    ws_local
+        .send(WsMessage::Text(
+            json!({
+                "type": "response.create",
+                "model": "qwen-worker-phases",
+                "generate": false,
+                "previous_response_id": ws_chained_id,
+                "input": "after delete"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let deleted_ev = read_ws_json(&mut ws_local).await;
+    assert_eq!(deleted_ev["type"], "error");
+    assert_eq!(deleted_ev["status"], 400);
+    assert_eq!(deleted_ev["error"]["code"], "previous_response_not_found");
+    drop(ws_local);
+
+    worker.join().unwrap();
     let _ = state.shutdown_tx.send(true);
     server_task.abort();
 }

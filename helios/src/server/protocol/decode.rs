@@ -854,9 +854,11 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
         &["logit_bias", "guided_json"],
     )?;
     let mut previous_response_id = None;
+    let mut store = false;
     let mut generate = true;
     if protocol == Protocol::Responses {
-        reject(&body, &["conversation", "background", "store"])?;
+        reject(&body, &["conversation", "background"])?;
+        store = flag(&body, "store", false)?;
         generate = flag(&body, "generate", true)?;
         previous_response_id = optional_id(&body, "previous_response_id")?;
         if previous_response_id.as_deref() == Some("") {
@@ -1061,6 +1063,7 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
         metadata: body.get("metadata").cloned().unwrap_or_else(|| json!({})),
         text_format,
         previous_response_id,
+        store,
         generate,
         instructions,
     })

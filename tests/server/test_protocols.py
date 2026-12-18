@@ -615,7 +615,7 @@ def test_stop_sequence_and_observations(clients):
 
 def test_unsupported_features_and_error_shapes(clients):
     _, _, http = clients
-    for extra in [{"store": True}, {"previous_response_id": "r"}, {"tool_choice": {"type": "function", "name": "lookup"}}, {"tools": [{"type": "function", **FUNCTION, "strict": True}]}]:
+    for extra in [{"background": True}, {"previous_response_id": "r"}, {"tool_choice": {"type": "function", "name": "lookup"}}, {"tools": [{"type": "function", **FUNCTION, "strict": True}]}]:
         response = http.post("/v1/responses", json={"input": "x", **extra})
         assert response.status_code == 400 and response.json()["error"]["type"] == "invalid_request_error"
     response = http.post("/v1/messages", content=b"{", headers={"anthropic-version": "2023-06-01"})

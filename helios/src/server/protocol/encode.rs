@@ -177,6 +177,7 @@ pub(crate) struct Encoder {
     completed_items: usize,
     incomplete_item: Option<usize>,
     previous_response_id: Option<String>,
+    store: bool,
 }
 impl Encoder {
     pub fn new(
@@ -241,10 +242,14 @@ impl Encoder {
             completed_items: 0,
             incomplete_item: None,
             previous_response_id: None,
+            store: false,
         }
     }
     pub fn set_previous_response_id(&mut self, previous_response_id: Option<String>) {
         self.previous_response_id = previous_response_id;
+    }
+    pub fn set_store(&mut self, store: bool) {
+        self.store = store;
     }
     pub fn assistant_message(&self) -> Option<crate::server::inference::Message> {
         use crate::server::inference::{Message, Part, Role};
@@ -1007,7 +1012,7 @@ impl Encoder {
                     .text_format
                     .clone()
                     .unwrap_or_else(|| json!({"type": "text"}));
-                json!({"id":self.id,"object":"response","created_at":self.created,"model":self.model,"status":if !complete{"in_progress"}else if incomplete{"incomplete"}else{"completed"},"error":null,"incomplete_details":if incomplete{json!({"reason":"max_output_tokens"})}else{Value::Null},"output":(0..self.outputs[0].blocks.len()).map(|i|self.item(i,complete)).collect::<Vec<_>>(),"usage":if complete{self.usage_value()}else{Value::Null},"store":false,"previous_response_id":self.previous_response_id,"metadata":self.metadata,"parallel_tool_calls":self.parallel_tool_calls,"tool_choice":tool_choice,"tools":self.responses_tools,"text":{"format":text_format}})
+                json!({"id":self.id,"object":"response","created_at":self.created,"model":self.model,"status":if !complete{"in_progress"}else if incomplete{"incomplete"}else{"completed"},"error":null,"incomplete_details":if incomplete{json!({"reason":"max_output_tokens"})}else{Value::Null},"output":(0..self.outputs[0].blocks.len()).map(|i|self.item(i,complete)).collect::<Vec<_>>(),"usage":if complete{self.usage_value()}else{Value::Null},"store":self.store,"previous_response_id":self.previous_response_id,"metadata":self.metadata,"parallel_tool_calls":self.parallel_tool_calls,"tool_choice":tool_choice,"tools":self.responses_tools,"text":{"format":text_format}})
             }
         }
     }

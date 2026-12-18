@@ -5,7 +5,7 @@
  */
 
 use super::protocol::{Encoder, Frame, PromptUsage, Protocol};
-use super::websocket::CachedResponse;
+use super::responses::CachedResponse;
 use super::*;
 use futures_util::{Stream, StreamExt};
 use std::{borrow::Cow, io::Read, pin::Pin, task::Poll};
@@ -277,6 +277,7 @@ fn splice_responses_conversation(
 fn finalize_cached_response(
     id: &str,
     capture_state: bool,
+    store_response: bool,
     encoder: &Encoder,
     canonical_conversation: &mut Vec<inference::Message>,
     prefix: Option<Arc<crate::frontend::RenderedPrefix>>,
@@ -287,10 +288,12 @@ fn finalize_cached_response(
     if let Some(assistant) = encoder.assistant_message() {
         push_or_merge_message(canonical_conversation, assistant);
     }
+    let response = store_response.then(|| encoder.response());
     Some(Arc::new(CachedResponse::new(
         id.to_owned(),
         std::mem::take(canonical_conversation),
         prefix,
+        response,
     )))
 }
 
@@ -348,17 +351,14 @@ pub(super) async fn start_generation(
         }
         let mut canonical_conversation = Vec::new();
         let mut previous_prefix = None;
+        let capture_state = protocol == Protocol::Responses && (is_websocket || decoded.store);
         if protocol == Protocol::Responses {
             if let Some(prev_id) = decoded.previous_response_id.as_deref() {
-                if !is_websocket {
-                    return Err(PreparationError::Failure(inference::unsupported(
-                        "previous_response_id is only supported over WebSocket GET /v1/responses",
-                    )));
-                }
                 let found = ws_local_cache
                     .as_ref()
                     .filter(|entry| entry.id == prev_id)
                     .cloned()
+                    .or_else(|| prepare_state.responses.get(prev_id))
                     .ok_or_else(|| PreparationError::PreviousResponseNotFound(prev_id.to_owned()))?;
                 let delta = match std::mem::replace(
                     &mut decoded.request.input,
@@ -375,7 +375,7 @@ pub(super) async fn start_generation(
                 canonical_conversation = canonical;
                 decoded.request.input = inference::Input::Conversation(full);
                 previous_prefix = found.prefix.clone();
-            } else if is_websocket {
+            } else if capture_state {
                 if let inference::Input::Conversation(messages) = &decoded.request.input {
                     let skip = usize::from(decoded.instructions.is_some());
                     canonical_conversation = messages.get(skip..).unwrap_or(&[]).to_vec();
@@ -436,7 +436,7 @@ pub(super) async fn start_generation(
             &decoded.request,
         )
         .map_err(preparation_error)?;
-        let capture_prefix = protocol == Protocol::Responses && is_websocket;
+        let capture_prefix = capture_state;
         let warmup_only = protocol == Protocol::Responses && !decoded.generate;
         let choices = decoded.request.choices;
         let prompt_count = size / choices;
@@ -651,7 +651,9 @@ pub(super) async fn start_generation(
         observation.include_usage,
         decoded.metadata,
     );
+    let store_response = protocol == Protocol::Responses && decoded.store;
     encoder.set_previous_response_id(decoded.previous_response_id);
+    encoder.set_store(store_response);
     encoder.set_text_format(decoded.text_format);
     encoder.set_logprobs(
         decoded.request.options.logprobs.clone(),
@@ -768,6 +770,7 @@ pub(super) async fn start_generation(
                         && let Some(cached) = finalize_cached_response(
                             &id,
                             capture_state,
+                            store_response,
                             &encoder,
                             &mut canonical_conversation,
                             captured_prefix.take(),
@@ -947,6 +950,7 @@ pub(super) async fn start_generation(
                         cached_ready = finalize_cached_response(
                             &id,
                             capture_state,
+                            store_response,
                             &encoder,
                             &mut canonical_conversation,
                             captured_prefix.take(),
@@ -1112,17 +1116,32 @@ pub(super) async fn generate(
     if streaming {
         let request_id = id.clone();
         let log_to_stderr = state.log_to_stderr;
+        let responses = state.responses.clone();
+        let mut pending_cache: Option<Arc<CachedResponse>> = None;
         let events = delivery.filter_map(move |event| {
             let event = match event {
+                Delivery::Cached(cached) => {
+                    pending_cache = Some(cached);
+                    None
+                }
                 Delivery::Frame(frame) => {
                     if super::latency::stream_text(&frame.data) { first_response.output(); }
+                    if matches!(
+                        frame.data.get("type").and_then(Value::as_str),
+                        Some("response.completed" | "response.incomplete")
+                    ) && let Some(cached) = pending_cache.take()
+                        && cached.response.is_some()
+                    {
+                        responses.insert(cached);
+                    }
                     Some(Ok::<_, Infallible>(frame.sse()))
                 }
                 Delivery::Failed(error, frame) => {
+                    pending_cache = None;
                     if log_to_stderr { log_failure(&request_id, "stream", &error); }
                     Some(Ok::<_, Infallible>(frame.sse()))
                 }
-                Delivery::Cached(_) | Delivery::Complete(_) => None,
+                Delivery::Complete(_) => None,
             };
             std::future::ready(event)
         });
@@ -1133,9 +1152,18 @@ pub(super) async fn generate(
             &id,
         )
     } else {
+        let mut pending_cache: Option<Arc<CachedResponse>> = None;
         while let Some(event) = delivery.next().await {
             match event {
+                Delivery::Cached(cached) => {
+                    pending_cache = Some(cached);
+                }
                 Delivery::Complete(body) => {
+                    if let Some(cached) = pending_cache.take()
+                        && cached.response.is_some()
+                    {
+                        state.responses.insert(cached);
+                    }
                     let visible = super::latency::response_text(&body);
                     let response = with_request_id(Json(body).into_response(), &id);
                     if !visible { return response; }
@@ -1147,7 +1175,7 @@ pub(super) async fn generate(
                     return Response::from_parts(parts, axum::body::Body::from_stream(body));
                 }
                 Delivery::Failed(e, _) => return rejection(&state, protocol, &id, "generation", e),
-                Delivery::Frame(_) | Delivery::Cached(_) => {}
+                Delivery::Frame(_) => {}
             }
         }
         error(

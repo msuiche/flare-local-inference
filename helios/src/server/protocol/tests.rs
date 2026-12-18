@@ -1062,7 +1062,6 @@ fn all_completion_prompt_forms_and_choice_counts() {
 #[test]
 fn unsupported_controls_are_rejected_before_generation() {
     for field in [
-        json!({"store":true}),
         json!({"conversation":"c"}),
         json!({"background":true}),
         json!({"previous_response_id":""}),
@@ -1093,6 +1092,7 @@ fn unsupported_controls_are_rejected_before_generation() {
     )
     .unwrap();
     assert!(!stateful.generate);
+    assert!(!stateful.store);
     assert_eq!(stateful.previous_response_id.as_deref(), Some("resp-1"));
     assert_eq!(stateful.instructions.as_deref(), Some("Be brief."));
     let Input::Conversation(delta) = stateful.request.input else {
@@ -1108,8 +1108,46 @@ fn unsupported_controls_are_rejected_before_generation() {
     )
     .unwrap();
     assert!(empty_delta.generate);
+    assert!(!empty_delta.store);
     assert_eq!(empty_delta.previous_response_id.as_deref(), Some("resp-1"));
     assert!(matches!(empty_delta.request.input, Input::Conversation(ref m) if m.is_empty()));
+
+    let stored = decode(
+        Protocol::Responses,
+        json!({"input": "save me", "store": true}),
+        false,
+    )
+    .unwrap();
+    assert!(stored.store);
+    let stored_null = decode(
+        Protocol::Responses,
+        json!({"input": "default false", "store": null}),
+        false,
+    )
+    .unwrap();
+    assert!(!stored_null.store);
+
+    let mut encoder = Encoder::new(
+        Protocol::Responses,
+        "resp-store-1".into(),
+        "test-model".into(),
+        1,
+        1,
+        vec![PromptUsage {
+            tokens: 2,
+            image_tokens: 0,
+        }],
+        vec![],
+        ToolChoice::Auto,
+        true,
+        false,
+        json!({}),
+    );
+    encoder.set_store(true);
+    let created = encoder.start();
+    assert_eq!(created[0].data["response"]["store"], true);
+    let _ = encoder.finish(0, Termination::Eos, 0, 0, None).unwrap();
+    assert_eq!(encoder.complete_response()["store"], true);
 
     for field in [
         json!({"suffix":"tail"}),

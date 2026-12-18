@@ -24,6 +24,7 @@ mod logprobs;
 mod protocol;
 mod request;
 pub use request::{PreparedRequest, prepare as prepare_request};
+mod responses;
 mod runtime;
 mod stops;
 mod audio;
@@ -390,6 +391,7 @@ struct HttpState {
     api_key: Option<String>,
     videos: Option<Arc<videos::VideoStore>>,
     voice_store: Option<Arc<audio::VoiceStore>>,
+    responses: Arc<responses::ResponseStore>,
     thinking_token_budget: Option<u32>,
     context_hint: String,
     capacity_hint: String,
@@ -781,6 +783,7 @@ impl Server {
             api_key: config.api_key.clone(),
             videos: video_store,
             voice_store,
+            responses: Arc::new(responses::ResponseStore::default()),
             thinking_token_budget: config.thinking_token_budget,
             context_hint: config.context_hint.clone(),
             capacity_hint: config.capacity_hint.clone(),
@@ -1139,6 +1142,10 @@ fn router(state: Arc<HttpState>, served_names: &[String], max_body_bytes: usize)
             MethodRouter::new()
                 .post(http::generate.layer(middleware::from_fn_with_state(state.clone(), admit_http)))
                 .get(websocket::responses_websocket),
+        )
+        .route(
+            "/v1/responses/{id}",
+            get(responses::retrieve).delete(responses::delete),
         )
         .route("/v1/systemone", post(protocol::decisions::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/decisions", post(protocol::decisions::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))

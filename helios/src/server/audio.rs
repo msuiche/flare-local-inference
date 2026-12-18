@@ -2735,6 +2735,7 @@ mod tests {
                 api_key: None,
                 videos: None,
                 voice_store: Some(store),
+                responses: Arc::new(crate::server::responses::ResponseStore::default()),
                 thinking_token_budget: None,
                 context_hint: String::new(),
                 capacity_hint: String::new(),

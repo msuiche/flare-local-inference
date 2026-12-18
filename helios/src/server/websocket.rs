@@ -7,8 +7,9 @@
 //! Persistent WebSocket transport for `GET /v1/responses` with connection-local
 //! continuation state (`previous_response_id`) dropped on disconnect.
 
-use super::{HttpState, admit_generation_with_wake, http, inference, protocol::Protocol};
-use crate::frontend::RenderedPrefix;
+use super::{
+    HttpState, admit_generation_with_wake, http, protocol::Protocol, responses::CachedResponse,
+};
 use axum::{
     extract::{
         State,
@@ -25,100 +26,9 @@ use std::{
 };
 use tokio::sync::watch;
 
-/// Maximum memory retained in a single WebSocket connection's 1-entry cache.
+/// Maximum memory retained in a single WebSocket connection's 1-entry cache for
+/// `store: false` responses.
 const WEBSOCKET_LOCAL_MAX_BYTES: usize = 64 * 1024 * 1024;
-
-/// Connection-scoped state for the most recent completed or incomplete response
-/// on one `GET /v1/responses` WebSocket. Dropped immediately on socket close.
-#[derive(Clone, Debug)]
-pub(super) struct CachedResponse {
-    pub id: String,
-    /// Canonical conversation items through this response's output, excluding
-    /// top-level `instructions` (which remain per-request).
-    pub conversation: Vec<inference::Message>,
-    /// Verified rendered prompt prefix handle for incremental delta tokenization.
-    pub prefix: Option<Arc<RenderedPrefix>>,
-    pub estimated_bytes: usize,
-}
-
-impl CachedResponse {
-    pub fn new(
-        id: String,
-        conversation: Vec<inference::Message>,
-        prefix: Option<Arc<RenderedPrefix>>,
-    ) -> Self {
-        let estimated_bytes = std::mem::size_of::<Self>()
-            + id.len()
-            + estimate_messages_bytes(&conversation)
-            + prefix.as_ref().map_or(0, |p| p.estimated_bytes());
-        Self {
-            id,
-            conversation,
-            prefix,
-            estimated_bytes,
-        }
-    }
-}
-
-fn estimate_messages_bytes(messages: &[inference::Message]) -> usize {
-    messages
-        .iter()
-        .map(|message| {
-            std::mem::size_of::<inference::Message>()
-                + message.phase.as_ref().map_or(0, String::len)
-                + message.parts.iter().map(estimate_part_bytes).sum::<usize>()
-        })
-        .sum()
-}
-
-fn estimate_part_bytes(part: &inference::Part) -> usize {
-    let base = std::mem::size_of::<inference::Part>();
-    match part {
-        inference::Part::Text(s)
-        | inference::Part::Image(s)
-        | inference::Part::Reasoning(s) => base + s.len(),
-        inference::Part::ToolCall {
-            id,
-            name,
-            arguments,
-            arguments_source,
-        } => {
-            base + id.as_ref().map_or(0, String::len)
-                + name.len()
-                + estimate_json_bytes(arguments)
-                + arguments_source.as_ref().map_or(0, String::len)
-        }
-        inference::Part::ToolResult {
-            id,
-            name,
-            content,
-            ..
-        } => {
-            base + id.as_ref().map_or(0, String::len)
-                + name.as_ref().map_or(0, String::len)
-                + content.iter().map(estimate_part_bytes).sum::<usize>()
-        }
-    }
-}
-
-fn estimate_json_bytes(value: &Value) -> usize {
-    match value {
-        Value::Null | Value::Bool(_) => 8,
-        Value::Number(_) => 16,
-        Value::String(s) => std::mem::size_of::<String>() + s.len(),
-        Value::Array(items) => {
-            std::mem::size_of::<Vec<Value>>()
-                + items.iter().map(estimate_json_bytes).sum::<usize>()
-        }
-        Value::Object(map) => {
-            std::mem::size_of::<serde_json::Map<String, Value>>()
-                + map
-                    .iter()
-                    .map(|(k, v)| std::mem::size_of::<String>() + k.len() + estimate_json_bytes(v))
-                    .sum::<usize>()
-        }
-    }
-}
 
 pub(super) fn non_websocket_error() -> Response {
     http::error(
@@ -372,6 +282,12 @@ async fn handle_text_frame(
                             frame.data.get("type").and_then(Value::as_str),
                             Some("response.completed" | "response.incomplete")
                         );
+                        if terminal
+                            && let Some(cached) = pending_cache.as_ref()
+                            && cached.response.is_some()
+                        {
+                            state.responses.insert(cached.clone());
+                        }
                         if socket
                             .send(Message::Text(frame.data.to_string().into()))
                             .await
@@ -381,7 +297,12 @@ async fn handle_text_frame(
                         }
                         if terminal {
                             if let Some(cached) = pending_cache.take() {
-                                if cached.estimated_bytes <= local_max_bytes {
+                                // `store: true` entries belong exclusively to `state.responses` so
+                                // deletion, expiration, and eviction invalidate chaining on this
+                                // socket; clear any prior connection-local `store: false` entry.
+                                if cached.response.is_none()
+                                    && cached.estimated_bytes <= local_max_bytes
+                                {
                                     *local_cache = Some(cached);
                                 } else {
                                     *local_cache = None;
