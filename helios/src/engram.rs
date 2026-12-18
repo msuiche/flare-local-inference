@@ -863,13 +863,22 @@ enum Requests {
     },
 }
 impl Requests {
+    /// Borrow the GPU-published mailbox sequence flag and target sequence when backed by device memory.
+    fn device_flag(&self) -> Option<(&AtomicU64, u64)> {
+        match self {
+            Self::Host(_) => None,
+            // SAFETY: `flag` is the 8-byte-aligned mapped host mailbox sequence word retained by
+            // `Transfers` until workers drain on close (or a live `AtomicU64` in tests).
+            Self::Device { flag, sequence, .. } => {
+                Some((unsafe { &*(*flag as *const AtomicU64) }, *sequence))
+            }
+        }
+    }
     /// Whether `read` would return without waiting for the graph to publish its ids.
     fn ready(&self) -> bool {
-        match self {
-            Self::Host(_) => true,
-            Self::Device { flag, sequence, .. } => {
-                unsafe { &*(*flag as *const AtomicU64) }.load(Ordering::Acquire) == *sequence
-            }
+        match self.device_flag() {
+            None => true,
+            Some((flag, sequence)) => flag.load(Ordering::Acquire) == sequence,
         }
     }
     fn rows(&self) -> usize {
@@ -932,6 +941,18 @@ impl Requests {
     }
 }
 
+/// Bounded hardware-wait timer (microseconds) for single-lane mailbox and mapped-host waits.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+const ENGRAM_MWAITX_LIMIT_US: u64 = 100;
+/// Short spin rounds before entering hardware `MWAITX`/`UMWAIT` so imminent mailbox publishes
+/// return without arming a monitor while still avoiding 4096-round spin heat.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+const ENGRAM_HW_WAIT_SPIN_ROUNDS: u32 = 64;
+/// Bounded hardware-wait timer (microseconds) for coalesced multi-lane mailbox waits so sibling
+/// lanes and cancellation are observed promptly even if the earliest lane arrives slightly later.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+const MULTI_LANE_MWAITX_LIMIT_US: u64 = 5;
+
 /// Coalesce spin window (microseconds) for multi-lane disk Engram batching.
 /// Sibling TP GPUs publish their mailbox flags within ~0.5 us of each other; 5 us captures
 /// all sibling ranks cleanly while bounding partial-arrival overhead.
@@ -976,7 +997,7 @@ fn published_park_ticks() -> u64 {
 #[derive(Default)]
 struct PublishedProbe {
     steps: AtomicU64,
-    /// Steps that took the `WFET` branch.
+    /// Steps that took a hardware-wait park branch (`WFET` on aarch64, `MWAITX`/`UMWAIT` on x86_64).
     parks: AtomicU64,
 }
 
@@ -1023,14 +1044,44 @@ fn published_wait_step(spins: &mut u32, park: impl FnOnce(u64)) {
     thread::yield_now();
 }
 
+/// Shared Linux x86_64 hardware-wait fast path for `wait_published_u64` and `wait_published_u32`.
+/// On bare-metal CPUs with AMD `MONITORX`/`MWAITX` or Intel `WAITPKG` (`UMONITOR`/`UMWAIT`),
+/// spins briefly and then parks coherently on the mailbox word; returns `false` when hardware
+/// wait is unavailable so callers fall back to `published_wait_step`.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[inline]
+fn try_wait_published_x86(spins: &mut u32, park: impl FnOnce()) -> bool {
+    if !crate::execution::host_wait::has_hw_wait() {
+        return false;
+    }
+    if *spins < ENGRAM_HW_WAIT_SPIN_ROUNDS {
+        std::hint::spin_loop();
+        *spins += 1;
+        return true;
+    }
+    #[cfg(test)]
+    probe_published(|probe| {
+        probe.steps.fetch_add(1, Ordering::Relaxed);
+        probe.parks.fetch_add(1, Ordering::Relaxed)
+    });
+    park();
+    true
+}
+
 /// One wait step for a 64-bit word the graph publishes from the GPU, after the caller saw `seen`.
-/// Past the spin phase, where `published_park_ticks` allows it, it parks in `WFET` with the
-/// exclusive monitor armed on `word`; the park returns at once if the whole word already differs
-/// from `seen`, and otherwise when a store may have changed it or the deadline
-/// (`PUBLISHED_WAIT_LIMIT_US`) passes. Elsewhere it yields. It never decides readiness: the
+/// Past the spin phase, where hardware parking is available (`WFET` on Linux aarch64 or
+/// `MWAITX`/`UMWAIT` on Linux x86_64), it parks with the monitor armed on `word`; the park returns
+/// at once if the whole word already differs from `seen`, and otherwise when a store may have
+/// changed it or the bounded timeout passes. Elsewhere it yields. It never decides readiness: the
 /// caller reloads the word with Acquire and rechecks cancellation after every step.
 #[inline]
 fn wait_published_u64(word: &AtomicU64, seen: u64, spins: &mut u32) {
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    if try_wait_published_x86(spins, || {
+        let _ = crate::execution::host_wait::wait_u64_change(word, seen, ENGRAM_MWAITX_LIMIT_US);
+    }) {
+        return;
+    }
     published_wait_step(spins, |deadline| {
         // SAFETY: `word` borrows a live AtomicU64, so it stays allocated for the call and is
         // naturally aligned; the callers document why it is Normal, CPU-coherent memory. The
@@ -1048,6 +1099,12 @@ fn wait_published_u64(word: &AtomicU64, seen: u64, spins: &mut u32) {
 /// `wait_published_u64` for a 32-bit word.
 #[inline]
 fn wait_published_u32(word: &AtomicU32, seen: u32, spins: &mut u32) {
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    if try_wait_published_x86(spins, || {
+        let _ = crate::execution::host_wait::wait_u32_change(word, seen, ENGRAM_MWAITX_LIMIT_US);
+    }) {
+        return;
+    }
     published_wait_step(spins, |deadline| {
         // SAFETY: as in `wait_published_u64`, for a live, naturally aligned AtomicU32.
         #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
@@ -2420,6 +2477,31 @@ fn run_multi_lane_worker<S: StagingSlot>(
                 }
             }
             Some(Err(())) => {
+                #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+                if crate::execution::host_wait::has_hw_wait() {
+                    if multi_lane_spins < ENGRAM_HW_WAIT_SPIN_ROUNDS {
+                        std::hint::spin_loop();
+                        multi_lane_spins += 1;
+                        continue;
+                    }
+                    if let Some((flag, _)) = held
+                        .iter()
+                        .min_by_key(|job| (job.sequence, job.lane))
+                        .and_then(|job| job.requests.device_flag())
+                    {
+                        let seen = flag.load(Ordering::Acquire);
+                        if !stop.load(Ordering::Acquire)
+                            && !held.iter().any(|job| job.requests.is_ready(stop))
+                        {
+                            let _ = crate::execution::host_wait::wait_u64_change(
+                                flag,
+                                seen,
+                                MULTI_LANE_MWAITX_LIMIT_US,
+                            );
+                        }
+                        continue;
+                    }
+                }
                 wait_backoff(&mut multi_lane_spins);
             }
         }
@@ -3546,15 +3628,18 @@ mod tests {
 
     #[test]
     fn published_word_waits_park_and_observe_stores_cancellation_and_retirement() {
-        // Where the readers park, the step that ran on the unchanged word must have parked in WFET.
+        // Where the readers park, the step that ran on the unchanged word must have taken a
+        // hardware-wait park (`WFET` on Linux aarch64, `MWAITX`/`UMWAIT` on Linux x86_64).
         #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
         let parks_expected = published_park_ticks() != 0;
-        #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        let parks_expected = crate::execution::host_wait::has_hw_wait();
+        #[cfg(not(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))))]
         let parks_expected = false;
         let check_parks = |probe: &PublishedProbe| {
             assert!(
                 !parks_expected || probe.parks.load(Ordering::Relaxed) > 0,
-                "no WFET park"
+                "expected hardware-wait park"
             );
         };
 
