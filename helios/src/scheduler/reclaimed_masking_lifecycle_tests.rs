@@ -512,7 +512,8 @@ impl Fixture {
                     panic!("expected demotion plan");
                 };
                 let (src, dst) = plan.pairs[0];
-                // Complete-page migration (`GraphExecutor::migrate_kv_pages`) overwrites
+                // Complete-page migration (`KvMigrationWorker` on local and threaded executors,
+                // `GraphExecutor::migrate_kv_pages` on multi-host parallel executors) overwrites
                 // all `plane.unit_bytes` on `dst` without pre-zeroing, clearing `dst`'s junk bit.
                 self.v_planes[dst.0 as usize] = self.v_planes[src.0 as usize];
                 self.junk_mask &= !(1u64 << dst.0);
@@ -526,11 +527,13 @@ impl Fixture {
             }
             12 => {
                 let dst = PageId(action[1] as u32);
-                let plan = self
+                let batch = self
                     .scheduler
                     .begin_device_promotion(self.cp, 1)
                     .unwrap()
                     .expect("expected promotion plan");
+                assert_eq!(batch.plans.len(), 1);
+                let plan = batch.plans.into_iter().next().unwrap();
                 assert_eq!(plan.pairs, vec![(self.cp_page(), dst)]);
                 self.migration = Some(ActiveMigration::Promote(plan));
             }
@@ -539,11 +542,23 @@ impl Fixture {
                     panic!("expected promotion plan");
                 };
                 let (src, dst) = plan.pairs[0];
-                // Complete-page migration (`GraphExecutor::migrate_kv_pages`) overwrites
+                // Complete-page migration (`KvMigrationWorker` on local and threaded executors,
+                // `GraphExecutor::migrate_kv_pages` on multi-host parallel executors) overwrites
                 // all `plane.unit_bytes` on `dst` without pre-zeroing, clearing `dst`'s junk bit.
                 self.v_planes[dst.0 as usize] = self.v_planes[src.0 as usize];
                 self.junk_mask &= !(1u64 << dst.0);
-                assert_eq!(self.scheduler.commit_device_promotion(plan).unwrap(), 1);
+                // `cp` is quiescent and unpinned by readers, so lenient commit moves its page.
+                let batch = KvPageMigrationBatch {
+                    pairs: plan.pairs.clone(),
+                    required_fence: plan.required_fence,
+                    plans: vec![plan],
+                };
+                assert_eq!(
+                    self.scheduler
+                        .commit_device_promotion_lenient(batch)
+                        .unwrap(),
+                    1
+                );
             }
             14 => {
                 let ActiveMigration::Promote(plan) = self.migration.take().unwrap() else {

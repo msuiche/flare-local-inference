@@ -248,15 +248,12 @@ impl RequestScheduler {
             (pages, 1)
         });
         let need_pages = decode + pages;
-        if snapshots == 0 && self.free_pages.len() >= need_pages {
+        if snapshots == 0 && self.free_writable_page_count() >= need_pages {
             #[cfg(test)]
             EXPORT_FITS_FAST_PATH_HITS.set(EXPORT_FITS_FAST_PATH_HITS.get() + 1);
             return self.cache.checkpoint(id).is_ok();
         }
-        let Ok(reclaimable) = self.cache.reclaimable_if_pinned(id) else {
-            return false;
-        };
-        self.projected_fits_after(&reclaimable, need_pages, snapshots)
+        self.reclaim_fits(Some(id), need_pages, snapshots)
     }
 }
 

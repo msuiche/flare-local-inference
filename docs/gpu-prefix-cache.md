@@ -136,12 +136,17 @@ independent of `page_tokens`, while prefix hashing uses fixed 64-token blocks.
 Complete pages hold immutable shared KV content; when `S % page_tokens != 0`,
 snapshot storage owns the whole physical tail page and restore copies it into a
 private allocation, while aligned maintenance never writes a shared full page.
-On two-tier KV pools (`device_pages < pages`), an idle, unpinned, GPU-quiescent
-checkpoint may migrate physical `PageId` backing between device VRAM
-(`0..device_pages`) and host-backed CUDA VMM (`device_pages..pages`, with any
-`Sizing.pin_in_device` KV planes remaining VRAM-resident across all page IDs)
-via `PrefixCheckpointCache::remap_tail_pages` after synchronized plane copies,
-preserving logical page order and KV contents.
+On two-tier KV pools (`device_pages < pages`), an unpinned checkpoint whose
+recorded GPU uses have completed may migrate physical `PageId` backing between
+device VRAM (`0..device_pages`) and host-backed CUDA VMM (`device_pages..pages`,
+with any `Sizing.pin_in_device` KV planes remaining VRAM-resident across all
+page IDs). The migration pins the checkpoint and copies its pages on a
+low-priority copy stream while other frames run;
+`PrefixCheckpointCache::remap_tail_pages` then swaps in the destination pages,
+preserving logical page order and KV contents, only when no other pin remains
+and every GPU use recorded on the checkpoint has completed. Otherwise the
+checkpoint keeps its source pages and the destination pages return to the free
+list.
 
 The continuation state pool reserves row `0` for the null state. For runtime
 concurrency `C` and maximum loaded verification width `W`, request slot `s` owns

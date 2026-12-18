@@ -29,7 +29,8 @@ Initial == [
     migSrc |-> 0,
     migDst |-> 0,
     freeMask |-> 14,
-    leakedMask |-> 0
+    leakedMask |-> 0,
+    badCommit |-> FALSE
 ]
 Init == state = Initial
 
@@ -43,22 +44,33 @@ BeginDemote(before, after) ==
     /\ before.cpPage \in DevicePages
     /\ UnaliasedHostFree(before) # {}
     /\ LET dst == MinOf(UnaliasedHostFree(before))
+           unquiescent == before.lastUse > before.done \/ before.cpPins # 0
        IN after = [before EXCEPT
               !.migDir = 1,
               !.migSrc = before.cpPage,
               !.migDst = dst,
               !.cpPins = @ + 1,
-              !.freeMask = Mask(Bits(before.freeMask) \ {dst})]
+              !.freeMask = Mask(Bits(before.freeMask) \ {dst}),
+              !.badCommit = @ \/ unquiescent]
 
 CommitDemote(before, after) ==
     /\ before.migDir = 1
-    /\ after = [before EXCEPT
-           !.migDir = 0,
-           !.migSrc = 0,
-           !.migDst = 0,
-           !.cpPins = @ - 1,
-           !.cpPage = before.migDst,
-           !.freeMask = Mask(Bits(before.freeMask) \cup {before.migSrc})]
+    /\ LET quiescent == before.cpPins = 1 /\ before.lastUse <= before.done
+           unquiescent == before.cpPins # 1 \/ before.lastUse > before.done
+       IN after = IF quiescent THEN [before EXCEPT
+              !.migDir = 0,
+              !.migSrc = 0,
+              !.migDst = 0,
+              !.cpPins = @ - 1,
+              !.cpPage = before.migDst,
+              !.freeMask = Mask(Bits(before.freeMask) \cup {before.migSrc}),
+              !.badCommit = @ \/ unquiescent]
+          ELSE [before EXCEPT
+              !.migDir = 0,
+              !.migSrc = 0,
+              !.migDst = 0,
+              !.cpPins = @ - 1,
+              !.freeMask = Mask(Bits(before.freeMask) \cup {before.migDst})]
 
 BeginPromote(before, after) ==
     /\ before.migDir = 0
@@ -67,22 +79,33 @@ BeginPromote(before, after) ==
     /\ before.cpPage \in HostPages
     /\ UnaliasedDeviceFree(before) # {}
     /\ LET dst == MinOf(UnaliasedDeviceFree(before))
+           unquiescent == before.lastUse > before.done \/ before.cpPins # 0
        IN after = [before EXCEPT
               !.migDir = 2,
               !.migSrc = before.cpPage,
               !.migDst = dst,
               !.cpPins = @ + 1,
-              !.freeMask = Mask(Bits(before.freeMask) \ {dst})]
+              !.freeMask = Mask(Bits(before.freeMask) \ {dst}),
+              !.badCommit = @ \/ unquiescent]
 
 CommitPromote(before, after) ==
     /\ before.migDir = 2
-    /\ after = [before EXCEPT
-           !.migDir = 0,
-           !.migSrc = 0,
-           !.migDst = 0,
-           !.cpPins = @ - 1,
-           !.cpPage = before.migDst,
-           !.freeMask = Mask(Bits(before.freeMask) \cup {before.migSrc})]
+    /\ LET quiescent == before.cpPins = 1 /\ before.lastUse <= before.done
+           unquiescent == before.cpPins # 1 \/ before.lastUse > before.done
+       IN after = IF quiescent THEN [before EXCEPT
+              !.migDir = 0,
+              !.migSrc = 0,
+              !.migDst = 0,
+              !.cpPins = @ - 1,
+              !.cpPage = before.migDst,
+              !.freeMask = Mask(Bits(before.freeMask) \cup {before.migSrc}),
+              !.badCommit = @ \/ unquiescent]
+          ELSE [before EXCEPT
+              !.migDir = 0,
+              !.migSrc = 0,
+              !.migDst = 0,
+              !.cpPins = @ - 1,
+              !.freeMask = Mask(Bits(before.freeMask) \cup {before.migDst})]
 
 AbortDrained(before, after) ==
     /\ before.migDir \in {1, 2}
@@ -104,7 +127,6 @@ AbortUnconfirmed(before, after) ==
 
 PinReader(before, after) ==
     /\ before.readerPin = 0
-    /\ before.migDir = 0
     /\ after = [before EXCEPT !.readerPin = 1, !.cpPins = @ + 1]
 
 UseReader(before, after, fence) ==
@@ -144,6 +166,7 @@ WellTyped(st) ==
     /\ st.migDst \in Pages
     /\ st.freeMask \in 0..31
     /\ st.leakedMask \in 0..31
+    /\ st.badCommit \in BOOLEAN
 
 ReservedSet(st) == IF st.migDir # 0 THEN {st.migDst} ELSE {}
 
@@ -172,7 +195,7 @@ MigrationHoldsPinAndTierAt(st) ==
     /\ (st.migDir = 2 => st.migSrc = st.cpPage /\ st.migSrc \in HostPages /\ st.migDst \in DevicePages)
 
 MigrationRequiresQuiescenceAt(st) ==
-    st.migDir # 0 => st.lastUse <= st.done
+    ~st.badCommit
 
 AliasedPageNeverMigratedAt(st) ==
     /\ st.cpPage # AliasedPage
@@ -193,10 +216,11 @@ MigrationRequiresQuiescence == MigrationRequiresQuiescenceAt(state)
 AliasedPageNeverMigrated == AliasedPageNeverMigratedAt(state)
 
 Projection(st) == <<st.done, st.lastUse, st.cpPage, st.cpPins, st.readerPin,
-                    st.migDir, st.migSrc, st.migDst, st.freeMask, st.leakedMask>>
+                    st.migDir, st.migSrc, st.migDst, st.freeMask, st.leakedMask,
+                    IF st.badCommit THEN 1 ELSE 0>>
 Decode(v) == [done |-> v[1], lastUse |-> v[2], cpPage |-> v[3], cpPins |-> v[4],
               readerPin |-> v[5], migDir |-> v[6], migSrc |-> v[7], migDst |-> v[8],
-              freeMask |-> v[9], leakedMask |-> v[10]]
+              freeMask |-> v[9], leakedMask |-> v[10], badCommit |-> v[11] = 1]
 ObservedState(v) == Decode(v)
 
 AllowedEdge(edge) ==

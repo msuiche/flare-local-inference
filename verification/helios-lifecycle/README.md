@@ -184,24 +184,49 @@ two-deep pipelining, explicit post-commit local CUDA launch (`LaunchingLocal`),
 backpressure cancellation, parity-slot reuse while an earlier committed frame
 remains in flight, peer validation failure during a pipelined second step,
 post-commit local submission failure, and in-flight drain before close.
+It also covers up to two asynchronous KV page migrations published through the
+ring's migration job slot. Rank zero publishes a migration between steps while
+frames remain in flight and tracks at most one migration at a time
+(`InFlightThreadedMigration`); each peer starts the copy without blocking its
+loop, keeps observing steps, and replies from its loop or, after drain, once its
+frames have drained. A reply covers success and drained copy failure alike. An
+undrained copy failure replies and then exits the peer, which drains submitted
+frames and abandons; rank zero then fails the migration, poisons, and drains the
+surviving peers. When rank zero's migration response deadline expires while a
+peer has not replied and no peer has exited, rank zero likewise poisons and
+drains the peers; a peer still copying replies after its frames drain and
+closes only once its copy finished. Rank zero completes a migration only after
+every peer replied, and it requests a clean drain only once no migration is in
+flight.
 Invariants require every-peer readiness before commit (`CommitRequiresEveryPeer`),
 peer `Commit` publication before rank-zero local CUDA launch
 (`CommitBeforeLocalLaunch`), conflict-free parity-slot reuse (`SlotReuseSafe`),
 observation of committed decisions before drain (`NoStrandedCollective`),
-draining in-flight GPU work before peer close (`NoAbandonedInFlightWork`), and
-bounded ordered execution windows (`WindowAndOrder`).
+draining in-flight GPU work and in-flight migrations before peer close
+(`NoAbandonedInFlightWork`), bounded ordered execution windows
+(`WindowAndOrder`), one unacknowledged migration at a time with completion only
+after every peer reply (`MigrationSerialized`), and no step prepared after an
+undrained peer migration failure (`UndrainedMigrationStopsServing`).
 
 `execution::threaded::tests::dispatch_ring_matches_model_edges` drives both live
 multi-thread runs of the production `coordinate_step` orchestrator (including a
-blocking cross-rank collective barrier across all 18 model actions) and the
-complete reachable state graph of the `DispatchRing` atomics and
-`drain_outstanding_frames` helper across two peers and three epochs, emitting an
-18-integer projection checked against `DispatchRing.AllowedEdge`. Both TLA+ model mutations, a synthetic observed-edge
-`SlotReuseSafe` violation check, and Rust source mutations in `check.py --mutations`
-verify that checking `drain` before `decision`, abandoning in-flight work on drain,
-accepting partial peer readiness, checking peer acks before `peer_exited`, committing
-without re-checking `peer_exited`, or calling rank-zero local submission before
-publishing peer `Commit` is caught immediately.
+blocking cross-rank collective barrier) and the complete reachable state graph
+of the `DispatchRing` atomics and `drain_outstanding_frames` helper across two
+peers, three epochs, and two migrations, emitting a 24-integer projection
+checked against `DispatchRing.AllowedEdge`. The exploration must publish a
+migration while frames are in flight, drain a peer whose migration is still in
+flight, fail a peer migration undrained, and expire rank zero's migration
+response deadline with a reply missing. TLA+ model mutations, a synthetic
+observed-edge `SlotReuseSafe` violation check, and Rust source mutations in
+`check.py --mutations` verify that checking `drain` before `decision`,
+abandoning in-flight work on drain, accepting partial peer readiness, checking
+peer acks before `peer_exited`, committing without re-checking `peer_exited`,
+calling rank-zero local submission before publishing peer `Commit`, publishing a
+second migration while one is in flight, completing a migration before every
+peer replied, ending a timed-out migration without draining the peers, keeping
+a peer serving after an undrained migration failure,
+closing a peer with a migration in flight, or dropping a drained migration error
+from `ThreadedCoordinator::close` is caught immediately.
 
 The commitment transition represents the marker set after successful peer
 dispatch and local submission. CPU exploration checks its eligibility predicate;
@@ -314,7 +339,7 @@ in `helios/src/cache.rs`, replacing `retain_snapshot`'s atomic `immediate = true
 quote with an `immediate = false` eviction loop, or bypassing the `deferred_prefill`
 guard fails this suite.
 
-In an idle worktree, add `--mutations` to verify deliberate model and Rust guard faults (retirement fencing, generation checks, unconfirmed drain, rank readiness/completion/commit ordering, `DispatchRing` `drain`-before-`decision`/`peer_exited`, protected-token budget & atomic `retain_snapshot` quote, `deferred_prefill` guard, seven packed-prefill guards covering image-lane rejection / aggregate token cap / non-terminal classification / sequential `SnapshotQuotePool` / cumulative `wait_snapshots` Anchor wait / simulated victim eviction / aliased backing pages, inherited cache fences, offload aggregation, speculative pending bounds, full-lane page reservation, and response producer/reader permit ownership). The runner mutates Rust source, requires behavioral failure, restores source, and reruns the clean conformance suite.
+In an idle worktree, add `--mutations` to verify deliberate model and Rust guard faults (retirement fencing, generation checks, unconfirmed drain, rank readiness/completion/commit ordering, `DispatchRing` `drain`-before-`decision`/`peer_exited`, protected-token budget & atomic `retain_snapshot` quote, `deferred_prefill` guard, seven packed-prefill guards covering image-lane rejection / aggregate token cap / non-terminal classification / sequential `SnapshotQuotePool` / cumulative `wait_snapshots` Anchor wait / simulated victim eviction / aliased backing pages, inherited cache fences, offload aggregation, speculative pending bounds, full-lane page reservation, proactive demotion exhaustion, and response producer/reader permit ownership). The runner mutates Rust source, requires behavioral failure, restores source, and reruns the clean conformance suite.
 
 ## TLA+ models and Rust conformance
 
@@ -498,20 +523,20 @@ Automatic safety, overflow, and unwinding checks remain enabled. Vector geometri
 
 ## Two-tier KV page migration
 
-`KvMigration.tla` checks bounded two-tier KV checkpoint page migration across five physical pages (device VRAM `{0, 1}` and host VMM `{2, 3, 4}`, with page `4` snapshot-aliased) and one published checkpoint under concurrent reader pinning, GPU last-use fencing, completion advancement, demotion/promotion commit (`remap_tail_pages`), drained abort (`abort_kv_migration(..., true)`), and unconfirmed-drain abort (`abort_kv_migration(..., false)`).
+`KvMigration.tla` checks bounded two-tier KV checkpoint page migration across five physical pages (device VRAM `{0, 1}` and host VMM `{2, 3, 4}`, with page `4` snapshot-aliased) and one published checkpoint under concurrent reader pinning, GPU last-use fencing, completion advancement, lenient demotion/promotion commit (`remap_tail_pages`), drained abort (`abort_kv_migration(..., true)`), and unconfirmed-drain abort (`abort_kv_migration(..., false)`). Migrations copy asynchronously while frames run, so a reader may pin or use the source checkpoint after the copy begins. A commit remaps the checkpoint only when the migration holds its sole pin and every recorded use has completed; otherwise it keeps the source pages and returns the destination pages to `free_pages`.
 
 | Model operation | Rust implementation |
 |---|---|
-| `BeginDemote`, `CommitDemote` | `RequestScheduler::begin_device_demotion`, `commit_device_demotion`, `PrefixCheckpointCache::remap_tail_pages` |
-| `BeginPromote`, `CommitPromote` | `RequestScheduler::begin_device_promotion`, `commit_device_promotion`, `PrefixCheckpointCache::remap_tail_pages` |
+| `BeginDemote`, `CommitDemote` | `RequestScheduler::begin_device_demotion`, `commit_device_demotion_batch_lenient`, `PrefixCheckpointCache::remap_tail_pages` |
+| `BeginPromote`, `CommitPromote` | `RequestScheduler::begin_device_promotion`, `commit_device_promotion_lenient`, `PrefixCheckpointCache::remap_tail_pages` |
 | `AbortDrained`, `AbortUnconfirmed` | `RequestScheduler::abort_kv_migration(plan, true/false)` |
 | `PinReader`, `UseReader`, `UnpinReader`, `Complete` | `PrefixCheckpointCache::pin`, `mark_used`, `unpin`, `advance_completed` |
 
-The invariants require exact physical page conservation and disjointness across checkpoint ownership, `free_pages`, reserved migration destinations, and unconfirmed-abort quarantined pages (`PagePartition`), checkpoint pin retention and tier direction during migration (`MigrationHoldsPinAndTier`), GPU quiescence before migration (`MigrationRequiresQuiescence`), and exclusion of snapshot-aliased pages (`AliasedPageNeverMigrated`). `scheduler::kv_migration_lifecycle_tests::kv_migration_matches_model` explores reachable scheduler transitions, asserts transactional rejection of pinned/non-quiescent `remap_tail_pages` and snapshot-aliased destinations, and emits 10-integer observed edges checked against `KvMigration.tla`.
+The invariants require exact physical page conservation and disjointness across checkpoint ownership, `free_pages`, reserved migration destinations, and unconfirmed-abort quarantined pages (`PagePartition`), checkpoint pin retention and tier direction during migration (`MigrationHoldsPinAndTier`), migration start and remapping commit only on a quiescent checkpoint (`MigrationRequiresQuiescence`), and exclusion of snapshot-aliased pages (`AliasedPageNeverMigrated`). `scheduler::kv_migration_lifecycle_tests::kv_migration_matches_model` explores reachable scheduler transitions, asserts transactional rejection of pinned/non-quiescent `remap_tail_pages` and snapshot-aliased destinations, and emits 11-integer observed edges checked against `KvMigration.tla`. For both demotion and promotion, `check.py --mutations` drops the quiescence condition from the begin and commit actions and the pin increment from the begin action, and expects `MigrationRequiresQuiescence` or `MigrationHoldsPinAndTier` to fail. The serving worker attempts a background proactive demotion on each loop iteration; after an attempt finds no batch, it skips the prefix-tree scan until the loop makes progress, admits an admin command, or handles sleep. `server::runtime::phase_tests::async_kv_migration_promotes_and_proactively_demotes_under_continuous_active_load` checks that an attempt with every device checkpoint pinned suppresses rescans after the pins drop until progress clears the exhaustion, and `check.py --mutations` removes the exhaustion guard or its setter and expects that test to fail.
 
 ## Reclaimed snapshot-aliased KV page read-side masking
 
-`ReclaimedPageMasking.tla` / `ReclaimedPageMasking.cfg` models bounded KV page reuse after releasing snapshot-aliased pages without zeroing (`Refs #116`). Across three physical pages (`{0, 1}` device VRAM, `{2}` host VMM; snapshots `0` and `1` aliasing pages `1` and `2`), releasing a snapshot returns its aliased page directly to `free_pages` with arbitrary non-FP8 row bytes (`junkMask`, e.g. `0x7F`/`0xFF` FP8 E4M3FN NaN) left in place. Subsequent GPU request allocations (`CommitReuse`), `HostStore::fetch` prefix restores (`BeginHostRestore` / `FinishHostRestore`), and complete-page two-tier device↔host migrations (`BeginDemote`/`CommitDemote`, `BeginPromote`/`CommitPromote`) reuse dirty destinations without pre-zeroing: complete-page writes and checkpoint migrations (`cache.rs`, `GraphExecutor::migrate_kv_pages`) overwrite all destination `plane.unit_bytes` and clear the destination page's `junkMask` bit, whereas partial GPU request allocations and partial restores retain unwritten junk bytes in slots at or past the valid token length.
+`ReclaimedPageMasking.tla` / `ReclaimedPageMasking.cfg` models bounded KV page reuse after releasing snapshot-aliased pages without zeroing (`Refs #116`). Across three physical pages (`{0, 1}` device VRAM, `{2}` host VMM; snapshots `0` and `1` aliasing pages `1` and `2`), releasing a snapshot returns its aliased page directly to `free_pages` with arbitrary non-FP8 row bytes (`junkMask`, e.g. `0x7F`/`0xFF` FP8 E4M3FN NaN) left in place. Subsequent GPU request allocations (`CommitReuse`), `HostStore::fetch` prefix restores (`BeginHostRestore` / `FinishHostRestore`), and complete-page two-tier device↔host migrations (`BeginDemote`/`CommitDemote`, `BeginPromote`/`CommitPromote`) reuse dirty destinations without pre-zeroing: complete-page writes and checkpoint migrations (`cache.rs`; `KvMigrationWorker` on local and threaded executors, `GraphExecutor::migrate_kv_pages` on multi-host `Parallel` executors) overwrite all destination `plane.unit_bytes` and clear the destination page's `junkMask` bit, whereas partial GPU request allocations and partial restores retain unwritten junk bytes in slots at or past the valid token length.
 
 | Model operation | Rust implementation |
 |---|---|

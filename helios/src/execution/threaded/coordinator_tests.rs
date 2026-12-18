@@ -13,6 +13,8 @@ use crate::execution::{
     BufferDescriptor, BufferReadback, CompletionRecord, Dtype, ExecutionTiming, GraphKind,
     OutputReadback, ReadinessIntervals,
 };
+use crate::execution::kv_migration::{KvMigrationOutcome, KvMigrationStart};
+use crate::offload::OffloadPriority;
 use crate::{Error, ExecutionError};
 use std::{
     sync::{
@@ -171,6 +173,13 @@ struct FakeRankEngine {
     on_complete: Option<CompletionHook>,
     on_close: Option<CloseHook>,
     on_migrate: Option<MigrateHook>,
+    async_migrate_gate: Option<Arc<AtomicBool>>,
+    pending_async_migrate: Option<Vec<(crate::cache::PageId, crate::cache::PageId)>>,
+    /// Copy error and drained flag reported when a gated asynchronous migration finishes.
+    async_migrate_failure: Option<(Error, bool)>,
+    /// Poll error reported instead of an outcome when a gated asynchronous migration finishes,
+    /// as when the migration worker disconnects.
+    async_migrate_poll_error: Option<Error>,
     extra_poll_results: VecDeque<Result<FrameCompletion>>,
     trace: Arc<EngineTrace>,
 }
@@ -190,6 +199,10 @@ impl FakeRankEngine {
             on_complete: None,
             on_close: None,
             on_migrate: None,
+            async_migrate_gate: None,
+            pending_async_migrate: None,
+            async_migrate_failure: None,
+            async_migrate_poll_error: None,
             extra_poll_results: VecDeque::new(),
             trace: Arc::clone(&trace),
         };
@@ -387,6 +400,45 @@ impl ThreadedRankEngine for FakeRankEngine {
         Ok(())
     }
 
+    fn start_kv_migration(
+        &mut self,
+        pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+        _priority: OffloadPriority,
+        _required_fence: Fence,
+    ) -> Result<KvMigrationStart> {
+        if let Some(hook) = self.on_migrate.as_mut() {
+            hook(pairs)?;
+        }
+        if self.async_migrate_gate.is_some() {
+            self.pending_async_migrate = Some(pairs.to_vec());
+            return Ok(KvMigrationStart::Pending);
+        }
+        self.trace.migrated.lock().unwrap().push(pairs.to_vec());
+        Ok(KvMigrationStart::Completed)
+    }
+
+    fn poll_kv_migration(&mut self) -> Result<Option<KvMigrationOutcome>> {
+        if let Some(gate) = &self.async_migrate_gate
+            && self.pending_async_migrate.is_some()
+            && gate.load(Ordering::Acquire)
+        {
+            let pairs = self.pending_async_migrate.take().unwrap();
+            if let Some(error) = self.async_migrate_poll_error.take() {
+                return Err(error);
+            }
+            if let Some((error, drained)) = self.async_migrate_failure.take() {
+                return Ok(Some(KvMigrationOutcome::err(error, drained)));
+            }
+            self.trace.migrated.lock().unwrap().push(pairs);
+            return Ok(Some(KvMigrationOutcome::ok()));
+        }
+        Ok(None)
+    }
+
+    fn migration_in_flight(&self) -> bool {
+        self.pending_async_migrate.is_some()
+    }
+
     fn close(&mut self) -> Shutdown {
         self.closed = true;
         self.trace.closed.store(true, Ordering::Release);
@@ -456,6 +508,7 @@ fn spawn_coordinator(
         started: true,
         next_epoch: 1,
         pending: VecDeque::with_capacity(2),
+        migration: None,
         poison: None,
         shutdown: None,
         timeout,
@@ -949,6 +1002,7 @@ fn poll_ranks_rejects_peer_error_unexpected_reply_disconnect_and_deadline_expiry
             started: true,
             next_epoch: 1,
             pending: VecDeque::new(),
+            migration: None,
             poison: None,
             shutdown: None,
             timeout: TEST_TIMEOUT,
@@ -985,6 +1039,7 @@ fn poll_ranks_rejects_peer_error_unexpected_reply_disconnect_and_deadline_expiry
             started: true,
             next_epoch: 1,
             pending: VecDeque::new(),
+            migration: None,
             poison: None,
             shutdown: None,
             timeout: TEST_TIMEOUT,
@@ -1247,6 +1302,7 @@ fn close_peers_preserves_shutdown_error_after_drained_reply_and_submit_catches_i
             started: true,
             next_epoch: 1,
             pending: VecDeque::new(),
+            migration: None,
             poison: None,
             shutdown: None,
             timeout: TEST_TIMEOUT,
@@ -1293,6 +1349,7 @@ fn close_peers_preserves_shutdown_error_after_drained_reply_and_submit_catches_i
             started: true,
             next_epoch: 1,
             pending: VecDeque::new(),
+            migration: None,
             poison: None,
             shutdown: None,
             timeout: TEST_TIMEOUT,
@@ -1389,6 +1446,7 @@ fn close_peers_preserves_shutdown_error_after_drained_reply_and_submit_catches_i
             started: true,
             next_epoch: 1,
             pending: VecDeque::new(),
+            migration: None,
             poison: None,
             shutdown: None,
             timeout: TEST_TIMEOUT,
@@ -1643,9 +1701,11 @@ fn threaded_coordinator_migrate_kv_pages_runs_across_all_ranks_and_propagates_er
         assert_eq!(*trace.migrated.lock().unwrap(), vec![batch1.clone(), batch2.clone()]);
     }
 
-    // Cannot migrate while a frame is in flight, without poisoning the coordinator.
+    // KV migration runs concurrently while a graph frame is in flight without draining model.
     assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
-    assert_err_contains(coord.migrate_kv_pages(&batch1), "frames are outstanding");
+    assert_eq!(coord.outstanding(), 1);
+    coord.migrate_kv_pages(&batch1).unwrap();
+    assert_eq!(coord.outstanding(), 1);
     release.store(1, Ordering::Release);
     assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(1));
     assert!(coord.close().drained);
@@ -1658,6 +1718,217 @@ fn threaded_coordinator_migrate_kv_pages_runs_across_all_ranks_and_propagates_er
     let err_coord_res = err_coord.migrate_kv_pages(&batch1);
     assert_err_contains(err_coord_res, "peer rank 1 VMM copy failed");
     assert!(!err_coord.close().drained);
+}
+
+#[test]
+fn threaded_coordinator_close_reports_drained_async_migration_error() {
+    use crate::cache::PageId;
+
+    let manifest = test_manifest();
+    let release = Arc::new(AtomicU64::new(0));
+    let copied = Arc::new(AtomicBool::new(false));
+    let make_engine = || {
+        let (mut engine, _) = FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+        engine.async_migrate_gate = Some(Arc::clone(&copied));
+        engine
+    };
+    let mut local = make_engine();
+    local.async_migrate_failure = Some((invalid("rank 0 host copy failed"), true));
+    let peer = make_engine();
+    let mut coord = spawn_coordinator(local, vec![peer], TEST_TIMEOUT);
+    let batch = vec![(PageId(0), PageId(16))];
+    assert_eq!(
+        coord
+            .start_kv_migration(&batch, OffloadPriority::Background, Fence(0))
+            .unwrap(),
+        KvMigrationStart::Pending
+    );
+    copied.store(true, Ordering::Release);
+
+    // Close polls the in-flight migration to completion: the drained failure does not poison,
+    // so every rank still closes cleanly, but the copy error must reach the caller.
+    let shutdown = coord.close();
+    assert!(shutdown.drained, "a drained copy failure must not abandon ranks");
+    let error = shutdown
+        .error
+        .expect("close must report the drained KV migration error");
+    assert!(
+        error.to_string().contains("rank 0 host copy failed"),
+        "unexpected shutdown error: {error}"
+    );
+    assert!(!coord.is_poisoned());
+}
+
+#[test]
+fn threaded_coordinator_undrained_peer_migration_failure_exits_peer_and_poisons() {
+    use crate::cache::PageId;
+
+    let manifest = test_manifest();
+    let release = Arc::new(AtomicU64::new(0));
+    let copied = Arc::new(AtomicBool::new(false));
+    let make_engine = || {
+        let (mut engine, trace) = FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+        engine.async_migrate_gate = Some(Arc::clone(&copied));
+        (engine, trace)
+    };
+    let (local, _) = make_engine();
+    let (mut peer, peer_trace) = make_engine();
+    peer.async_migrate_failure = Some((invalid("peer copy stream did not drain"), false));
+    let mut coord = spawn_coordinator(local, vec![peer], TEST_TIMEOUT);
+
+    // A frame stays in flight on every rank while the migration fails, so the failing peer
+    // has marked itself exited but is still draining when rank zero observes the failure.
+    assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+    let batch = vec![(PageId(0), PageId(16))];
+    assert_eq!(
+        coord
+            .start_kv_migration(&batch, OffloadPriority::Urgent, Fence(0))
+            .unwrap(),
+        KvMigrationStart::Pending
+    );
+    copied.store(true, Ordering::Release);
+
+    let started = Instant::now();
+    let error = loop {
+        match coord.poll_kv_migration() {
+            Ok(None) => {}
+            Ok(Some(outcome)) => {
+                assert!(!outcome.drained);
+                break outcome.result.unwrap_err();
+            }
+            Err(error) => break error,
+        }
+        assert!(started.elapsed() < TEST_TIMEOUT, "undrained migration was not reported");
+        thread::yield_now();
+    };
+    assert!(
+        error.to_string().contains("peer copy stream did not drain"),
+        "the peer's copy error must survive its exit: {error}"
+    );
+    assert!(coord.is_poisoned(), "an undrained peer copy failure must poison rank zero");
+    assert!(coord.next_fence().is_err());
+    release.store(1, Ordering::Release);
+
+    // The failing peer drains its submitted frame and exits instead of serving further steps.
+    let started = Instant::now();
+    while !coord.ring.peer_exited() {
+        assert!(
+            started.elapsed() < TEST_TIMEOUT,
+            "peer kept serving after an undrained KV migration failure"
+        );
+        thread::yield_now();
+    }
+    assert!(!coord.close().drained);
+    assert_eq!(peer_trace.poll_completions_sent.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn threaded_coordinator_peer_migration_worker_disconnect_drains_peer_frames_and_poisons() {
+    use crate::cache::PageId;
+
+    let manifest = test_manifest();
+    let release = Arc::new(AtomicU64::new(0));
+    let copied = Arc::new(AtomicBool::new(false));
+    let make_engine = || {
+        let (mut engine, trace) = FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+        engine.async_migrate_gate = Some(Arc::clone(&copied));
+        (engine, trace)
+    };
+    let (local, _) = make_engine();
+    let (mut peer, peer_trace) = make_engine();
+    peer.async_migrate_poll_error = Some(invalid("peer migration worker disconnected"));
+    let mut coord = spawn_coordinator(local, vec![peer], TEST_TIMEOUT);
+
+    // The frame stays in flight until rank zero has observed the failure.
+    assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+    let batch = vec![(PageId(0), PageId(16))];
+    assert_eq!(
+        coord
+            .start_kv_migration(&batch, OffloadPriority::Urgent, Fence(0))
+            .unwrap(),
+        KvMigrationStart::Pending
+    );
+    copied.store(true, Ordering::Release);
+
+    let started = Instant::now();
+    loop {
+        match coord.poll_kv_migration() {
+            Ok(None) => {}
+            Ok(Some(outcome)) => {
+                assert!(!outcome.drained);
+                assert!(outcome.result.is_err());
+                break;
+            }
+            Err(_) => break,
+        }
+        assert!(started.elapsed() < TEST_TIMEOUT, "worker disconnect was not reported");
+        thread::yield_now();
+    }
+    assert!(coord.is_poisoned(), "a peer migration worker disconnect must poison rank zero");
+
+    // The peer drains its submitted frame before exiting rather than abandoning it.
+    release.store(1, Ordering::Release);
+    let started = Instant::now();
+    while !coord.ring.peer_exited() {
+        assert!(
+            started.elapsed() < TEST_TIMEOUT,
+            "peer kept serving after its migration worker disconnected"
+        );
+        thread::yield_now();
+    }
+    assert!(!coord.close().drained);
+    assert_eq!(peer_trace.poll_completions_sent.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn threaded_coordinator_migration_deadline_with_missing_peer_reply_poisons_and_drains_peers() {
+    use crate::cache::PageId;
+
+    let manifest = test_manifest();
+    let release = Arc::new(AtomicU64::new(0));
+    let local_copied = Arc::new(AtomicBool::new(true));
+    let peer_copied = Arc::new(AtomicBool::new(false));
+    let (mut local, _) = FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+    local.async_migrate_gate = Some(local_copied);
+    let (mut peer, peer_trace) = FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+    peer.async_migrate_gate = Some(Arc::clone(&peer_copied));
+    let mut coord = spawn_coordinator(local, vec![peer], Duration::from_millis(200));
+    let batch = vec![(PageId(0), PageId(16))];
+    assert_eq!(
+        coord
+            .start_kv_migration(&batch, OffloadPriority::Urgent, Fence(0))
+            .unwrap(),
+        KvMigrationStart::Pending
+    );
+
+    // The peer's copy never finishes, so its reply is missing while no peer has exited.
+    let started = Instant::now();
+    let error = loop {
+        match coord.poll_kv_migration() {
+            Ok(None) => {}
+            Ok(Some(_)) => panic!("migration completed without the peer reply"),
+            Err(error) => break error,
+        }
+        assert!(started.elapsed() < TEST_TIMEOUT, "migration deadline did not expire");
+        thread::sleep(Duration::from_millis(1));
+    };
+    assert!(
+        error.to_string().contains("rank KV migration response deadline expired"),
+        "unexpected error: {error}"
+    );
+    assert!(!coord.ring.peer_exited());
+    assert!(coord.is_poisoned());
+    assert!(coord.next_fence().is_err());
+
+    // Teardown drains the peer, which replies and closes once its copy finishes.
+    peer_copied.store(true, Ordering::Release);
+    assert!(!coord.close().drained);
+    let started = Instant::now();
+    while !peer_trace.closed.load(Ordering::Acquire) {
+        assert!(started.elapsed() < TEST_TIMEOUT, "peer did not close after its copy");
+        thread::yield_now();
+    }
+    assert!(peer_trace.abandoned.lock().unwrap().is_none());
 }
 
 #[test]
@@ -1905,6 +2176,80 @@ fn disjoint_init_chains_behind_decode_and_commits_peers_before_rank_zero_launch(
     assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(2));
     for trace in [&local_trace, &peer1_trace, &peer2_trace] {
         assert_eq!(*trace.submitted.lock().unwrap(), vec![Fence(1), Fence(2)]);
+    }
+    assert!(coord.close().drained);
+}
+
+#[test]
+fn threaded_coordinator_async_kv_migration_overlaps_pipelined_frames_across_ranks() {
+    use crate::cache::PageId;
+
+    let manifest = test_manifest();
+    let release = Arc::new(AtomicU64::new(0));
+    let mig_done = Arc::new(AtomicBool::new(false));
+    let start_barrier = Arc::new(TimedBarrier::new(3));
+    let make_engine = || {
+        let (mut engine, trace) = FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+        engine.async_migrate_gate = Some(Arc::clone(&mig_done));
+        let barrier = Arc::clone(&start_barrier);
+        engine.on_migrate = Some(Box::new(move |_| {
+            barrier.wait(TEST_TIMEOUT);
+            Ok(())
+        }));
+        (engine, trace)
+    };
+    let (local, local_trace) = make_engine();
+    let (peer1, peer1_trace) = make_engine();
+    let (peer2, peer2_trace) = make_engine();
+
+    let mut coord = spawn_coordinator(local, vec![peer1, peer2], TEST_TIMEOUT);
+    let batch = vec![(PageId(0), PageId(16)), (PageId(1), PageId(17))];
+
+    // 1. Start an active decode frame BEFORE starting async KV migration.
+    assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+    assert_eq!(coord.outstanding(), 1);
+
+    // 2. Start non-blocking async KV migration across all 3 ranks (barrier proves peer dispatch
+    //    precedes rank 0 start) while Fence(1) remains in flight.
+    assert_eq!(
+        coord
+            .start_kv_migration(&batch, OffloadPriority::Urgent, Fence(0))
+            .unwrap(),
+        KvMigrationStart::Pending
+    );
+    assert!(coord.migration_in_flight());
+    assert!(coord.poll_kv_migration().unwrap().is_none());
+
+    // Overlapping second migration must reject cleanly without poisoning.
+    assert_err_contains(
+        coord.start_kv_migration(&batch, OffloadPriority::Background, Fence(0)),
+        "already in flight",
+    );
+
+    // 3. Submit a second pipelined frame and complete BOTH frames while migration is still pending.
+    assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(2)));
+    assert_eq!(coord.outstanding(), 2);
+    release.store(2, Ordering::Release);
+    assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(1));
+    assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(2));
+    assert_eq!(coord.outstanding(), 0);
+    assert!(coord.migration_in_flight());
+
+    // 4. Signal copy completion across all 3 ranks and verify poll_kv_migration completes cleanly.
+    mig_done.store(true, Ordering::Release);
+    let started = Instant::now();
+    loop {
+        if let Some(outcome) = coord.poll_kv_migration().unwrap() {
+            assert!(outcome.result.is_ok());
+            assert!(outcome.drained);
+            break;
+        }
+        assert!(started.elapsed() < TEST_TIMEOUT, "async KV migration did not finish");
+        thread::yield_now();
+    }
+    assert!(!coord.migration_in_flight());
+    for trace in [&local_trace, &peer1_trace, &peer2_trace] {
+        assert_eq!(*trace.migrated.lock().unwrap(), vec![batch.clone()]);
     }
     assert!(coord.close().drained);
 }

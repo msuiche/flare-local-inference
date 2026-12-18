@@ -65,6 +65,7 @@ fn main() {
             )
             .field_attribute(".flare.runtime.Sizing.minimum", "#[serde(default)]")
             .field_attribute(".flare.runtime.Sizing.pin_in_device", "#[serde(default)]")
+            .field_attribute(".flare.runtime.HistoryRegion.replicated", "#[serde(default)]")
             .field_attribute(".flare.runtime.ToolParser.open", "#[serde(default)]")
             .field_attribute(".flare.runtime.ToolParser.close", "#[serde(default)]")
             .field_attribute(".flare.runtime.ToolParser.args_marker", "#[serde(default)]")

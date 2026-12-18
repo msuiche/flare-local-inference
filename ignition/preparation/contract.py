@@ -633,9 +633,17 @@ def audio_encode_inputs(fields):
                          p.SCALAR, tensor=name) for name in fields}
 
 
-def history_region(buffers, name, tensor, kind, *, tokens_per_record=1, window_tokens=0):
-    """Register a physical history plane with one leading row per cache unit."""
+def history_region(buffers, name, tensor, kind, *, tokens_per_record=1, window_tokens=0,
+                   replicated=False):
+    """Register a physical history plane with one leading row per cache unit.
+
+    `replicated=True` declares that the plane holds identical bytes on every local
+    tensor-parallel rank, which lets Helios share one host-VMM allocation across ranks.
+    """
+    if type(replicated) is not bool:
+        raise ValueError("history region replicated must be a bool")
     buffers[name] = tensor
     stride = tensor.stride(0) * tensor.element_size()
     return dict(kind=kind, storage=state_view(name, stride),
-                tokens_per_record=tokens_per_record, window_tokens=window_tokens)
+                tokens_per_record=tokens_per_record, window_tokens=window_tokens,
+                replicated=replicated)

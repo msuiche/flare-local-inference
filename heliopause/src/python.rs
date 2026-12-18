@@ -419,6 +419,8 @@ pub(crate) fn execution_manifest(value: &Bound<'_, PyAny>) -> PyResult<Execution
         engram: crate::embedding_tables::binding(value)?,
         grammar_delivery,
         cache: None,
+        shared_host_kv: None,
+        copy_gate: None,
         offload: None,
         abi_version: field!(value, "abi_version", u32),
         completion_token_capacity,

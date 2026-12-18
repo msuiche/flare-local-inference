@@ -344,6 +344,30 @@ storage (naming cache planes, tokens per record, or window extent); each
 without model-family branching. Shared allocation, prefix reuse, eviction,
 preemption, readmission, and offload consume this storage contract.
 
+`HistoryRegion.replicated` (default `false`) declares that a paged KV or paged
+latent region holds byte-identical contents on every local tensor-parallel rank
+rather than a per-rank shard. Helios then may back the host-VMM tier of the
+region's `KV_PAGES` allocation with one shared physical host allocation: local
+rank 0 writes the shared host chunks, and peer ranks map them read-only
+(`PROT_READ`) and skip their own device-to-host writes. Helios applies sharing
+to an allocation only when all of these hold, and otherwise keeps per-rank host
+backing without rejecting the core:
+
+- more than one local rank serves the deployment;
+- the allocation is device memory sized by `KV_PAGES` with
+  `pin_in_device == false` on every rank (pinned planes never reach host);
+- every buffer bound to the allocation is the storage of `replicated` paged KV
+  or latent regions whose page stride equals the allocation's `unit_bytes`, and
+  together those regions cover the whole page with no rank-private bytes;
+- every peer declares an allocation of the same name with identical alignment,
+  `unit_bytes`, and `maximum`, and identical buffer bindings (name, offset,
+  size, dtype, shape, strides) onto it.
+
+Host chunks that alias a prefix snapshot stay per-rank even on a shared plane.
+Producers must set `replicated` only when every rank writes the same bytes;
+Helios cannot verify the contents, and a wrong declaration serves peer ranks
+rank 0's data.
+
 `CompletionCursor` declares committed state and lag behind target consumption:
 successful speculative lanes report draft cursor `max(consumed_tokens -
 lag_tokens, 0)` (or `-1` without a draft cache), sampled IDs must fit

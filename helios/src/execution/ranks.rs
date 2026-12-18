@@ -208,7 +208,10 @@ impl RankExecutor {
         manifest: ExecutionManifest,
         peers: Option<RankPeers>,
     ) -> Result<Self> {
-        let copy_gate = manifest.offload.as_ref().and_then(|b| b.copy_gate());
+        let copy_gate = manifest
+            .copy_gate
+            .clone()
+            .or_else(|| manifest.offload.as_ref().and_then(|b| b.copy_gate()));
         let peer_copy_graphs = merge_peer_copy_graphs(&manifest, peers.as_ref());
         let inner = match peers {
             Some(RankPeers::Threads(ranks)) => {
@@ -367,19 +370,74 @@ impl RankExecutor {
         self.manifest().cache.is_some()
     }
 
-    #[cfg(feature = "server")]
-    pub(crate) fn migrate_kv_pages(
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn start_kv_migration(
         &mut self,
         pairs: &[(crate::cache::PageId, crate::cache::PageId)],
-    ) -> Result<()> {
+        priority: crate::offload::OffloadPriority,
+        required_fence: Fence,
+    ) -> Result<super::kv_migration::KvMigrationStart> {
         match &mut self.inner {
-            RankExecutorInner::Local(executor) => executor.migrate_kv_pages(pairs),
-            RankExecutorInner::Threaded(executor) => executor.migrate_kv_pages(pairs),
-            RankExecutorInner::Parallel(executor) => executor.migrate_kv_pages(pairs),
+            RankExecutorInner::Local(executor) => {
+                executor.start_kv_migration(pairs, priority, required_fence)
+            }
+            RankExecutorInner::Threaded(executor) => {
+                executor.start_kv_migration(pairs, priority, required_fence)
+            }
+            RankExecutorInner::Parallel(executor) => {
+                executor.migrate_kv_pages(pairs)?;
+                Ok(super::kv_migration::KvMigrationStart::Completed)
+            }
         }
     }
 
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn poll_kv_migration(
+        &mut self,
+    ) -> Result<Option<super::kv_migration::KvMigrationOutcome>> {
+        match &mut self.inner {
+            RankExecutorInner::Local(executor) => {
+                // A lost migration worker or an undrained copy stream may still write pages,
+                // so this executor stops submitting.
+                let outcome = executor.poll_kv_migration().inspect_err(|error| {
+                    executor.poison(error.clone());
+                })?;
+                if let Some(super::kv_migration::KvMigrationOutcome {
+                    result: Err(error),
+                    drained: false,
+                }) = &outcome
+                {
+                    executor.poison(error.clone());
+                }
+                Ok(outcome)
+            }
+            RankExecutorInner::Threaded(executor) => executor.poll_kv_migration(),
+            RankExecutorInner::Parallel(_) => Ok(None),
+        }
+    }
+
+
     pub(crate) fn close(&mut self) -> Shutdown {
+        // Drain graph frames holding `CopyEngineGate` peer-copy graph leases through
+        // `self.poll()` before `self.inner.close()` waits on any in-flight `KvMigrationWorker`,
+        // whose copies may wait on the same gate. Without held leases, `inner.close()` drains
+        // the frames in its own shutdown order.
+        while !self.leases.is_empty() && self.inner.outstanding() > 0 {
+            match self.poll() {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    // A successful park already waited on the hardware; otherwise back off
+                    // instead of spinning on `poll`.
+                    if !self.park() {
+                        std::thread::sleep(std::time::Duration::from_micros(50));
+                    }
+                }
+                Err(error) => {
+                    self.leases.poison(error.to_string());
+                    break;
+                }
+            }
+        }
         let shutdown = self.inner.close();
         self.leases.finish_shutdown(&shutdown);
         shutdown
@@ -420,5 +478,20 @@ mod tests {
             err.to_string().contains("peer_copy_graphs"),
             "unexpected validation error: {err}"
         );
+    }
+
+    #[test]
+    fn peer_graph_leases_uses_manifest_copy_gate_when_offload_disabled() {
+        let mut root = manifest();
+        let gate = std::sync::Arc::new(crate::offload::CopyEngineGate::new());
+        root.copy_gate = Some(gate.clone());
+        root.offload = None;
+        let resolved = root
+            .copy_gate
+            .clone()
+            .or_else(|| root.offload.as_ref().and_then(|b| b.copy_gate()));
+        assert!(resolved.is_some());
+        let leases = PeerGraphLeases::new(resolved, vec![true]);
+        assert!(leases.has_gate());
     }
 }

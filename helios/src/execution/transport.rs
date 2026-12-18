@@ -1190,6 +1190,7 @@ pub struct GraphExecutor {
     graph_duration_ns: Vec<u64>,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     last_completion_at: Option<Instant>,
+    kv_migration: Option<super::kv_migration::KvMigrationWorker>,
     poison: Option<Error>,
     nvenc_undrained: bool,
     shutdown: Option<Shutdown>,
@@ -1468,6 +1469,7 @@ impl GraphExecutor {
             completed: Fence(0),
             graph_duration_ns,
             last_completion_at: None,
+            kv_migration: None,
             poison: None,
             nvenc_undrained: false,
             shutdown: None,
@@ -1561,27 +1563,42 @@ impl GraphExecutor {
         &self.manifest
     }
 
-    /// Copies KV page contents for `(source, destination)` page-ID pairs across every declared
-    /// `KV_PAGES` plane on this rank's copy stream and waits for stream completion.
+    /// Submit an asynchronous KV page migration batch on this rank's dedicated low-priority
+    /// copy stream in bounded 8 MiB `CopyEngineGate` quanta without draining `resources.model`.
     ///
-    /// Callers must ensure no graph submission is in flight (`outstanding() == 0`) and that
-    /// source and destination pages are disjoint and unreferenced while the copy runs.
+    /// Source checkpoints must already be quiescent (`required_fence <= self.completed`),
+    /// pinned, and disjoint from all destination pages. On peer ranks sharing replicated
+    /// physical host-VMM backing, D2H writes targeting shared host ranges are elided.
     #[cfg_attr(not(feature = "server"), allow(dead_code))]
-    pub(crate) fn migrate_kv_pages(
+    pub(crate) fn start_kv_migration(
         &mut self,
         pairs: &[(crate::cache::PageId, crate::cache::PageId)],
-    ) -> Result<()> {
+        priority: crate::offload::OffloadPriority,
+        required_fence: Fence,
+    ) -> Result<super::kv_migration::KvMigrationStart> {
         if let Some(error) = &self.poison {
             return Err(error.clone());
         }
-        if pairs.is_empty() {
-            return Ok(());
+        if self.resources.is_none() {
+            return Err(Error::execution(
+                ExecutionError::Closed,
+                "executor is closed",
+            ));
         }
-        if self.outstanding() != 0 {
+        if self.migration_in_flight() {
             return Err(Error::execution(
                 ExecutionError::State,
-                "cannot migrate KV pages while graph execution is in flight",
+                "KV page migration is already in flight on this rank",
             ));
+        }
+        if required_fence > self.completed {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "KV page migration source checkpoint fence has not completed",
+            ));
+        }
+        if pairs.is_empty() {
+            return Ok(super::kv_migration::KvMigrationStart::Completed);
         }
         let cache = self.manifest.cache.as_ref().ok_or_else(|| {
             Error::execution(
@@ -1589,73 +1606,78 @@ impl GraphExecutor {
                 "KV page migration requires cache geometry",
             )
         })?;
-        for &(src, dst) in pairs {
-            if u64::from(src.0) >= cache.page_capacity || u64::from(dst.0) >= cache.page_capacity {
-                return Err(Error::execution(
-                    ExecutionError::State,
-                    "KV page migration index out of range",
-                ));
-            }
+        let quanta = super::kv_migration::expand_kv_migration_quanta(
+            cache,
+            self.manifest.shared_host_kv.as_ref(),
+            pairs,
+            super::kv_migration::KV_MIGRATION_QUANTUM_BYTES,
+        )?;
+        if quanta.is_empty() {
+            return Ok(super::kv_migration::KvMigrationStart::Completed);
         }
-        let resources = self.resources.as_ref().ok_or_else(|| {
-            Error::execution(ExecutionError::Closed, "executor is closed")
-        })?;
-        let mut dsts = Vec::with_capacity(crate::cuda::BATCH_ENTRIES.min(pairs.len() * cache.planes.len()));
-        let mut srcs = Vec::with_capacity(dsts.capacity());
-        let mut sizes = Vec::with_capacity(dsts.capacity());
-        let mut batch_bytes = 0usize;
-        let flush = |dsts: &mut Vec<u64>,
-                     srcs: &mut Vec<u64>,
-                     sizes: &mut Vec<usize>,
-                     batch_bytes: &mut usize|
-         -> Result<()> {
-            if sizes.is_empty() {
-                return Ok(());
-            }
-            // SAFETY: Source and destination addresses stay within validated VMM KV_PAGES
-            // extents, no graph is in flight, and we synchronize before returning.
-            let res = unsafe { resources.copy.copy_batch(dsts, srcs, sizes) };
-            dsts.clear();
-            srcs.clear();
-            sizes.clear();
-            *batch_bytes = 0;
-            res
+        if self.kv_migration.is_none() {
+            let copy_gate = self.manifest.copy_gate.clone().or_else(|| {
+                self.manifest
+                    .offload
+                    .as_ref()
+                    .and_then(|offload| offload.copy_gate())
+            });
+            self.kv_migration = Some(super::kv_migration::KvMigrationWorker::spawn(
+                self.manifest.context,
+                self.manifest.device,
+                copy_gate,
+            )?);
+        }
+        self.kv_migration.as_mut().unwrap().start(quanta, priority)
+    }
+
+    /// Non-blockingly poll completion of an in-flight asynchronous KV page migration on this rank.
+    ///
+    /// A copy failure whose stream did not drain is returned without poisoning, so the caller can
+    /// first poll the frames it already submitted to completion. The caller must then stop
+    /// submitting on this executor, through [`Self::poison`] or by abandoning it.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn poll_kv_migration(
+        &mut self,
+    ) -> Result<Option<super::kv_migration::KvMigrationOutcome>> {
+        let Some(worker) = self.kv_migration.as_mut() else {
+            return Ok(None);
         };
-        let copy_result = (|| -> Result<()> {
-            for plane in &cache.planes {
-                let unit = usize::try_from(plane.unit_bytes).map_err(|_| {
-                    Error::execution(ExecutionError::Manifest, "KV plane unit size exceeds usize")
-                })?;
-                if unit == 0 {
-                    continue;
+        worker.poll()
+    }
+
+    /// Fails every later submission and poll with `error`; shutdown must still drain.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn poison(&mut self, error: Error) {
+        self.poison.get_or_insert(error);
+    }
+
+    /// True when an asynchronous KV page migration is currently executing on this rank.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn migration_in_flight(&self) -> bool {
+        self.kv_migration
+            .as_ref()
+            .is_some_and(super::kv_migration::KvMigrationWorker::in_flight)
+    }
+
+    /// Synchronous helper executing KV page migration on this rank's gated copy worker and
+    /// waiting for completion. Safe even while graph execution frames are in flight on `model`.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn migrate_kv_pages(
+        &mut self,
+        pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+    ) -> Result<()> {
+        match self.start_kv_migration(pairs, crate::offload::OffloadPriority::Urgent, Fence(0))? {
+            super::kv_migration::KvMigrationStart::Completed => Ok(()),
+            super::kv_migration::KvMigrationStart::Pending => {
+                let outcome = self.kv_migration.as_mut().unwrap().wait()?;
+                if let Err(error) = outcome.result {
+                    self.poison.get_or_insert_with(|| error.clone());
+                    return Err(error);
                 }
-                for &(src, dst) in pairs {
-                    let mut offset = 0usize;
-                    while offset < unit {
-                        let len = (unit - offset).min(crate::cuda::BATCH_BYTES);
-                        if !sizes.is_empty()
-                            && (sizes.len() >= crate::cuda::BATCH_ENTRIES
-                                || batch_bytes + len > crate::cuda::BATCH_BYTES)
-                        {
-                            flush(&mut dsts, &mut srcs, &mut sizes, &mut batch_bytes)?;
-                        }
-                        dsts.push(plane.address + u64::from(dst.0) * plane.unit_bytes + offset as u64);
-                        srcs.push(plane.address + u64::from(src.0) * plane.unit_bytes + offset as u64);
-                        sizes.push(len);
-                        batch_bytes += len;
-                        offset += len;
-                    }
-                }
+                Ok(())
             }
-            flush(&mut dsts, &mut srcs, &mut sizes, &mut batch_bytes)?;
-            resources.copy.synchronize()
-        })();
-        if let Err(error) = copy_result {
-            let _ = resources.copy.synchronize();
-            self.poison.get_or_insert_with(|| error.clone());
-            return Err(error);
         }
-        Ok(())
     }
 
     /// Lock-free telemetry snapshot from the manifest's persistent worker, when present.
@@ -1926,6 +1948,9 @@ impl GraphExecutor {
 
     /// Retain allocations after a peer failure that may strand a GPU collective.
     pub(super) fn abandon(&mut self, error: Error) -> Shutdown {
+        if let Some(worker) = self.kv_migration.take() {
+            std::mem::forget(worker);
+        }
         if let Some(resources) = self.resources.take() {
             std::mem::forget(resources);
         }
@@ -2503,10 +2528,10 @@ impl GraphExecutor {
 
     /// Synchronize model and copy streams (and any Engram queue) while no frames are in flight.
     pub(crate) fn synchronize_idle(&self) -> Result<()> {
-        if self.outstanding() != 0 {
+        if self.outstanding() != 0 || self.migration_in_flight() {
             return Err(Error::execution(
                 ExecutionError::State,
-                "cannot synchronize streams while execution frames are outstanding",
+                "cannot synchronize streams while execution frames or KV migrations are outstanding",
             ));
         }
         let resources = self
@@ -2641,6 +2666,11 @@ impl GraphExecutor {
             .as_ref()
             .map_or(Ok(()), |g| g.drain())
             .map_err(Error::drain);
+        let migration = self
+            .kv_migration
+            .as_mut()
+            .map_or(Ok(()), super::kv_migration::KvMigrationWorker::close)
+            .map_err(Error::drain);
         let worker = self
             .manifest
             .persistent_workers
@@ -2653,7 +2683,7 @@ impl GraphExecutor {
             copy,
             engram,
             grammar,
-            worker,
+            worker.and(migration),
             self.nvenc_undrained,
             &mut self.poison,
             resources,
@@ -4031,7 +4061,7 @@ mod confidence_tests {
             tuning_graphs: vec![],
             persistent_workers: vec![],
             engram: None,
-            offload: None,
+            shared_host_kv: None, copy_gate: None, offload: None,
             collectives: None,
             async_transfers: None,
         };
@@ -4499,6 +4529,8 @@ mod confidence_tests {
             tuning_graphs: vec![],
             persistent_workers: vec![],
             engram: None,
+            shared_host_kv: None,
+            copy_gate: None,
             offload: None,
             collectives: None,
             async_transfers: None,

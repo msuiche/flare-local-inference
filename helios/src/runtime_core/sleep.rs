@@ -27,7 +27,7 @@ use super::{
     format::{Memory, RelocationKind, invalid},
     memory::MemorySnapshot,
     payload::{self, DeviceLoadPlan},
-    peer_access::grant_mappings,
+    peer_access::{flag_mappings, grant_mappings_with_flags},
     persistent_worker::PersistentWorkerRuntime,
 };
 use crate::{
@@ -575,7 +575,9 @@ impl RankVmmState {
                     }
                 }
                 for chunk in &shared.chunks {
-                    reclaimed_bytes = reclaimed_bytes.saturating_add(chunk.bytes);
+                    if !chunk.read_only {
+                        reclaimed_bytes = reclaimed_bytes.saturating_add(chunk.bytes);
+                    }
                 }
             }
             Ok::<(), Error>(())
@@ -621,7 +623,10 @@ impl RankVmmState {
         }
     }
 
-    fn grant_access_for(&self, name: &str) -> Result<()> {
+    /// Grant access to the active mappings of allocation `name`. `shared_cache` is the cache plan
+    /// whose shared host chunks back the allocation, or `None` for a fixed allocation, which no
+    /// cache chunk maps.
+    fn grant_access_for(&self, name: &str, shared_cache: Option<&SharedCachePlan>) -> Result<()> {
         let Some(&base) = self.allocation_bases.get(name) else {
             return Ok(());
         };
@@ -633,10 +638,11 @@ impl RankVmmState {
             .peer_readers
             .get(&base)
             .map_or(local.as_slice(), Vec::as_slice);
-        grant_mappings(
+        let flagged = flag_mappings(shared_cache, name, mappings);
+        grant_mappings_with_flags(
             self.rank,
             name,
-            mappings,
+            &flagged,
             readers,
             |operation, address, nbytes, access| unsafe {
                 self.driver.check(
@@ -680,7 +686,10 @@ impl RankVmmState {
     /// Stage VMM remap and weight restoration without clearing host/tuning backups or
     /// `sleeping_level`. On failure, rolls back every newly mapped VA on this rank so
     /// a subsequent `POST /v1/wake_up` can retry cleanly (especially after CUDA OOM).
-    fn wake_remap_and_restore_staged(&mut self) -> Result<(WakeOutcome, Vec<(String, u64, usize)>)> {
+    fn wake_remap_and_restore_staged(
+        &mut self,
+        shared_host_handles: &HashMap<usize, u64>,
+    ) -> Result<(WakeOutcome, Vec<(String, u64, usize)>)> {
         if self.poisoned {
             return Err(invalid(
                 "VMM sleep state is poisoned after an incomplete unmap or wake rollback",
@@ -726,7 +735,7 @@ impl RankVmmState {
                         .or_default()
                         .push((alloc.address, alloc.nbytes));
                     staged.push((alloc.name.clone(), alloc.address, alloc.nbytes));
-                    self.grant_access_for(&alloc.name)?;
+                    self.grant_access_for(&alloc.name, None)?;
                     let should_zero = match level {
                         SleepLevel::Level1 => !alloc.preserve_in_level1,
                         SleepLevel::Level2 => alloc.zero_on_level2_wake,
@@ -742,21 +751,28 @@ impl RankVmmState {
 
                 if let Some(shared) = self.shared_cache.clone() {
                     for chunk in &shared.chunks {
-                        let chunk_properties = shared_cache_chunk_properties(
-                            chunk.tier,
-                            &properties,
-                            shared.host_location,
-                        )?;
-                        let mut physical = 0;
-                        self.driver.check(
-                            "cuMemCreate(wake_cache)",
-                            (self.driver.physical_create)(
-                                &mut physical,
-                                chunk.bytes as usize,
-                                &chunk_properties,
-                                0,
-                            ),
-                        )?;
+                        let (physical, owns_handle) = if let Some(group_id) = chunk.shared_host_group
+                            && let Some(&handle) = shared_host_handles.get(&group_id)
+                        {
+                            (handle, false)
+                        } else {
+                            let chunk_properties = shared_cache_chunk_properties(
+                                chunk.tier,
+                                &properties,
+                                shared.host_location,
+                            )?;
+                            let mut handle = 0;
+                            self.driver.check(
+                                "cuMemCreate(wake_cache)",
+                                (self.driver.physical_create)(
+                                    &mut handle,
+                                    chunk.bytes as usize,
+                                    &chunk_properties,
+                                    0,
+                                ),
+                            )?;
+                            (handle, true)
+                        };
                         let map_result = (|| -> Result<()> {
                             for (name, address, length) in &chunk.mappings {
                                 self.driver.check(
@@ -777,12 +793,16 @@ impl RankVmmState {
                             }
                             Ok(())
                         })();
-                        (self.driver.physical_release)(physical);
+                        if owns_handle {
+                            (self.driver.physical_release)(physical);
+                        }
                         map_result?;
-                        restored_bytes = restored_bytes.saturating_add(chunk.bytes);
+                        if !chunk.read_only {
+                            restored_bytes = restored_bytes.saturating_add(chunk.bytes);
+                        }
                     }
                     for name in &shared.allocation_names {
-                        self.grant_access_for(name)?;
+                        self.grant_access_for(name, Some(&shared))?;
                     }
                     for &(address, bytes) in &shared.zero_ranges {
                         self.driver.check(
@@ -1518,16 +1538,125 @@ impl SleepController for ModelSleepController {
         } else {
             0
         };
-        // Phase 1: stage VMM physical backing, multi-VA aliases, P2P grants, and weight restore
+        // Phase 1a: allocate any cross-rank shared physical host-VMM chunks once on rank 0 on a
+        // scoped thread (never clobbering the caller serving thread's CUDA context) so every
+        // local rank maps the identical physical host handles during wake.
+        let mut shared_host_handles: HashMap<usize, u64> = HashMap::new();
+        let needs_shared_host_wake = states.first().is_some_and(|rank0| {
+            rank0
+                .shared_cache
+                .as_ref()
+                .is_some_and(|shared| shared.chunks.iter().any(|c| c.shared_host_group.is_some()))
+        });
+        if needs_shared_host_wake {
+            let create_res: Result<HashMap<usize, u64>> = {
+                let rank0 = &states[0];
+                let shared = rank0.shared_cache.as_ref().unwrap();
+                let driver = Arc::clone(&rank0.driver);
+                let context_addr = rank0.context as usize;
+                let device = rank0.device;
+                run_on_scoped_thread(|| {
+                    let device_props = AllocationProperties {
+                        kind: 1,
+                        handles: 0,
+                        location: Location { kind: 1, device },
+                        windows: null_mut(),
+                        flags: [0; 8],
+                    };
+                    let mut created: HashMap<usize, u64> = HashMap::new();
+                    let res = (|| -> Result<()> {
+                        unsafe {
+                            driver.check("cuCtxSetCurrent", (driver.context_set)(context_addr as Handle))?;
+                        }
+                        for chunk in &shared.chunks {
+                            let Some(group_id) = chunk.shared_host_group else {
+                                continue;
+                            };
+                            if created.contains_key(&group_id) {
+                                continue;
+                            }
+                            let chunk_props = shared_cache_chunk_properties(
+                                chunk.tier,
+                                &device_props,
+                                shared.host_location,
+                            )?;
+                            let mut handle = 0u64;
+                            unsafe {
+                                driver.check(
+                                    "cuMemCreate(wake_shared_host_kv)",
+                                    (driver.physical_create)(
+                                        &mut handle,
+                                        chunk.bytes as usize,
+                                        &chunk_props,
+                                        0,
+                                    ),
+                                )?;
+                            }
+                            created.insert(group_id, handle);
+                        }
+                        Ok(())
+                    })();
+                    if let Err(err) = res {
+                        let mut release_failed = None;
+                        for (_, handle) in created.drain() {
+                            let rc = unsafe { (driver.physical_release)(handle) };
+                            if let Err(rel_err) = driver.check("cuMemRelease(shared_host_kv)", rc) {
+                                release_failed.get_or_insert(rel_err);
+                            }
+                        }
+                        if let Some(rel_err) = release_failed {
+                            return Err(invalid(format!(
+                                "shared host KV wake allocation failed ({err}) and failed to release temporary host handle ({rel_err})"
+                            )));
+                        }
+                        return Err(err);
+                    }
+                    Ok(created)
+                })
+            };
+            match create_res {
+                Ok(handles) => shared_host_handles = handles,
+                Err(err) => {
+                    let codec_rollback_ok = match &self.codecs {
+                        Some(codecs) => {
+                            run_on_scoped_thread(|| codecs.release_device_buffers()).is_ok()
+                        }
+                        None => true,
+                    };
+                    if !codec_rollback_ok {
+                        for state in &mut states {
+                            state.poisoned = true;
+                        }
+                        return Err(invalid(format!(
+                            "shared host KV wake failed ({err}) and GPU KV codec rollback could not restore sleeping state"
+                        )));
+                    }
+                    let err = if is_cuda_oom(&err) {
+                        Error::admission(
+                            AdmissionError::Capacity,
+                            format!("insufficient host memory to wake shared KV cache: {err}"),
+                        )
+                    } else {
+                        for state in &mut states {
+                            state.poisoned = true;
+                        }
+                        err
+                    };
+                    return Err(err);
+                }
+            }
+        }
+        // Phase 1b: stage VMM physical backing, multi-VA aliases, P2P grants, and weight restore
         // across every rank on scoped threads. Keep backups and `sleeping_level` intact until
         // every rank succeeds so a CUDA OOM on any rank rolls back cleanly and remains retryable.
+        let shared_ref = &shared_host_handles;
         let staged_results: Vec<Result<(WakeOutcome, Vec<(String, u64, usize)>)>> =
             std::thread::scope(|scope| {
                 let handles: Vec<_> = states
                     .iter_mut()
                     .map(|guard| {
                         let state: &mut RankVmmState = &mut **guard;
-                        scope.spawn(move || state.wake_remap_and_restore_staged())
+                        scope.spawn(move || state.wake_remap_and_restore_staged(shared_ref))
                     })
                     .collect();
                 handles
@@ -1542,7 +1671,38 @@ impl SleepController for ModelSleepController {
                     })
                     .collect()
             });
-        let mut first_err: Option<Error> = None;
+        let mut release_err: Option<Error> = None;
+        if !shared_host_handles.is_empty()
+            && let Some(rank0) = states.first()
+        {
+            let driver = Arc::clone(&rank0.driver);
+            let context_addr = rank0.context as usize;
+            let handles_to_release: Vec<u64> = shared_host_handles.drain().map(|(_, h)| h).collect();
+            let res = run_on_scoped_thread(move || -> Result<()> {
+                unsafe {
+                    driver.check(
+                        "cuCtxSetCurrent(shared_host_kv_release)",
+                        (driver.context_set)(context_addr as Handle),
+                    )?;
+                    let mut first_rel_err: Option<Error> = None;
+                    for handle in handles_to_release {
+                        let rc = (driver.physical_release)(handle);
+                        if let Err(err) = driver.check("cuMemRelease(shared_host_kv)", rc) {
+                            first_rel_err.get_or_insert(err);
+                        }
+                    }
+                    if let Some(err) = first_rel_err {
+                        return Err(err);
+                    }
+                }
+                Ok(())
+            });
+            if let Err(err) = res {
+                release_err = Some(err);
+            }
+        }
+        let mut first_admission_err: Option<Error> = None;
+        let mut first_non_retryable_err: Option<Error> = None;
         let mut restored_bytes = 0u64;
         let mut staged_per_rank: Vec<Option<Vec<(String, u64, usize)>>> =
             Vec::with_capacity(states.len());
@@ -1554,12 +1714,20 @@ impl SleepController for ModelSleepController {
                 }
                 Err(err) => {
                     staged_per_rank.push(None);
-                    if first_err.is_none() {
-                        first_err = Some(err);
+                    if matches!(err, Error::Admission(_)) {
+                        first_admission_err.get_or_insert(err);
+                    } else {
+                        first_non_retryable_err.get_or_insert(err);
                     }
                 }
             }
         }
+        // A rank's own non-retryable wake error stays primary; a shared host handle release
+        // failure still outranks a retryable admission error.
+        if let Some(err) = release_err {
+            first_non_retryable_err.get_or_insert(err);
+        }
+        let first_err = first_non_retryable_err.or(first_admission_err);
         if let Some(err) = first_err {
             // Roll back any rank that succeeded in Phase 1 and release reallocated GPU codec
             // scratch while persistent workers remain paused, so the entire model remains cleanly

@@ -3293,6 +3293,8 @@ mod cuda_tests {
             engram: None,
             grammar_delivery: Some(binding.clone()),
             cache: None,
+            shared_host_kv: None,
+            copy_gate: None,
             offload: None,
             async_transfer_channels: 0,
             queued_upload_module: None,

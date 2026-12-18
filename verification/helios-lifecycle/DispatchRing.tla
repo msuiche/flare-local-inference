@@ -6,10 +6,10 @@ VARIABLE state
 
 Peers == 0..(PeerCount - 1)
 Epochs == 1..MaxEpochs
-CoordPhases == {"Idle", "WaitingReady", "WaitingCancel", "Draining", "LaunchingLocal", "Migrating"}
+CoordPhases == {"Idle", "WaitingReady", "WaitingCancel", "Draining", "LaunchingLocal"}
 PeerPhases == {
     "WaitingStep", "ReadingPrepare", "WaitingDecision",
-    "ReadingCommit", "Draining", "Closed", "Abandoned", "Migrating"
+    "ReadingCommit", "Draining", "Closed", "Abandoned"
 }
 
 Initial == [
@@ -33,7 +33,10 @@ Initial == [
     migrationEpoch |-> 0,
     peerMigration |-> [p \in Peers |-> 1],
     peerMigAck |-> [p \in Peers |-> 0],
-    migrationWhileActive |-> FALSE
+    coordMigration |-> FALSE,
+    migrationWhileActive |-> FALSE,
+    undrainedMigration |-> FALSE,
+    stepAfterUndrainedMigration |-> FALSE
 ]
 
 Init == state = Initial
@@ -41,6 +44,9 @@ Init == state = Initial
 PeerReadsSlot(s, p, slot) ==
     /\ s.peerPhase[p] \in {"ReadingPrepare", "ReadingCommit"}
     /\ (s.peerEpoch[p] % 2) = slot
+
+\* A peer has started the published migration it observed and has not yet replied.
+PeerMigrating(s, p) == s.peerMigAck[p] < s.peerMigration[p] - 1
 
 DecisionEvent(s, e) ==
     IF s.decisionEpoch >= e THEN (IF s.decisionCommit THEN "Commit" ELSE "Cancel")
@@ -58,7 +64,8 @@ CoordPrepare(before, after) ==
        IN after = [before EXCEPT
            !.prepareEpoch = before.coordEpoch,
            !.coordPhase = "WaitingReady",
-           !.slotWriteConflict = @ \/ conflict]
+           !.slotWriteConflict = @ \/ conflict,
+           !.stepAfterUndrainedMigration = @ \/ before.undrainedMigration]
 
 PeerObserveStep(before, after, p) ==
     /\ before.peerPhase[p] = "WaitingStep"
@@ -128,7 +135,8 @@ CoordRequestDrain(before, after) ==
     /\ \/ (before.coordPhase = "WaitingReady"
            /\ (before.peerExited \/ (\A p \in Peers : before.peerAck[p] >= 2 * before.coordEpoch)))
        \/ (before.coordPhase = "WaitingCancel" /\ before.peerExited)
-       \/ (before.coordPhase = "Idle" /\ (before.pending = {} \/ before.peerExited))
+       \/ (before.coordPhase = "Idle"
+           /\ ((before.pending = {} /\ ~before.coordMigration) \/ before.peerExited))
     /\ after = [before EXCEPT
         !.drain = TRUE,
         !.coordPhase = "Draining"]
@@ -176,6 +184,7 @@ PeerCompleteFrame(before, after, p, e) ==
 PeerFinishDrain(before, after, p) ==
     /\ before.peerPhase[p] = "Draining"
     /\ before.peerInFlight[p] = {}
+    /\ ~PeerMigrating(before, p)
     /\ after = [before EXCEPT
         !.peerPhase[p] = "Closed",
         !.abandonedInFlight = @ \/ (before.peerInFlight[p] # {})]
@@ -186,48 +195,85 @@ CoordRetireFront(before, after, e) ==
     /\ \A p \in Peers : before.peerEpoch[p] > e /\ e \notin before.peerInFlight[p]
     /\ after = [before EXCEPT !.pending = @ \ {e}]
 
+\* A migration is unacknowledged while any peer has not replied to the latest published job.
+MigrationActive(s) ==
+    \E p \in Peers : s.peerMigAck[p] < s.migrationEpoch
+
+\* Rank zero publishes asynchronous KV migrations between steps, concurrently with in-flight
+\* frames, but tracks at most one migration (InFlightThreadedMigration) at a time.
 CoordPublishMigration(before, after) ==
     /\ before.coordPhase = "Idle"
     /\ ~before.drain
     /\ ~before.peerExited
-    /\ before.pending = {}
+    /\ ~before.coordMigration
     /\ before.migrationEpoch < MaxMigrations
     /\ after = [before EXCEPT
         !.migrationEpoch = @ + 1,
-        !.coordPhase = "Migrating"]
+        !.coordMigration = TRUE,
+        !.migrationWhileActive = @ \/ MigrationActive(before)]
 
+\* The peer starts the copy without blocking its loop and keeps handling steps while it runs.
 PeerObserveMigration(before, after, p) ==
     /\ before.peerPhase[p] = "WaitingStep"
     /\ ~before.drain
     /\ before.prepareEpoch < before.peerEpoch[p]
     /\ before.migrationEpoch >= before.peerMigration[p]
-    /\ after = [before EXCEPT
-        !.peerPhase[p] = "Migrating",
-        !.migrationWhileActive = @ \/ (before.peerInFlight[p] # {})]
+    /\ after = [before EXCEPT !.peerMigration[p] = @ + 1]
 
+\* The peer replies from its loop or, after drain, once its frames have drained. The reply covers
+\* success and drained copy failure alike: a drained failure leaves the peer serving and is
+\* reported to the scheduler without poisoning.
 PeerFinishMigration(before, after, p) ==
-    /\ before.peerPhase[p] = "Migrating"
-    /\ after = [before EXCEPT
-        !.peerPhase[p] = "WaitingStep",
-        !.peerMigration[p] = @ + 1,
-        !.peerMigAck[p] = before.migrationEpoch]
+    /\ PeerMigrating(before, p)
+    /\ \/ before.peerPhase[p] = "WaitingStep"
+       \/ (before.peerPhase[p] = "Draining" /\ before.peerInFlight[p] = {})
+    /\ after = [before EXCEPT !.peerMigAck[p] = before.peerMigration[p] - 1]
 
+\* A copy failure whose stream could not be drained replies and then exits the peer, which drains
+\* its frames before abandoning.
 PeerFailMigration(before, after, p) ==
-    /\ before.peerPhase[p] = "Migrating"
+    /\ PeerMigrating(before, p)
+    /\ \/ before.peerPhase[p] = "WaitingStep"
+       \/ (before.peerPhase[p] = "Draining" /\ before.peerInFlight[p] = {})
     /\ after = [before EXCEPT
+        !.peerMigAck[p] = before.peerMigration[p] - 1,
         !.peerExited = TRUE,
+        !.undrainedMigration = TRUE,
         !.peerPhase[p] = IF before.peerInFlight[p] = {} THEN "Abandoned" ELSE "Draining"]
 
+\* Rank zero reports the migration outcome only after every peer replied.
 CoordCompleteMigration(before, after) ==
-    /\ before.coordPhase = "Migrating"
+    /\ before.coordPhase = "Idle"
+    /\ before.coordMigration
+    /\ ~before.drain
     /\ ~before.peerExited
     /\ \A p \in Peers : before.peerMigAck[p] = before.migrationEpoch
-    /\ after = [before EXCEPT !.coordPhase = "Idle"]
+    /\ after = [before EXCEPT !.coordMigration = FALSE]
 
+\* A peer exit, or an undrained failure on any rank once every reply arrived, poisons rank zero,
+\* which then drains surviving peers.
 CoordFailMigration(before, after) ==
-    /\ before.coordPhase = "Migrating"
-    /\ before.peerExited
+    /\ before.coordPhase = "Idle"
+    /\ before.coordMigration
+    /\ ~before.drain
+    /\ \/ before.peerExited
+       \/ \A p \in Peers : before.peerMigAck[p] = before.migrationEpoch
     /\ after = [before EXCEPT
+        !.coordMigration = FALSE,
+        !.drain = TRUE,
+        !.coordPhase = "Draining"]
+
+\* Rank zero's migration response deadline expires while a peer has not replied and no peer has
+\* exited. Rank zero poisons without waiting for the reply and drains the peers; a peer still
+\* copying replies only after its frames drained, and closes only once its copy finished.
+CoordMigrationTimeout(before, after) ==
+    /\ before.coordPhase = "Idle"
+    /\ before.coordMigration
+    /\ ~before.drain
+    /\ ~before.peerExited
+    /\ \E p \in Peers : before.peerMigAck[p] < before.migrationEpoch
+    /\ after = [before EXCEPT
+        !.coordMigration = FALSE,
         !.drain = TRUE,
         !.coordPhase = "Draining"]
 
@@ -256,6 +302,7 @@ Next ==
     \/ (\E p \in Peers : PeerFailMigration(state, state', p))
     \/ CoordCompleteMigration(state, state')
     \/ CoordFailMigration(state, state')
+    \/ CoordMigrationTimeout(state, state')
     \/ UNCHANGED state
 
 WellTyped(st) ==
@@ -279,7 +326,10 @@ WellTyped(st) ==
     /\ st.migrationEpoch \in 0..MaxMigrations
     /\ st.peerMigration \in [Peers -> 1..(MaxMigrations + 1)]
     /\ st.peerMigAck \in [Peers -> 0..MaxMigrations]
+    /\ st.coordMigration \in BOOLEAN
     /\ st.migrationWhileActive \in BOOLEAN
+    /\ st.undrainedMigration \in BOOLEAN
+    /\ st.stepAfterUndrainedMigration \in BOOLEAN
 
 CommitRequiresEveryPeerAt(st) ==
     \A e \in st.committed :
@@ -299,7 +349,10 @@ NoStrandedCollectiveAt(st) ==
 NoAbandonedInFlightWorkAt(st) ==
     /\ ~st.abandonedInFlight
     /\ \A p \in Peers :
-        st.peerPhase[p] \in {"Closed", "Abandoned"} => st.peerInFlight[p] = {}
+        /\ st.peerPhase[p] \in {"Closed", "Abandoned"} => st.peerInFlight[p] = {}
+        \* An abandoning peer detaches an in-flight copy and its pages stay reserved; only a
+        \* clean close requires the migration reply first.
+        /\ st.peerPhase[p] = "Closed" => ~PeerMigrating(st, p)
 
 WindowAndOrderAt(st) ==
     /\ Cardinality(st.pending) <= 2
@@ -308,10 +361,18 @@ WindowAndOrderAt(st) ==
         /\ st.peerInFlight[p] \subseteq st.committed
         /\ \A e \in st.peerInFlight[p] : e < st.peerEpoch[p]
 
-MigrationRequiresIdleAt(st) ==
+MigrationSerializedAt(st) ==
     /\ ~st.migrationWhileActive
-    /\ (st.coordPhase = "Migrating" => st.pending = {})
-    /\ \A p \in Peers : st.peerPhase[p] = "Migrating" => st.peerInFlight[p] = {}
+    /\ \A p \in Peers :
+        /\ st.peerMigration[p] <= st.migrationEpoch + 1
+        /\ st.peerMigAck[p] <= st.migrationEpoch
+        /\ st.peerMigAck[p] >= st.peerMigration[p] - 2
+    /\ (~st.coordMigration /\ ~st.drain /\ ~st.peerExited) =>
+        \A p \in Peers : st.peerMigAck[p] = st.migrationEpoch
+
+UndrainedMigrationStopsServingAt(st) ==
+    /\ ~st.stepAfterUndrainedMigration
+    /\ st.undrainedMigration => st.peerExited
 
 ObservedSafe(st) ==
     /\ WellTyped(st)
@@ -321,7 +382,8 @@ ObservedSafe(st) ==
     /\ NoStrandedCollectiveAt(st)
     /\ NoAbandonedInFlightWorkAt(st)
     /\ WindowAndOrderAt(st)
-    /\ MigrationRequiresIdleAt(st)
+    /\ MigrationSerializedAt(st)
+    /\ UndrainedMigrationStopsServingAt(st)
 
 TypeOK == WellTyped(state)
 CommitRequiresEveryPeer == CommitRequiresEveryPeerAt(state)
@@ -330,7 +392,8 @@ SlotReuseSafe == SlotReuseSafeAt(state)
 NoStrandedCollective == NoStrandedCollectiveAt(state)
 NoAbandonedInFlightWork == NoAbandonedInFlightWorkAt(state)
 WindowAndOrder == WindowAndOrderAt(state)
-MigrationRequiresIdle == MigrationRequiresIdleAt(state)
+MigrationSerialized == MigrationSerializedAt(state)
+UndrainedMigrationStopsServing == UndrainedMigrationStopsServingAt(state)
 
 Spec == Init /\ [][Next]_state
 
@@ -344,7 +407,6 @@ EncodeCoordPhase(phase) ==
       [] phase = "WaitingCancel" -> 2
       [] phase = "Draining" -> 3
       [] phase = "LaunchingLocal" -> 4
-      [] phase = "Migrating" -> 5
 
 DecodeCoordPhase(code) ==
     CASE code = 0 -> "Idle"
@@ -352,7 +414,6 @@ DecodeCoordPhase(code) ==
       [] code = 2 -> "WaitingCancel"
       [] code = 3 -> "Draining"
       [] code = 4 -> "LaunchingLocal"
-      [] code = 5 -> "Migrating"
 
 EncodePeerPhase(phase) ==
     CASE phase = "WaitingStep" -> 0
@@ -362,7 +423,6 @@ EncodePeerPhase(phase) ==
       [] phase = "Draining" -> 4
       [] phase = "Closed" -> 5
       [] phase = "Abandoned" -> 6
-      [] phase = "Migrating" -> 7
 
 DecodePeerPhase(code) ==
     CASE code = 0 -> "WaitingStep"
@@ -372,7 +432,6 @@ DecodePeerPhase(code) ==
       [] code = 4 -> "Draining"
       [] code = 5 -> "Closed"
       [] code = 6 -> "Abandoned"
-      [] code = 7 -> "Migrating"
 
 RECURSIVE EncodeMaskUpTo(_, _)
 EncodeMaskUpTo(epochs, e) ==
@@ -389,6 +448,8 @@ EncodeFlags(st) ==
         + 4 * BoolInt(st.abandonedInFlight)
         + 8 * BoolInt(st.localLaunchBeforeCommit)
         + 16 * BoolInt(st.migrationWhileActive)
+        + 32 * BoolInt(st.undrainedMigration)
+        + 64 * BoolInt(st.stepAfterUndrainedMigration)
 
 Projection(st) == <<
     st.prepareEpoch,
@@ -413,7 +474,8 @@ Projection(st) == <<
     st.peerMigration[0],
     st.peerMigAck[0],
     st.peerMigration[1],
-    st.peerMigAck[1]
+    st.peerMigAck[1],
+    BoolInt(st.coordMigration)
 >>
 
 Decode(vec) == [
@@ -435,9 +497,12 @@ Decode(vec) == [
     abandonedInFlight |-> ((vec[18] \div 4) % 2) = 1,
     localLaunchBeforeCommit |-> ((vec[18] \div 8) % 2) = 1,
     migrationWhileActive |-> ((vec[18] \div 16) % 2) = 1,
+    undrainedMigration |-> ((vec[18] \div 32) % 2) = 1,
+    stepAfterUndrainedMigration |-> ((vec[18] \div 64) % 2) = 1,
     migrationEpoch |-> vec[19],
     peerMigration |-> [p \in Peers |-> IF p = 0 THEN vec[20] ELSE vec[22]],
-    peerMigAck |-> [p \in Peers |-> IF p = 0 THEN vec[21] ELSE vec[23]]
+    peerMigAck |-> [p \in Peers |-> IF p = 0 THEN vec[21] ELSE vec[23]],
+    coordMigration |-> IntBool(vec[24])
 ]
 
 ObservedState(vec) == Decode(vec)
@@ -474,5 +539,6 @@ AllowedEdge(edge) ==
             [] action[1] = 22 -> PeerFailMigration(before, after, action[2])
             [] action[1] = 23 -> CoordCompleteMigration(before, after)
             [] action[1] = 24 -> CoordFailMigration(before, after)
+            [] action[1] = 25 -> CoordMigrationTimeout(before, after)
             [] OTHER -> FALSE
 =============================================================================

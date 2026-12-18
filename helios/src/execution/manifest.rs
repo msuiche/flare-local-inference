@@ -588,6 +588,76 @@ impl PersistentWorkerDescriptor {
     }
 }
 
+/// Cross-rank shared physical host-VMM backing metadata for replicated KV planes.
+///
+/// Rank 0 maps shared host ranges read-write and executes device-to-host demotion copies.
+/// Peer local ranks map the same physical host handles read-only (`PROT_READ`) and elide
+/// redundant device-to-host copies whose destination lies inside a shared host byte range.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedHostKvBacking {
+    pub is_writer_rank: bool,
+    /// Parallel to `ExecutionManifest::cache.planes`: sorted, non-overlapping byte offset
+    /// ranges within each KV plane backed by a single physical host handle shared across ranks.
+    pub shared_byte_ranges: Vec<Vec<std::ops::Range<u64>>>,
+}
+
+impl SharedHostKvBacking {
+    /// Return the non-overlapping writable sub-ranges `(sub_offset, sub_len)` of
+    /// `[offset, offset + len)` on `plane_index` after subtracting every read-only shared
+    /// host byte interval. Guarantees peer ranks never issue a partial or straddling write
+    /// into a `PROT_READ` shared host-VMM mapping.
+    pub fn writable_subranges(
+        &self,
+        plane_index: usize,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<(u64, u64)>> {
+        let Some(ro_ranges) = self.shared_byte_ranges.get(plane_index) else {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                "shared host KV plane index out of range",
+            ));
+        };
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let end = offset.checked_add(len).ok_or_else(|| {
+            Error::execution(ExecutionError::Manifest, "KV destination range overflow")
+        })?;
+        if self.is_writer_rank {
+            return Ok(vec![(offset, len)]);
+        }
+        let mut intervals = vec![offset..end];
+        for ro in ro_ranges {
+            if ro.is_empty() {
+                continue;
+            }
+            let mut next = Vec::with_capacity(intervals.len());
+            for iv in intervals {
+                if ro.end <= iv.start || ro.start >= iv.end {
+                    next.push(iv);
+                } else {
+                    if ro.start > iv.start {
+                        next.push(iv.start..ro.start);
+                    }
+                    if ro.end < iv.end {
+                        next.push(ro.end..iv.end);
+                    }
+                }
+            }
+            intervals = next;
+            if intervals.is_empty() {
+                break;
+            }
+        }
+        Ok(intervals
+            .into_iter()
+            .filter(|iv| iv.end > iv.start)
+            .map(|iv| (iv.start, iv.end - iv.start))
+            .collect())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ExecutionManifest {
     pub engram: Option<crate::engram::Binding>,
@@ -600,6 +670,11 @@ pub struct ExecutionManifest {
     pub async_transfers: Option<AsyncTransferHealth>,
     /// This rank's prefix checkpoint storage, present after cache allocation.
     pub cache: Option<flare_selene::CacheGeometry>,
+    /// Cross-rank shared physical host-VMM backing metadata for replicated KV planes.
+    pub shared_host_kv: Option<SharedHostKvBacking>,
+    /// Shared Copy Engine gate coordinating single-host PCIe multi-rank peer-copy graphs
+    /// against concurrent host offload and asynchronous KV page migration copies.
+    pub copy_gate: Option<std::sync::Arc<crate::offload::CopyEngineGate>>,
     /// Host prefix store resources shared by every rank, present when configured.
     pub offload: Option<crate::offload::Binding>,
     pub abi_version: u32,

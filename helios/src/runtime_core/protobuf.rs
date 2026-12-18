@@ -814,6 +814,49 @@ mod tests {
     }
 
     #[test]
+    fn history_region_replicated_reaches_prepared_contract_and_defaults_false() {
+        let region = |replicated| wire::HistoryRegion {
+            kind: wire::HistoryKind::PagedLatent as i32,
+            storage: Some(wire::StateView {
+                buffer: "latent".into(), offset: 0, stride: 64, nbytes: 64,
+            }),
+            tokens_per_record: 1,
+            window_tokens: 0,
+            replicated,
+        };
+        for replicated in [false, true] {
+            let contract = wire::ServingContract {
+                model_contract: Some(wire::ModelContract {
+                    version: 3,
+                    cache: Some(wire::CacheContract {
+                        page_tokens: 16,
+                        regions: vec![region(replicated)],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let decoded =
+                wire::ServingContract::decode(contract.encode_to_vec().as_slice()).unwrap();
+            let config = serving_contract(decoded, 8).unwrap();
+            let prepared: crate::model::contract::HistoryRegion =
+                serde_json::from_value(config["model_contract"]["cache"]["regions"][0].clone())
+                    .unwrap();
+            assert_eq!(prepared.replicated, replicated);
+        }
+
+        // Cores written before the field existed carry no `replicated` key.
+        let mut legacy = serde_json::to_value(region(true)).unwrap();
+        legacy.as_object_mut().unwrap().remove("replicated");
+        let wire_region: wire::HistoryRegion = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(!wire_region.replicated);
+        let prepared: crate::model::contract::HistoryRegion =
+            serde_json::from_value(legacy).unwrap();
+        assert!(!prepared.replicated);
+    }
+
+    #[test]
     fn supported_contract_versions_preserve_their_declared_version() {
         for version in [1, 2, 3] {
             let contract = wire::ServingContract {

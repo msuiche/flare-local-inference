@@ -7,31 +7,88 @@
 
 use super::{
     NativeResources,
+    cache_memory::SharedCachePlan,
     driver::{Access, Location},
 };
 use crate::Result;
 
+/// `CU_MEM_ACCESS_FLAGS_PROT_READ`.
+pub(super) const ACCESS_PROT_READ: i32 = 1;
+/// `CU_MEM_ACCESS_FLAGS_PROT_READWRITE`.
+pub(super) const ACCESS_PROT_READWRITE: i32 = 3;
+
+/// Attach `(owner, peer)` access flags to each `(address, nbytes)` mapping of allocation
+/// `name`. A peer rank's read-only view of a cross-rank shared host-VMM chunk is `PROT_READ`
+/// for every device; the rank-0 writer mapping of such a chunk is read-write for its owner and
+/// `PROT_READ` for importing peers; every other mapping is read-write.
+pub(super) fn flag_mappings(
+    plan: Option<&SharedCachePlan>,
+    name: &str,
+    mappings: &[(u64, usize)],
+) -> Vec<(u64, usize, i32, i32)> {
+    let shared = plan.map(|plan| plan.shared_host_mappings(name)).unwrap_or_default();
+    mappings
+        .iter()
+        .map(|&(address, nbytes)| {
+            let (owner_flags, peer_flags) = match shared.get(&(address, nbytes as u64)) {
+                Some(true) => (ACCESS_PROT_READ, ACCESS_PROT_READ),
+                Some(false) => (ACCESS_PROT_READWRITE, ACCESS_PROT_READ),
+                None => (ACCESS_PROT_READWRITE, ACCESS_PROT_READWRITE),
+            };
+            (address, nbytes, owner_flags, peer_flags)
+        })
+        .collect()
+}
+
+pub(super) fn grant_mappings_with_flags(
+    owner: usize,
+    name: &str,
+    mappings: &[(u64, usize, i32, i32)],
+    readers: &[(usize, i32)],
+    mut grant: impl FnMut(&str, u64, usize, &[Access]) -> Result<()>,
+) -> Result<()> {
+    let mut access: Vec<Access> = Vec::with_capacity(readers.len());
+    for &(address, nbytes, owner_flags, peer_flags) in mappings {
+        access.clear();
+        for &(rank, device) in readers {
+            let flags = if rank == owner {
+                owner_flags
+            } else {
+                peer_flags
+            };
+            access.push(Access {
+                location: Location { kind: 1, device },
+                flags,
+            });
+        }
+        let operation = format!(
+            "cuMemSetAccess owner_rank={owner} allocation={name:?} address={address:#x} bytes={nbytes} owner_flags={owner_flags} peer_flags={peer_flags} readers(rank,device)={readers:?}"
+        );
+        grant(&operation, address, nbytes, &access)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 pub(super) fn grant_mappings(
     owner: usize,
     name: &str,
     mappings: &[(u64, usize)],
     readers: &[(usize, i32)],
-    mut grant: impl FnMut(&str, u64, usize, &[Access]) -> Result<()>,
+    grant: impl FnMut(&str, u64, usize, &[Access]) -> Result<()>,
 ) -> Result<()> {
-    let access: Vec<_> = readers
+    let flagged: Vec<(u64, usize, i32, i32)> = mappings
         .iter()
-        .map(|&(_, device)| Access {
-            location: Location { kind: 1, device },
-            flags: 3,
+        .map(|&(address, nbytes)| {
+            (
+                address,
+                nbytes,
+                ACCESS_PROT_READWRITE,
+                ACCESS_PROT_READWRITE,
+            )
         })
         .collect();
-    for &(address, nbytes) in mappings {
-        let operation = format!(
-            "cuMemSetAccess owner_rank={owner} allocation={name:?} address={address:#x} bytes={nbytes} readers(rank,device)={readers:?}"
-        );
-        grant(&operation, address, nbytes, &access)?;
-    }
-    Ok(())
+    grant_mappings_with_flags(owner, name, &flagged, readers, grant)
 }
 
 impl NativeResources {
@@ -42,10 +99,11 @@ impl NativeResources {
             .peer_readers
             .get(&storage.address)
             .map_or(local.as_slice(), Vec::as_slice);
-        grant_mappings(
+        let flagged = flag_mappings(self.shared_cache_plan.as_ref(), name, &storage.mappings);
+        grant_mappings_with_flags(
             self.rank,
             name,
-            &storage.mappings,
+            &flagged,
             readers,
             |operation, address, nbytes, access| unsafe {
                 self.driver.check(
@@ -141,5 +199,61 @@ mod tests {
         ] {
             assert!(message.contains(expected), "{message}");
         }
+    }
+
+    #[test]
+    fn grant_mappings_with_flags_applies_prot_read_to_peer_shared_host_chunks() {
+        let mappings = [
+            (0x200000, 0x200000, ACCESS_PROT_READWRITE, ACCESS_PROT_READWRITE),
+            (0x400000, 0x200000, ACCESS_PROT_READ, ACCESS_PROT_READ),
+        ];
+        let readers = [(1, 1)];
+        let mut seen = Vec::new();
+        grant_mappings_with_flags(
+            1,
+            "mla-kv",
+            &mappings,
+            &readers,
+            |_, address, bytes, access| {
+                assert_eq!(access.len(), 1);
+                seen.push((address, bytes, access[0].flags));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            seen,
+            vec![
+                (0x200000, 0x200000, ACCESS_PROT_READWRITE),
+                (0x400000, 0x200000, ACCESS_PROT_READ),
+            ]
+        );
+    }
+
+    #[test]
+    fn shared_host_owner_mapping_grants_rw_to_owner_and_ro_to_importing_peers() {
+        let mappings = [(0x400000, 0x200000, ACCESS_PROT_READWRITE, ACCESS_PROT_READ)];
+        let readers = [(0, 0), (1, 1), (2, 2), (3, 3)];
+        let mut observed = Vec::new();
+        grant_mappings_with_flags(
+            0,
+            "kv",
+            &mappings,
+            &readers,
+            |_, _, _, access| {
+                observed.extend(access.iter().map(|a| (a.location.device, a.flags)));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            observed,
+            vec![
+                (0, ACCESS_PROT_READWRITE),
+                (1, ACCESS_PROT_READ),
+                (2, ACCESS_PROT_READ),
+                (3, ACCESS_PROT_READ),
+            ]
+        );
     }
 }

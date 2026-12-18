@@ -557,6 +557,10 @@ pub struct HistoryRegion {
     pub storage: StateView,
     pub tokens_per_record: usize,
     pub window_tokens: usize,
+    /// True when this paged history region holds identical bytes across every local TP rank
+    /// so host-backed CUDA VMM pages can share one physical host allocation across ranks.
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub replicated: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1790,7 +1794,7 @@ mod tests {
             dtype: Dtype::Int32, shape: vec![2], strides: vec![4],
         };
         let mut manifest = ExecutionManifest {
-            engram: None, grammar_delivery: None, collectives: None, async_transfers: None, cache: None, offload: None,
+            engram: None, grammar_delivery: None, collectives: None, async_transfers: None, cache: None, shared_host_kv: None, copy_gate: None, offload: None,
             abi_version: crate::execution::ABI_VERSION, context: 0, device: 0,
             completion_token_capacity: 8,
             max_active: 1, input_frame_bytes: 8,
@@ -1951,7 +1955,7 @@ mod tests {
         let mut manifest = crate::model::testing::manifest(&config);
         let storage = contract.graphs[0].state[0].view.clone();
         contract.cache.regions.push(HistoryRegion {
-            kind: HistoryKind::RecurrentState, storage: storage.clone(), tokens_per_record: 1, window_tokens: 0,
+            kind: HistoryKind::RecurrentState, storage: storage.clone(), tokens_per_record: 1, window_tokens: 0, replicated: false,
         });
         manifest.tuning_graphs.push(crate::execution::TuningGraphDescriptor {
             name: "tune".into(), handle: 99999, outputs: vec![storage.buffer], status_buffer: "frame_index".into(),
@@ -2297,7 +2301,7 @@ mod tests {
         denoise_bindings.push(InputBinding { buffer_name: "cfg_scale".into(), host_offset: 1060, nbytes: 4 });
 
         let manifest = ExecutionManifest {
-            engram: None, grammar_delivery: None, collectives: None, async_transfers: None, cache: None, offload: None,
+            engram: None, grammar_delivery: None, collectives: None, async_transfers: None, cache: None, shared_host_kv: None, copy_gate: None, offload: None,
             abi_version: crate::execution::ABI_VERSION,
             completion_token_capacity: 8,
             context: 1, device: 0, max_active: 1, input_frame_bytes: 2048,

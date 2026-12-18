@@ -598,7 +598,9 @@ exceed `--kv-cache-limit` or virtual capacity. Joint sizing
 device KV VRAM (reporting `"pinned device KV VRAM"` when pinned backing caps
 growth), incoming host page-table fan-in across spillable KV owners and
 eligible continuation-row snapshot owners (`incoming_host_pt_budget`, `1/256`
-of mapped host KV plus alias-capped snapshot bytes), and capture-growth overhead, and `compact_cache_layouts` reserves the
+of mapped host KV plus alias-capped snapshot bytes), and capture-growth
+overhead, charging unaliased host chunks of `HistoryRegion.replicated` KV
+planes once per host rather than once per local rank, and `compact_cache_layouts` reserves the
 tier-split handle delta only for spillable planes within Linux's 524,288
 `RS_UNIQUE_HANDLE_RANGE` limit before mapping. Because
 the scheduler pops lowest free page IDs first, active requests fill device VRAM
@@ -606,20 +608,40 @@ before spilling into host RAM, and parked `STATE_ROWS` snapshots alias onto the
 highest host page IDs. Across multi-host clusters,
 `CacheAgreement::device_pages` negotiates the cluster-wide minimum device page
 boundary (`cluster_device_pages`) for rank zero's scheduler while each host
-maps its own local VRAM/host split within its budget. During admission of a
-validated, feasible plan when the scheduler and executor are idle
-(`active_request_count() == 0` and `outstanding() == 0`), the runtime performs
-demand-driven checkpoint page migration across local, threaded, and
-socket-coordinated ranks without stalling concurrent decoders or mutating VRAM
-on failed admissions: unrelated idle checkpoints demote device pages to host
-RAM (propagating descendant recency and reuse protection upward so shared
+maps its own local VRAM/host split within its budget. For a validated, feasible
+admission plan, the runtime performs demand-driven checkpoint page migration
+across local, threaded, and socket-coordinated ranks without mutating VRAM on
+failed admissions: unrelated idle checkpoints demote device pages to host RAM
+(propagating descendant recency and reuse protection upward so shared
 system-prompt roots demote last), and decode-bound prefix hits
 (`!prompt_logprobs && max_new_tokens >= 8`) promote host pages back into device
 VRAM and refresh the admission plan in place while reserving device pages for
-new prompt tail and Selene inbound pages. Single-GPU SM103/SM120 and
-single-host TP2 SM120 two-tier VMM and migration are live-qualified; cross-host
-multi-node migration and `device_pages` agreement are verified by CPU
-loopback-socket tests only.
+new prompt tail and Selene inbound pages; a background demotion also restores
+free device pages when fewer than 10 percent remain. Local and threaded ranks
+copy pages on a per-rank lowest-priority copy stream that overlaps graph
+execution, gated by the shared `CopyEngineGate`
+([scheduling runtime](scheduling-runtime-design.md#online-kv-tiering-at-admission)).
+Rank zero of a threaded group commits a migration only after the local copy and
+all peer copies succeed. A peer that cannot confirm copy-stream drain reports
+the failure, stops accepting work, drains submitted frames and exits. Peer loss,
+an undrained copy or a missed reply deadline poisons the coordinator and
+requires peer drain. Socket-coordinated multi-host ranks migrate synchronously
+and only with no frame outstanding.
+
+Two-tier VMM mapping is live-qualified on single-GPU SM103/SM120 and single-host
+TP=2 SM120. On one SM120 GPU, `flare run` with 32 device and 224 host KV pages
+exercised promotion and demotion during concurrent decode and prefix hits. On
+four SM120 GPUs in one host (TP=4), `ThreadedExecutor` ran two-tier migration
+alongside serving graphs with cross-rank fencing and commit. Live qualification
+also covers Level-2 VMM sleep and wake, successful inference after wake, and
+clean peer drain and close.
+
+CPU fault-injection tests and bounded lifecycle models cover coordinator poison
+and frame drain after an undrained peer copy. CPU tests cover shared replicated
+host backing with read-only peer mappings (`PROT_READ`), cross-host migration
+and `device_pages` agreement (loopback sockets for multi-host tests). None of
+these cases is live-qualified across GPUs. A single-GPU CUDA test exercises
+peer write elision without a second rank mapping the shared handle.
 
 **Driver handle compaction (`RS_UNIQUE_HANDLE_RANGE`).** Linux UVM duplicates
 external mappings into a shared NVIDIA RM client limited to 524,288 automatic

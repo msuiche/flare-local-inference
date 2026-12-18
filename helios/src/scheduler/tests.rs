@@ -356,9 +356,10 @@ fn promote_on_hit_restores_host_checkpoint_to_device_and_excludes_hit_from_demot
     let mut budget = s.free_device_page_count() - demand.tail_pages;
     while budget > 0 {
         let migration = s.begin_device_promotion(cp_a, budget.min(2)).unwrap().unwrap();
-        assert_eq!(migration.checkpoint, cp_a);
+        assert_eq!(migration.plans.len(), 1);
+        assert_eq!(migration.plans[0].checkpoint, cp_a);
         assert!(migration.pairs.iter().all(|&(src, dst)| src.0 >= 6 && dst.0 < 6));
-        budget -= s.commit_device_promotion(migration).unwrap();
+        budget -= s.commit_device_promotion_lenient(migration).unwrap();
     }
     assert_eq!(s.stats().device_pages_promoted, 4);
     assert_eq!(s.free_device_page_count(), 1);
@@ -448,7 +449,7 @@ fn coalesced_demotion_batch_moves_multiple_checkpoints_including_parent_and_chil
     assert_eq!(plan_cps, vec![cp_other, cp_child, cp_root]);
     assert!(batch.pairs.iter().all(|&(src, dst)| src.0 < 8 && dst.0 >= 8));
 
-    let moved = s.commit_device_demotion_batch(batch).unwrap();
+    let moved = s.commit_device_demotion_batch_lenient(batch).unwrap();
     assert_eq!(moved, 4);
     assert_eq!(s.stats().free_device_pages, 8);
     assert_eq!(s.stats().device_pages_demoted, 4);
@@ -489,7 +490,8 @@ fn commit_migration_restores_destination_pages_when_remap_fails() {
     assert_eq!(s.stats().device_pages_demoted, 0);
     s.cache.unpin(cp).unwrap();
 
-    // Demote cleanly, then verify the same zero-leak guarantee on a failing promotion commit.
+    // Demote cleanly, then verify that a promotion skipped because a reader pinned the
+    // checkpoint mid-copy returns its destination pages.
     let demote_ok = s.begin_device_demotion(2).unwrap().unwrap();
     assert_eq!(s.commit_device_demotion(demote_ok).unwrap(), 2);
     assert_eq!(s.free_page_count(), 14);
@@ -499,7 +501,7 @@ fn commit_migration_restores_destination_pages_when_remap_fails() {
     assert_eq!(s.free_page_count(), 12);
     assert_eq!(s.free_device_page_count(), 4);
     s.cache.pin(cp).unwrap();
-    assert!(s.commit_device_promotion(promote).is_err());
+    assert_eq!(s.commit_device_promotion_lenient(promote).unwrap(), 0);
     assert_eq!(s.free_page_count(), 14);
     assert_eq!(s.free_device_page_count(), 6);
     assert_eq!(s.stats().device_pages_promoted, 0);
@@ -5070,7 +5072,6 @@ fn reset_prefix_cache_reclaims_tiered_device_and_host_pages_consistently() {
     assert_eq!(s.stats().free_pages, 16);
 }
 
-
 #[test]
 fn request_kv_pages_and_pinned_idle_split_track_prefix_sharing_and_non_request_pins() {
     let mut s = scheduler(4, 32, 8);
@@ -5497,4 +5498,455 @@ fn pipelined_errored_prefill_drains_without_resurrection() {
         assert_eq!(s.finish(h).unwrap(), None);
         s.assert_idle().unwrap();
     }
+}
+
+#[test]
+fn async_migration_demand_proactive_watermark_and_lenient_commit_operate_under_active_load() {
+    let mut s = scheduler(4, 32, 6);
+    s.set_device_pages(10);
+
+    // Publish session A (256 tokens = 4 pages) and demote it to host VMM.
+    let a = s.admit(spec(256, 1)).unwrap();
+    init(&mut s, 1);
+    let prefill_a = s.plan().unwrap();
+    s.commit(&prefill_a, Fence(2)).unwrap();
+    for out in s
+        .complete(Fence(2), &records(a, 2, 256, 1, 42, 1), Default::default())
+        .unwrap()
+    {
+        s.published_output(out.request, Fence(2)).unwrap();
+    }
+    let snap_a = s.plan().unwrap();
+    s.commit(&snap_a, Fence(3)).unwrap();
+    s.complete(Fence(3), &state_records(&s, &snap_a, 3), Default::default())
+        .unwrap();
+    let cp_a = s.finish(a).unwrap().unwrap();
+
+    let demote_a = s.begin_device_demotion(4).unwrap().unwrap();
+    assert_eq!(demote_a.required_fence, Fence(3));
+    assert_eq!(s.commit_device_demotion(demote_a).unwrap(), 4);
+    assert_eq!(s.free_device_page_count(), 10);
+
+    // Publish two unrelated cold sessions B and C occupying 9 device pages (free_device = 1,
+    // right at 10% watermark -> no proactive trigger yet).
+    let mut prompt_b = spec(256, 1);
+    prompt_b.prompt[0] = 500;
+    let b = s.admit(prompt_b).unwrap();
+    init(&mut s, 4);
+    let prefill_b = s.plan().unwrap();
+    s.commit(&prefill_b, Fence(5)).unwrap();
+    for out in s
+        .complete(Fence(5), &records(b, 5, 256, 1, 51, 1), Default::default())
+        .unwrap()
+    {
+        s.published_output(out.request, Fence(5)).unwrap();
+    }
+    let snap_b = s.plan().unwrap();
+    s.commit(&snap_b, Fence(6)).unwrap();
+    s.complete(Fence(6), &state_records(&s, &snap_b, 6), Default::default())
+        .unwrap();
+    let cp_b = s.finish(b).unwrap().unwrap();
+
+    let mut prompt_c = spec(320, 1);
+    prompt_c.prompt[0] = 600;
+    let c = s.admit(prompt_c).unwrap();
+    init(&mut s, 7);
+    let prefill_c = s.plan().unwrap();
+    s.commit(&prefill_c, Fence(8)).unwrap();
+    for out in s
+        .complete(Fence(8), &records(c, 8, 320, 1, 61, 1), Default::default())
+        .unwrap()
+    {
+        s.published_output(out.request, Fence(8)).unwrap();
+    }
+    let snap_c = s.plan().unwrap();
+    s.commit(&snap_c, Fence(9)).unwrap();
+    s.complete(Fence(9), &state_records(&s, &snap_c, 9), Default::default())
+        .unwrap();
+    let cp_c = s.finish(c).unwrap().unwrap();
+    assert_eq!(s.free_device_page_count(), 1);
+    assert_eq!(s.proactive_demotion_pages(), 0);
+
+    // Admit an unrelated active request D consuming the last free device page AND leave a GPU
+    // submission in flight!
+    let mut prompt_d = spec(64, 16);
+    prompt_d.prompt[0] = 700;
+    let d = s.admit(prompt_d).unwrap();
+    let init_d = s.plan().unwrap();
+    s.commit(&init_d, Fence(10)).unwrap();
+    assert_eq!(s.active_request_count(), 1);
+    assert_eq!(s.outstanding_frames(), 1);
+    assert_eq!(s.free_device_page_count(), 0);
+    // Below 10% watermark (0 < 1) -> proactive demotion requests 2 pages (20% target).
+    assert_eq!(s.proactive_demotion_pages(), 2);
+
+    // Even with active request D + in-flight submission Fence(10), returning turn on session A
+    // still computes non-None device admission demand!
+    let turn2_a = spec(260, 16);
+    let plan_a = s.plan_admission(&turn2_a).unwrap();
+    let demand_a = s
+        .device_admission_demand_for_plan(&turn2_a, &plan_a, None)
+        .expect("two-tier admission demand must stay active under continuous load");
+    assert_eq!(demand_a.hit_checkpoint, Some(cp_a));
+    assert_eq!(demand_a.promotable_host_pages, 4);
+
+    // Begin coalesced demotion covering cp_b and cp_c; concurrently pin cp_b while copy is in
+    // flight to prove commit_device_demotion_batch_lenient commits cp_c and releases cp_b's
+    // destination pages with zero leak and zero error.
+    let batch = s
+        .begin_device_demotion_batch_excluding(6, Some(cp_a))
+        .unwrap()
+        .unwrap();
+    assert!(batch.plans.iter().any(|p| p.checkpoint == cp_b));
+    assert!(batch.plans.iter().any(|p| p.checkpoint == cp_c));
+    let free_before = s.free_page_count();
+    s.cache.pin(cp_b).unwrap();
+    let moved = s.commit_device_demotion_batch_lenient(batch).unwrap();
+    assert_eq!(moved, 2, "only unpinned cp_c pages in the batch should commit");
+    assert_eq!(
+        s.free_page_count(),
+        free_before + 6,
+        "skipped cp_b destinations and committed cp_c old device pages must all return"
+    );
+    s.cache.unpin(cp_b).unwrap();
+
+    // Clean up in-flight submission and request D.
+    s.complete(Fence(10), &state_records(&s, &init_d, 10), Default::default())
+        .unwrap();
+    s.cancel(d).unwrap();
+}
+
+
+#[test]
+fn shared_host_kv_restricts_writable_allocations_to_device_pages_and_budgets_inbound() {
+    // 12 total pages: 0..4 device VRAM, 4..12 shared read-only peer host-VMM.
+    let mut s = scheduler(4, 12, 6);
+    s.set_device_pages(4);
+    s.set_shared_host_kv(true);
+    assert!(s.has_shared_host_kv());
+    assert_eq!(s.free_writable_page_count(), 4);
+
+    // Admit 2 active requests (`spec(64, 1)` reserves 2 pages each = 4 pages), consuming all
+    // 4 writable device pages (0..4).
+    let mut active = Vec::new();
+    for idx in 0..2u32 {
+        let mut req = spec(64, 1);
+        req.prompt[0] = 900 + idx;
+        let h = s.admit(req).unwrap();
+        let live = s.request(h).unwrap();
+        assert!(
+            live.reserved_pages.iter().all(|p| p.0 < 4),
+            "shared host-VMM must only assign writable device pages (< 4)"
+        );
+        active.push(h);
+    }
+    assert_eq!(s.free_device_page_count(), 0);
+    assert_eq!(s.free_writable_page_count(), 0);
+    assert_eq!(s.free_page_count(), 8);
+
+    // Even with 8 free host pages (4..12), a 3rd request requiring writable pages MUST be
+    // rejected rather than overflowing into PROT_READ peer host-VMM pages!
+    let mut overflow = spec(64, 1);
+    overflow.prompt[0] = 999;
+    let plan = s.plan_admission(&overflow).unwrap();
+    assert!(!s.can_admit_planned(&overflow, &plan, None));
+    assert!(s.admit(overflow).is_err());
+
+    // Cancel 1 active request to free 2 device pages; inbound restore requesting >2 writable
+    // pages must NOT fit even though 8 host pages are free, while inbound requesting 1 ticket
+    // page + 1 tail page (2 writable total) fits and budgets both into
+    // `device_admission_demand_for_plan`.
+    s.cancel(active.pop().unwrap()).unwrap();
+    assert_eq!(s.free_writable_page_count(), 2);
+
+    let mut inbound_spec = spec(192, 1);
+    inbound_spec.prompt[0] = 888;
+    let inbound_plan = s.plan_admission(&inbound_spec).unwrap();
+    let key_2p = inbound_plan.history.key_at(128).unwrap();
+    let inbound_2p = InboundRequest {
+        key: key_2p,
+        consumed_tokens: 128,
+        pages: 2,
+    };
+    // 2 ticket pages + 1 tail page = 3 > 2 writable device pages -> cannot admit!
+    assert!(!s.can_admit_planned(&inbound_spec, &inbound_plan, Some(&inbound_2p)));
+
+    let key_1p = inbound_plan.history.key_at(64).unwrap();
+    let inbound_1p = InboundRequest {
+        key: key_1p,
+        consumed_tokens: 64,
+        pages: 1,
+    };
+    // 1 ticket page + 2 tail pages = 3 > 2 -> cannot admit; shrink prompt to 128 tokens (1 ticket + 1 tail = 2).
+    assert!(!s.can_admit_planned(&inbound_spec, &inbound_plan, Some(&inbound_1p)));
+    let mut inbound_spec_2 = spec(127, 1);
+    inbound_spec_2.prompt[0] = 889;
+    let inbound_plan_2 = s.plan_admission(&inbound_spec_2).unwrap();
+    let key_fit = inbound_plan_2.history.key_at(64).unwrap();
+    let inbound_fit = InboundRequest {
+        key: key_fit,
+        consumed_tokens: 64,
+        pages: 1,
+    };
+    assert!(s.can_admit_planned(&inbound_spec_2, &inbound_plan_2, Some(&inbound_fit)));
+    let demand = s
+        .device_admission_demand_for_plan(&inbound_spec_2, &inbound_plan_2, Some(&inbound_fit))
+        .expect("feasible inbound admission must report device page demand including inbound pages");
+    assert_eq!(demand.tail_pages, 2);
+
+    let admitted = s
+        .admit_planned(inbound_spec_2, inbound_plan_2, Some(inbound_fit))
+        .unwrap();
+    let ticket = admitted.ticket.expect("expected inbound ticket");
+    assert!(
+        ticket.pages.iter().all(|p| p.0 < 4),
+        "inbound restore ticket pages must stay strictly inside writable device VRAM (< 4)"
+    );
+    let live = s.request(admitted.handle).unwrap();
+    assert!(
+        live.reserved_pages.iter().all(|p| p.0 < 4),
+        "inbound request reserved pages must stay strictly inside writable device VRAM (< 4)"
+    );
+    s.cancel(admitted.handle).unwrap();
+    for h in active {
+        s.cancel(h).unwrap();
+    }
+}
+
+#[test]
+fn shared_host_kv_rejects_oversized_cold_request_with_terminal_context_error() {
+    let mut s = scheduler(2, 8, 4);
+    s.set_device_pages(4);
+    s.set_shared_host_kv(true);
+    // 5 pages needed (page_tokens=64 -> 260 tokens > 4 writable device pages, <= 8 total pages).
+    let oversized = spec(260, 1);
+    let err = s.admit(oversized).unwrap_err();
+    assert!(
+        matches!(err, crate::Error::Admission(crate::AdmissionError::Context(_))),
+        "expected terminal Context rejection for oversized cold request, got {err:?}"
+    );
+    assert_eq!(s.active_request_count(), 0);
+}
+
+/// Publishes `request` as a ready idle checkpoint through Init, Prefill, and Snapshot frames
+/// at fences `fence_base..fence_base + 3`.
+fn publish_idle_checkpoint(
+    s: &mut RequestScheduler,
+    request: RequestSpec,
+    fence_base: u64,
+) -> CheckpointId {
+    let prompt_len = request.prompt.len() as i64;
+    let h = s.admit(request).unwrap();
+    let init = s.plan().unwrap();
+    s.commit(&init, Fence(fence_base)).unwrap();
+    s.complete(Fence(fence_base), &state_records(s, &init, fence_base), Default::default())
+        .unwrap();
+    let prefill = s.plan().unwrap();
+    assert_eq!(prefill.kind, GraphKind::Prefill);
+    s.commit(&prefill, Fence(fence_base + 1)).unwrap();
+    for out in s
+        .complete(
+            Fence(fence_base + 1),
+            &records(h, fence_base + 1, prompt_len, 1, 42, 1),
+            Default::default(),
+        )
+        .unwrap()
+    {
+        s.published_output(out.request, Fence(fence_base + 1)).unwrap();
+    }
+    let snap = s.plan().unwrap();
+    assert_eq!(snap.kind, GraphKind::Snapshot);
+    s.commit(&snap, Fence(fence_base + 2)).unwrap();
+    s.complete(
+        Fence(fence_base + 2),
+        &state_records(s, &snap, fence_base + 2),
+        Default::default(),
+    )
+    .unwrap();
+    s.finish(h).unwrap().unwrap()
+}
+
+#[test]
+fn shared_host_kv_oversized_inbound_admission_fails_without_evicting_checkpoints() {
+    // 16 total pages: 0..4 writable device VRAM, 4..16 shared read-only host VMM.
+    let mut s = scheduler(4, 16, 6);
+    s.set_device_pages(4);
+    s.set_shared_host_kv(true);
+
+    // One cold checkpoint in the host tier and one in device VRAM.
+    let cp_host = publish_idle_checkpoint(&mut s, spec(64, 1), 1);
+    let demote = s.begin_device_demotion(1).unwrap().unwrap();
+    assert_eq!(s.commit_device_demotion(demote).unwrap(), 1);
+    let mut device_prompt = spec(64, 1);
+    device_prompt.prompt = vec![77; 64];
+    let cp_device = publish_idle_checkpoint(&mut s, device_prompt, 4);
+    assert_eq!(s.free_writable_page_count(), 3);
+
+    // An inbound restore whose request pages fit the writable range on their own, but whose
+    // request pages plus ticket pages exceed it.
+    let mut inbound_spec = spec(300, 1);
+    inbound_spec.prompt = vec![55; 300];
+    let plan = s.plan_admission(&inbound_spec).unwrap();
+    assert_eq!(plan.resident_tokens(), 0);
+    let inbound = InboundRequest {
+        key: plan.history.key_at(128).unwrap(),
+        consumed_tokens: 128,
+        pages: 2,
+    };
+    let reserved = s.admission_pages(300, 1, false, 128);
+    assert!(reserved <= s.writable_page_limit());
+    assert!(reserved + inbound.pages > s.writable_page_limit());
+    assert!(!s.can_admit_planned(&inbound_spec, &plan, Some(&inbound)));
+
+    let evictions_before = s.stats().snapshot_evictions;
+    let err = s.admit_planned(inbound_spec, plan, Some(inbound)).unwrap_err();
+    assert!(
+        matches!(err, crate::Error::Admission(crate::AdmissionError::Capacity(_))),
+        "oversized inbound admission must fail with Capacity, got {err:?}"
+    );
+    assert_eq!(s.stats().snapshot_evictions, evictions_before);
+    assert!(s.cache().checkpoint(cp_host).is_ok());
+    assert!(s.cache().checkpoint(cp_device).is_ok());
+    assert_eq!(s.free_writable_page_count(), 3);
+    assert_eq!(s.active_request_count(), 0);
+}
+
+#[test]
+fn promotion_coalesces_host_resident_ancestor_chain_shallowest_first() {
+    let mut s = scheduler(4, 16, 4);
+    s.set_device_pages(8);
+    let cp_root = publish_idle_checkpoint(&mut s, spec(64, 1), 1);
+    let cp_mid = publish_idle_checkpoint(&mut s, spec(128, 1), 4);
+    let cp_leaf = publish_idle_checkpoint(&mut s, spec(192, 1), 7);
+
+    let demote = s.begin_device_demotion_batch_excluding(8, None).unwrap().unwrap();
+    assert_eq!(s.commit_device_demotion_batch_lenient(demote).unwrap(), 3);
+    for cp in [cp_root, cp_mid, cp_leaf] {
+        assert!(s.cache().checkpoint(cp).unwrap().tail_pages().iter().all(|p| p.0 >= 8));
+    }
+
+    // A one-page budget promotes only the shallowest ancestor.
+    let short = s.begin_device_promotion(cp_leaf, 1).unwrap().unwrap();
+    let short_cps: Vec<CheckpointId> = short.plans.iter().map(|p| p.checkpoint).collect();
+    assert_eq!(short_cps, vec![cp_root]);
+    s.abort_kv_migration_batch(short, true).unwrap();
+
+    // A sufficient budget moves the whole chain in one batch, root first.
+    let batch = s.begin_device_promotion(cp_leaf, 8).unwrap().unwrap();
+    let plan_cps: Vec<CheckpointId> = batch.plans.iter().map(|p| p.checkpoint).collect();
+    assert_eq!(plan_cps, vec![cp_root, cp_mid, cp_leaf]);
+    assert_eq!(batch.pairs.len(), 3);
+    assert!(batch.pairs.iter().all(|&(src, dst)| src.0 >= 8 && dst.0 < 8));
+    assert_eq!(s.commit_device_promotion_lenient(batch).unwrap(), 3);
+    assert_eq!(s.stats().device_pages_promoted, 3);
+    for cp in [cp_root, cp_mid, cp_leaf] {
+        let node = s.cache().checkpoint(cp).unwrap();
+        assert_eq!(node.pin_count(), 0);
+        assert!(node.tail_pages().iter().all(|p| p.0 < 8));
+    }
+    assert!(s.begin_device_promotion(cp_leaf, 8).unwrap().is_none());
+}
+
+#[test]
+fn shared_host_kv_export_fits_ignores_free_read_only_host_pages() {
+    // 12 total pages: 0..4 writable device VRAM, 4..12 shared read-only host VMM.
+    let mut s = scheduler(4, 12, 6);
+    s.set_device_pages(4);
+    s.set_shared_host_kv(true);
+    let cp = publish_idle_checkpoint(&mut s, spec(64, 1), 1);
+    let mut growing = spec(60, 400);
+    growing.prompt = vec![66; 60];
+    growing.growable_output = true;
+    let decoder = s.admit(growing).unwrap();
+    {
+        let req = s.request_mut(decoder).unwrap();
+        req.phase = RequestPhase::Decode;
+        req.scheduled_consumed = 255;
+    }
+    let growth = s.decode_growth_pages();
+    assert!(growth > s.free_writable_page_count());
+    assert!(growth <= s.free_page_count());
+
+    // Free host-tier pages cannot serve decode growth, so pinning `cp` for an export does not
+    // leave room for the running decoder.
+    assert!(!s.export_fits(cp, None));
+    s.cancel(decoder).unwrap();
+}
+
+#[test]
+fn shared_host_kv_pinned_prefix_shortfall_fails_without_evicting_unrelated_checkpoints() {
+    // 16 total pages: 0..4 writable device VRAM, 4..16 shared read-only host VMM.
+    let mut s = scheduler(4, 16, 6);
+    s.set_device_pages(4);
+    s.set_shared_host_kv(true);
+    let prefix = publish_idle_checkpoint(&mut s, spec(64, 1), 1);
+    let mut unrelated_prompt = spec(64, 1);
+    unrelated_prompt.prompt = vec![77; 64];
+    let unrelated = publish_idle_checkpoint(&mut s, unrelated_prompt, 4);
+    assert_eq!(s.free_writable_page_count(), 2);
+
+    // The request reuses `prefix` and needs 4 more writable pages: within the writable range,
+    // but its own pinned prefix page leaves only 3 reclaimable writable pages.
+    let request = spec(65, 192);
+    assert_eq!(s.admission_pages(65, 192, false, 64), s.writable_page_limit());
+    let evictions_before = s.stats().snapshot_evictions;
+    let error = s.admit(request).unwrap_err();
+    assert!(
+        matches!(error, crate::Error::Admission(_)),
+        "unexpected admission error: {error:?}"
+    );
+    assert_eq!(s.stats().snapshot_evictions, evictions_before);
+    assert!(s.cache().checkpoint(prefix).is_ok());
+    assert!(s.cache().checkpoint(unrelated).is_ok());
+    assert_eq!(s.free_writable_page_count(), 2);
+    assert_eq!(s.active_request_count(), 0);
+}
+
+#[test]
+fn snapshot_shortfall_after_reclaim_fails_without_evicting_checkpoints() {
+    // Snapshot 0 aliases pages 6..8 and snapshot 1 aliases pages 4..6.
+    let mut s = scheduler(4, 8, 2);
+    s.share_snapshot_pages(&[6..8, 4..6]).unwrap();
+    let pinned = publish_idle_checkpoint(&mut s, spec(64, 1), 1);
+    let mut unrelated_prompt = spec(64, 1);
+    unrelated_prompt.prompt = vec![77; 64];
+    let unrelated = publish_idle_checkpoint(&mut s, unrelated_prompt, 4);
+    assert_eq!(free(&s), (2, 0));
+    s.cache.pin(pinned).unwrap();
+
+    // Evicting `unrelated` frees five pages and snapshot 1, but reserving snapshot 1 takes
+    // back two of those pages, so five pages and one snapshot never fit together.
+    assert!(s.reclaim_fits(None, 5, 0));
+    let evictions_before = s.stats().snapshot_evictions;
+    let error = s.ensure_resources(5, 1).unwrap_err();
+    assert!(
+        matches!(error, crate::Error::Admission(crate::AdmissionError::Capacity(_))),
+        "unexpected admission error: {error:?}"
+    );
+    assert_eq!(s.stats().snapshot_evictions, evictions_before);
+    assert!(s.cache().checkpoint(unrelated).is_ok());
+    assert_eq!(free(&s), (2, 0));
+    s.cache.unpin(pinned).unwrap();
+}
+
+#[test]
+fn completed_migration_clears_pinned_eviction_pressure_for_later_migrations() {
+    let mut s = scheduler(4, 16, 6);
+    s.set_device_pages(4);
+    publish_idle_checkpoint(&mut s, spec(64, 1), 1);
+    let mut second_prompt = spec(64, 1);
+    second_prompt.prompt = vec![77; 64];
+    publish_idle_checkpoint(&mut s, second_prompt, 4);
+
+    // A shortfall while the first demotion holds its pin latches pinned eviction pressure.
+    let batch = s.begin_device_demotion_batch_excluding(1, None).unwrap().unwrap();
+    assert!(s.ensure_resources(15, 0).is_err());
+    assert!(s.has_pinned_eviction_pressure());
+    assert_eq!(s.commit_device_demotion_batch_lenient(batch).unwrap(), 1);
+
+    // The next demotion pins a checkpoint again, but no eviction shortfall has occurred since.
+    let batch = s.begin_device_demotion_batch_excluding(1, None).unwrap().unwrap();
+    assert!(s.has_pinned_checkpoints());
+    assert!(!s.has_pinned_eviction_pressure());
+    s.abort_kv_migration_batch(batch, true).unwrap();
 }

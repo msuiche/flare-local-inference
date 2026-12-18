@@ -199,7 +199,7 @@ pub(super) fn manifest() -> ExecutionManifest {
         collectives: None,
         async_transfers: None,
         cache: None,
-        offload: None,
+        shared_host_kv: None, copy_gate: None, offload: None,
         abi_version: ABI_VERSION,
         context: 1,
         device: 0,

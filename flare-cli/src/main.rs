@@ -1584,6 +1584,7 @@ mod tests {
                     alignment: 2 * mib,
                     maximum: 65_536,
                     pin_in_device: false,
+                    replicated: false,
                 }],
                 state_row_name: String::new(),
                 state_row_unit_bytes: 0,

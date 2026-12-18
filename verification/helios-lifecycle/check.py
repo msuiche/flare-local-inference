@@ -21,7 +21,7 @@ DISPATCH_RING_TEST = "execution::threaded::tests::dispatch_ring_matches_model_ed
 DISPATCH_RING_SUITE = "execution::threaded::tests::"
 CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 18),
           ("RankProtocol", RANK_TEST, "RANK_EDGE ", 15),
-          ("DispatchRing", DISPATCH_RING_TEST, "DISPATCH_RING_EDGE ", 23),
+          ("DispatchRing", DISPATCH_RING_TEST, "DISPATCH_RING_EDGE ", 24),
           ("OffloadTransfer", "offload::transfer::lifecycle_tests::offload_transfers_match_model",
            "OFFLOAD_EDGE ", 16),
           ("CacheOwnership", "cache::lifecycle_tests::bounded_cache_ownership_matches_tla",
@@ -37,7 +37,7 @@ CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 18),
           ("CopyEngineGate", "offload::copy_gate::tests::copy_engine_gate_matches_model",
            "COPY_ENGINE_GATE_EDGE ", 14),
           ("KvMigration", "scheduler::kv_migration_lifecycle_tests::kv_migration_matches_model",
-           "KV_MIGRATION_EDGE ", 10),
+           "KV_MIGRATION_EDGE ", 11),
           ("ReclaimedPageMasking",
            "scheduler::reclaimed_masking_lifecycle_tests::reclaimed_page_masking_matches_model",
            "RECLAIMED_PAGE_MASKING_EDGE ", 10),
@@ -571,12 +571,40 @@ def main():
                  "    /\\ before.coordPhase = \"Idle\"\n"
                  "    /\\ ~before.drain\n"
                  "    /\\ ~before.peerExited\n"
-                 "    /\\ before.pending = {}",
+                 "    /\\ ~before.coordMigration",
                  "CoordPublishMigration(before, after) ==\n"
                  "    /\\ before.coordPhase = \"Idle\"\n"
                  "    /\\ ~before.drain\n"
                  "    /\\ ~before.peerExited",
-                 "MigrationRequiresIdle"),
+                 "MigrationSerialized"),
+                ("DispatchRing",
+                 "    /\\ ~before.peerExited\n"
+                 "    /\\ \\A p \\in Peers : before.peerMigAck[p] = before.migrationEpoch\n"
+                 "    /\\ after = [before EXCEPT !.coordMigration = FALSE]",
+                 "    /\\ ~before.peerExited\n"
+                 "    /\\ after = [before EXCEPT !.coordMigration = FALSE]",
+                 "MigrationSerialized"),
+                ("DispatchRing",
+                 "        !.peerMigAck[p] = before.peerMigration[p] - 1,\n"
+                 "        !.peerExited = TRUE,\n"
+                 "        !.undrainedMigration = TRUE,",
+                 "        !.peerMigAck[p] = before.peerMigration[p] - 1,\n"
+                 "        !.undrainedMigration = TRUE,",
+                 "UndrainedMigrationStopsServing"),
+                ("DispatchRing",
+                 "    /\\ \\E p \\in Peers : before.peerMigAck[p] < before.migrationEpoch\n"
+                 "    /\\ after = [before EXCEPT\n"
+                 "        !.coordMigration = FALSE,\n"
+                 "        !.drain = TRUE,\n"
+                 "        !.coordPhase = \"Draining\"]",
+                 "    /\\ \\E p \\in Peers : before.peerMigAck[p] < before.migrationEpoch\n"
+                 "    /\\ after = [before EXCEPT !.coordMigration = FALSE]",
+                 "MigrationSerialized"),
+                ("DispatchRing",
+                 "    /\\ before.peerInFlight[p] = {}\n"
+                 "    /\\ ~PeerMigrating(before, p)\n",
+                 "    /\\ before.peerInFlight[p] = {}\n",
+                 "NoAbandonedInFlightWork"),
                 ("ReclaimedPageMasking",
                  "    /\\ readExtent \\in 1..before.reqValid",
                  "    /\\ readExtent \\in ValidCounts",
@@ -736,8 +764,24 @@ def main():
                  "    /\\ TRUE\n    /\\ before.cpPage \\in DevicePages",
                  "MigrationRequiresQuiescence"),
                 ("KvMigration",
+                 "CommitDemote(before, after) ==\n    /\\ before.migDir = 1\n    /\\ LET quiescent == before.cpPins = 1 /\\ before.lastUse <= before.done\n           unquiescent == before.cpPins # 1 \\/ before.lastUse > before.done\n       IN after = IF quiescent THEN [before EXCEPT",
+                 "CommitDemote(before, after) ==\n    /\\ before.migDir = 1\n    /\\ LET quiescent == TRUE\n           unquiescent == before.cpPins # 1 \\/ before.lastUse > before.done\n       IN after = IF quiescent THEN [before EXCEPT",
+                 "MigrationRequiresQuiescence"),
+                ("KvMigration",
                  "              !.migDir = 1,\n              !.migSrc = before.cpPage,\n              !.migDst = dst,\n              !.cpPins = @ + 1,",
                  "              !.migDir = 1,\n              !.migSrc = before.cpPage,\n              !.migDst = dst,\n              !.cpPins = @,",
+                 "MigrationHoldsPinAndTier"),
+                ("KvMigration",
+                 "    /\\ before.lastUse <= before.done\n    /\\ before.cpPage \\in HostPages",
+                 "    /\\ TRUE\n    /\\ before.cpPage \\in HostPages",
+                 "MigrationRequiresQuiescence"),
+                ("KvMigration",
+                 "CommitPromote(before, after) ==\n    /\\ before.migDir = 2\n    /\\ LET quiescent == before.cpPins = 1 /\\ before.lastUse <= before.done\n",
+                 "CommitPromote(before, after) ==\n    /\\ before.migDir = 2\n    /\\ LET quiescent == TRUE\n",
+                 "MigrationRequiresQuiescence"),
+                ("KvMigration",
+                 "              !.migDir = 2,\n              !.migSrc = before.cpPage,\n              !.migDst = dst,\n              !.cpPins = @ + 1,",
+                 "              !.migDir = 2,\n              !.migSrc = before.cpPage,\n              !.migDst = dst,\n              !.cpPins = @,",
                  "MigrationHoldsPinAndTier"),
             ]
             with ThreadPoolExecutor(max_workers=min(args.jobs, len(model_mutations))) as pool:
@@ -970,6 +1014,16 @@ def main():
                  "            .unwrap_or_else(|| invalid(\"rank streams did not drain\")));",
                  "        return Err(invalid(\"rank streams did not drain\"));",
                  "expected preserved drain error"),
+                ("undrained peer migration keeps serving",
+                 "        Err(error) if !outcome.drained => Some(error.clone()),",
+                 "        Err(error) if !outcome.drained && false => Some(error.clone()),",
+                 "peer kept serving after an undrained KV migration failure"),
+                ("close drops drained migration error",
+                 "                if shutdown.error.is_none() {\n"
+                 "                    shutdown.error = migration_error;\n"
+                 "                }",
+                 "                let _ = migration_error;",
+                 "close must report the drained KV migration error"),
             ])
             check_mutations(
                 cargo,
@@ -1028,10 +1082,25 @@ def main():
                  "        if true {\n            self.release_unaliased_destinations(&plan.pairs);",
                  "unconfirmed-drain abort must not return destination page to free_pages"),
                 ("demotion leaves destination in free_pages",
-                 "        self.cache.pin(checkpoint)?;\n        let count = destinations.len();\n        for &dst in &destinations {\n            self.remove_free_page(dst);\n        }\n        let pairs = sources\n            .into_iter()\n            .take(count)\n            .zip(destinations)\n            .collect();\n        Ok(Some(KvPageMigrationPlan { checkpoint, pairs }))\n    }\n    /// Completes a device-VRAM-to-host-VMM",
-                 "        self.cache.pin(checkpoint)?;\n        let count = destinations.len();\n        for &dst in &destinations {\n            let _ = dst;\n        }\n        let pairs = sources\n            .into_iter()\n            .take(count)\n            .zip(destinations)\n            .collect();\n        Ok(Some(KvPageMigrationPlan { checkpoint, pairs }))\n    }\n    /// Completes a device-VRAM-to-host-VMM",
+                 "        self.cache.pin(checkpoint)?;\n        let count = destinations.len();\n        for &dst in &destinations {\n            self.remove_free_page(dst);\n        }\n        let pairs = sources\n            .into_iter()\n            .take(count)\n            .zip(destinations)\n            .collect();\n        Ok(Some(KvPageMigrationPlan {\n            checkpoint,\n            pairs,\n            required_fence,\n        }))\n    }\n    /// Completes a device-VRAM-to-host-VMM",
+                 "        self.cache.pin(checkpoint)?;\n        let count = destinations.len();\n        for &dst in &destinations {\n            let _ = dst;\n        }\n        let pairs = sources\n            .into_iter()\n            .take(count)\n            .zip(destinations)\n            .collect();\n        Ok(Some(KvPageMigrationPlan {\n            checkpoint,\n            pairs,\n            required_fence,\n        }))\n    }\n    /// Completes a device-VRAM-to-host-VMM",
                  "reserved destination still in free_pages"),
             ])
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/server/runtime.rs",
+                "server::runtime::phase_tests::async_kv_migration_promotes_and_proactively_demotes_under_continuous_active_load",
+                [
+                    ("proactive demotion ignores exhaustion",
+                     "            || self.proactive_demotion_exhausted\n",
+                     "",
+                     "proactive demotion rescanned the prefix tree without worker progress"),
+                    ("proactive demotion never records exhaustion",
+                     "            self.proactive_demotion_exhausted = true;\n",
+                     "",
+                     "proactive demotion rescanned the prefix tree without worker progress"),
+                ],
+            )
             check_mutations(cargo, ROOT / "helios/src/cache.rs", CHECKS[7][1], [
                 ("unbounded endpoint leaf eviction",
                  """                        let cost_ns = if role_preserving
@@ -1163,12 +1232,12 @@ def main():
             # Confirm Observed.tla + AllowedEdge reject a DispatchRing edge that trips a sticky safety flag.
             bad_edge = (
                 "DISPATCH_RING_EDGE "
-                "[[2, 1, 1, 0, 0, 0, 3, 1, 1, 3, 1, 2, 0, 0, 2, 2, 1, 0, 0, 1, 0, 1, 0], "
+                "[[2, 1, 1, 0, 0, 0, 3, 1, 1, 3, 1, 2, 0, 0, 2, 2, 1, 0, 0, 1, 0, 1, 0, 0], "
                 "[1, 3, 0], "
-                "[3, 1, 1, 0, 0, 1, 3, 1, 1, 3, 1, 2, 0, 0, 2, 2, 1, 1, 0, 1, 0, 1, 0]]\n"
+                "[3, 1, 1, 0, 0, 1, 3, 1, 1, 3, 1, 2, 0, 0, 2, 2, 1, 1, 0, 1, 0, 1, 0, 0]]\n"
             )
             try:
-                check_observations(bad_edge, directory, args.java, jar, "DispatchRing", "DISPATCH_RING_EDGE ", 23)
+                check_observations(bad_edge, directory, args.java, jar, "DispatchRing", "DISPATCH_RING_EDGE ", 24)
             except subprocess.CalledProcessError as failure:
                 if "Invariant SlotReuseSafe is violated" not in failure.output and "Invariant Corresponds is violated" not in failure.output:
                     raise RuntimeError("observed-edge safety check failed for an unexpected reason") from failure
@@ -1562,7 +1631,9 @@ def main():
                      "                        && *slot\n"
                      "                    {\n"
                      "                        *slot = false;\n"
-                     "                        self.available_pages -= 1;\n"
+                     "                        if (page as usize) < self.scheduler.writable_page_limit() {\n"
+                     "                            self.available_pages -= 1;\n"
+                     "                        }\n"
                      "                    }",
                      "                    let _ = page;",
                      "lane 1 must see lane 0's aliased backing consumption and cp1's retained refs under growth pressure 6"),

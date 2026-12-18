@@ -618,13 +618,34 @@ and `[device_pages, pages)` reside in host-backed CUDA VMM for unpinned
 true` stay in device VRAM across all `[0, pages)` and still participate in
 page-table remapping via D2D copies during page migration).
 Active requests allocate lowest page IDs first (`BTreeSet::pop_first`), filling
-device VRAM before overflowing into host VMM.
+device VRAM before overflowing into host VMM. When replicated KV planes share
+one physical host allocation across local ranks
+(`RequestScheduler::set_shared_host_kv`), peer ranks map the shared host pages
+read-only, so writable request and inbound-restore allocations stay within
+`[0, device_pages)`, and peer ranks skip migration copy bytes that land in
+shared host ranges, which local rank zero writes.
+Admission then rejects a request whose own page reservation exceeds
+`device_pages` with `AdmissionError::Context`, and a request plus inbound-restore
+demand above it with `AdmissionError::Capacity`, before evicting any checkpoint.
 
-Inter-tier migration runs only on an idle scheduler (`active_request_count() == 0`,
-no pending submissions, `executor.outstanding() == 0`) inside planned admission
-after `can_admit_planned` succeeds, so synchronous plane copies never stall
-concurrent decoders or mutate VRAM for rejected requests:
+Inter-tier migration copies run while graph frames execute. On local and
+threaded executors, each rank copies on a dedicated lowest-priority CUDA stream
+(`KvMigrationWorker`) in quanta of at most 8 MiB, each entered through the
+shared `CopyEngineGate`, and the runtime polls the batch without blocking graph
+submission. One batch is in flight at a time. A batch starts only after the
+last GPU fence that wrote or read each source checkpoint has completed; its
+source checkpoints stay pinned and its destination pages stay outside
+`free_pages` until the copy finishes. Socket-coordinated multi-host (`Parallel`)
+executors migrate synchronously and only when `executor.outstanding() == 0`.
+Migration starts only for admission candidates that `can_admit_planned`
+accepts, so rejected requests never mutate VRAM:
 
+- **Admission deferral:** `prepare_async_kv_migration_for_admission` computes
+  the candidate's device page demand, starts an urgent demotion or promotion
+  batch, and leaves the candidate pending with `AdmissionBlock::KvMigration`
+  until that batch finishes. A candidate that needs device pages waits behind
+  any in-flight batch, and a prefix hit waits behind an in-flight promotion of
+  its own ancestor chain; other candidates admit while the copy runs.
 - **Subtree-aware coalesced demotion:** `begin_device_demotion_batch_excluding`
   ranks all idle, unpinned, GPU-quiescent checkpoints holding device pages in a
   single bottom-up pass that propagates descendant reuse protection and access
@@ -633,15 +654,32 @@ concurrent decoders or mutate VRAM for rejected requests:
   ancestor while hot session leaves are not demoted ahead of dead sessions'
   interior checkpoints) while excluding the incoming prefix hit's ancestor chain.
   The full admission demotion demand coalesces across cold checkpoints into one
-  synchronized plane-copy batch (chunked internally by
-  `GraphExecutor::migrate_kv_pages`) targeting unaliased host VMM pages.
+  copy batch targeting unaliased host VMM pages; with no unaliased free host
+  page, demotion returns before ranking.
 - **Selective promotion on hit:** decode-bound prefix hits
   (`!spec.prompt_logprobs` and `spec.max_new_tokens >= MIN_PROMOTE_DECODE_TOKENS`,
   where `MIN_PROMOTE_DECODE_TOKENS = 8`) promote unpinned host VMM prefix pages
-  back into device VRAM while reserving VRAM for the request's private tail
-  pages, then refresh `AdmissionPlan` in place before commit. Short replies
-  (`max_new_tokens < 8`) and `prompt_logprobs` requests attend directly to host
-  VMM pages without bulk promotion.
+  back into device VRAM. One promotion batch coalesces every idle host-resident
+  checkpoint in the hit's ancestor chain, root first, up to 256 pages, so a
+  short budget makes shared ancestors device-resident first. Promotion leaves
+  free device pages for the request's own writable pages: its initial
+  reservation, or its full requested generation when writable pages are
+  restricted to device pages. Admission then refreshes `AdmissionPlan` in place
+  before commit. Short replies (`max_new_tokens < 8`) and `prompt_logprobs`
+  requests attend directly to host VMM pages without bulk promotion.
+- **Proactive demotion:** while no batch is in flight and free device pages
+  fall below 10 percent of `device_pages`, a background-priority batch demotes
+  up to 256 cold pages toward 20 percent free (`proactive_demotion_pages`).
+  An attempt that finds no idle unpinned device checkpoint or no unaliased free
+  host page is not repeated until the worker loop makes progress, handles an
+  admin command, or enters sleep, so waiting on in-flight frames does not rescan
+  the prefix tree.
+- **Lenient commit:** when a batch completes, each checkpoint is remapped
+  (`remap_tail_pages`) only if the batch holds its sole pin and every use
+  recorded on it has completed. A checkpoint that a reader still pins, or
+  whose use during the copy has not completed, keeps its source pages, and its
+  destination pages return to `free_pages`. A failed batch returns destination
+  pages only when the copy stream confirmed drain; otherwise they stay withheld.
 - **Formal lifecycle verification:** `verification/helios-lifecycle/KvMigration.tla`
   and `helios/src/scheduler/kv_migration_lifecycle_tests.rs` check page
   ownership, pin/quiescence gating, snapshot-alias disjointness, and rollback
@@ -655,7 +693,9 @@ the page directly to `free_pages` without zeroing. Reclaimed pages therefore
 re-enter allocation carrying whatever prior row bytes (such as `0x7F`/`0xFF`
 FP8 E4M3FN NaN) occupy that backing storage, and are reused without pre-zeroing
 across GPU request allocations, `HostStore::fetch` prefix restores, and
-two-tier device↔host migrations (`GraphExecutor::migrate_kv_pages`).
+two-tier device↔host migrations (`KvMigrationWorker` on local and threaded
+executors, `GraphExecutor::migrate_kv_pages` on multi-host `Parallel`
+executors).
 Complete-page transfers (published checkpoint migrations and full-page writes)
 overwrite all destination `plane.unit_bytes`, whereas partial GPU request
 allocations and any stored page carrying unwritten tail bytes retain prior

@@ -544,6 +544,42 @@ time). Heliopause's `ExecutionCompletion` exposes `gpu_ns`, `wall_ns`, and
 and shutdown wait for confirmed drain, retaining owners until process exit if
 drain is unconfirmed.
 
+## KV page migration
+
+Three `ExecutionManifest` fields describe a rank's prefix-cache storage and
+copy-engine coordination for two-tier KV page migration. The native runtime
+fills them when it builds the rank manifests; none is part of the core wire
+format:
+
+- `cache` holds the rank's `CacheGeometry`: page capacity and the base address
+  and per-page unit size of each KV plane. A page pair `(source, destination)`
+  addresses the same page offset in every plane.
+- `shared_host_kv` is present when replicated KV planes share one physical
+  host-VMM allocation across local ranks. Local rank zero maps the shared
+  ranges read-write; every peer maps them read-only and sets
+  `is_writer_rank = false`. `shared_byte_ranges` lists, per plane in `cache`
+  order, the sorted, non-overlapping byte ranges backed by shared handles. A peer
+  rank skips every copy byte whose destination falls in one of its shared
+  ranges, splitting a page copy that straddles a range boundary, because local
+  rank zero writes identical bytes into the same physical memory.
+- `copy_gate` is the `CopyEngineGate` shared by a host's ranks, present when
+  graphs contain peer copy nodes or several local ranks without all-NVLink
+  connectivity launch peer-access graphs. Peer-copy graphs, host offload, and KV
+  migration copies take leases from it so their copy-engine traffic is
+  ordered. When it is absent, a rank uses the gate of its offload binding;
+  without either, migration copies run ungated.
+
+`GraphExecutor::start_kv_migration` accepts a batch only when the fence it
+names has completed on the rank, every plane's byte extent fits in the address
+space, every index is in range, no pair copies a page onto itself, and no
+destination repeats. It splits the batch into copies of at most 8 MiB and
+`BATCH_ENTRIES` descriptors, submits them to a
+`KvMigrationWorker` thread on the rank's lowest-priority stream, and allows one
+batch in flight per rank. Each copy takes a `CopyEngineGate` lease at the
+batch's priority when a gate exists. A copy that fails without confirming drain
+of the copy stream poisons the gate before releasing its lease, and the rank
+stops submitting graphs while its submitted frames still drain.
+
 ## Native runtime core
 
 Payload cores (`__metadata__.format = "flare-payload"`) and legacy
@@ -587,8 +623,9 @@ serve unchanged without advisory warming.
 
 Schemas live in `proto/runtime_core.proto` and `proto/core.proto`; `prost-build`
 generates Rust bindings when building with `runtime-core` (requiring `protoc`).
-Regenerate checked-in Python bindings (`ignition/preparation/runtime_core_pb2.py`)
-with:
+Regenerate `ignition/preparation/runtime_core_pb2.py` with `protoc` v36.2 so
+its Python runtime check matches the `protobuf` minimum of 7.36.2 in
+`pyproject.toml`:
 
 ```sh
 protoc --proto_path=helios/proto --python_out=ignition/preparation helios/proto/runtime_core.proto

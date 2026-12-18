@@ -31,12 +31,15 @@ use crate::{
 
 use super::{
     DeviceCapability, KvCacheExtend, KvCacheLimit, LoadOptions, MemoryLimit,
+    cache_memory::alias_plane,
     format::invalid,
     memory::{
         EngramHostPlan, HEADROOM_BYTES, KvPlaneBounds, MemorySnapshot, MinCacheRequirement,
-        PrefixCachePlan, async_transfer_device_reserve_from_specs, integrated_offload_host_budget,
-        limited_budget, max_sequence_pages, min_cache_requirement,
-        plan_prefix_cache_overhead, pre_context_overhead_bytes, size_device_pool_step,
+        PrefixCachePlan, ReplicationAllocation, ReplicationRegion,
+        async_transfer_device_reserve_from_specs, integrated_offload_host_budget, limited_budget,
+        max_sequence_pages, min_cache_requirement,
+        plan_prefix_cache_overhead, pre_context_overhead_bytes, replicated_kv_planes,
+        size_device_pool_step,
     },
     protobuf::wire as rwire,
 };
@@ -387,6 +390,43 @@ impl DeploymentCapabilities {
         #[cfg(not(feature = "images"))]
         let source_window_bytes = 0u64;
 
+        let replication_ranks: Vec<_> = ranks
+            .iter()
+            .map(|rank| {
+                let allocations = rank
+                    .allocations
+                    .iter()
+                    .map(|alloc| ReplicationAllocation {
+                        name: &alloc.name,
+                        device: alloc.memory == rwire::Memory::Device as i32,
+                        alignment: alloc.alignment,
+                        sizing: alloc.sizing.as_ref(),
+                    })
+                    .collect();
+                (allocations, rank.execution.as_ref())
+            })
+            .collect();
+        let replication_regions: Vec<_> = model_contract
+            .and_then(|m| m.cache.as_ref())
+            .map_or(&[][..], |cache| cache.regions.as_slice())
+            .iter()
+            .filter_map(|region| {
+                let storage = region.storage.as_ref()?;
+                Some(ReplicationRegion {
+                    buffer: &storage.buffer,
+                    offset: storage.offset,
+                    stride: storage.stride,
+                    nbytes: storage.nbytes,
+                    paged_replicated: region.replicated
+                        && matches!(
+                            rwire::HistoryKind::try_from(region.kind),
+                            Ok(rwire::HistoryKind::PagedKeyValue | rwire::HistoryKind::PagedLatent)
+                        ),
+                })
+            })
+            .collect();
+        let replicated_planes = replicated_kv_planes(&replication_ranks, &replication_regions);
+
         let mut has_device_pool = false;
         let mut has_async_transfers = false;
         let mut has_external_extents = false;
@@ -433,6 +473,7 @@ impl DeploymentCapabilities {
                                 alignment: alloc.alignment.max(1),
                                 maximum: sizing.maximum,
                                 pin_in_device: sizing.pin_in_device,
+                                replicated: replicated_planes.contains(&alloc.name),
                             });
                         }
                         Ok(rwire::Capacity::StateRows) => {
@@ -1421,6 +1462,11 @@ struct RankMinimums {
 #[derive(Clone, Copy, Debug)]
 struct KvTargetBytes {
     pinned: u64,
+    /// Bytes of replicated planes, whose host-VMM tier one physical allocation backs for
+    /// every local rank unless continuation snapshot rows alias it.
+    replicated: u64,
+    /// Bytes of replicated planes that continuation snapshot rows can alias.
+    replicated_aliasable: u64,
     total: u64,
 }
 
@@ -1438,8 +1484,17 @@ fn target_kv_bytes_for_tokens(
     target_tokens: NonZeroU64,
 ) -> Result<KvTargetBytes> {
     let target_pages = target_tokens.get().div_ceil(page_tokens.max(1));
+    let largest = rank.kv_planes.iter().map(|p| p.unit_bytes).max().unwrap_or(0);
+    let largest_count = rank
+        .kv_planes
+        .iter()
+        .filter(|p| p.unit_bytes == largest)
+        .count() as u64;
+    let page_bytes: u64 = rank.kv_planes.iter().map(|p| p.unit_bytes).sum();
     let mut pinned = 0u64;
     let mut spillable = 0u64;
+    let mut replicated = 0u64;
+    let mut replicated_aliasable = 0u64;
     for plane in &rank.kv_planes {
         let need = kv_plane_bytes(plane, target_pages)?;
         let bucket = if plane.pin_in_device {
@@ -1450,11 +1505,47 @@ fn target_kv_bytes_for_tokens(
         *bucket = bucket
             .checked_add(need)
             .ok_or_else(|| invalid("KV cache target overflows address space"))?;
+        if plane.replicated && !plane.pin_in_device {
+            replicated = replicated
+                .checked_add(need)
+                .ok_or_else(|| invalid("KV cache target overflows address space"))?;
+            if rank.state_row_unit_bytes > 0
+                && alias_plane(
+                    plane.unit_bytes,
+                    largest,
+                    largest_count,
+                    rank.state_row_unit_bytes,
+                    page_bytes,
+                    rank.state_row_alignment.max(1),
+                )
+            {
+                replicated_aliasable = replicated_aliasable
+                    .checked_add(need)
+                    .ok_or_else(|| invalid("KV cache target overflows address space"))?;
+            }
+        }
     }
     let total = pinned
         .checked_add(spillable)
         .ok_or_else(|| invalid("KV cache target overflows address space"))?;
-    Ok(KvTargetBytes { pinned, total })
+    Ok(KvTargetBytes {
+        pinned,
+        replicated,
+        replicated_aliasable,
+        total,
+    })
+}
+
+/// Largest KV byte span that continuation snapshot rows above `execution_rows` alias on
+/// `rank`, as cache layout maps rows onto KV planes.
+fn snapshot_alias_bytes(rank: &RankMemoryProfile, execution_rows: u64) -> Result<u64> {
+    let alignment = rank.state_row_alignment.max(1);
+    let aligned_rows = |rows: u64| {
+        rows.checked_mul(rank.state_row_unit_bytes)
+            .and_then(|n| n.checked_next_multiple_of(alignment))
+            .ok_or_else(|| invalid("continuation row extent overflows address space"))
+    };
+    Ok(aligned_rows(rank.state_row_maximum)?.saturating_sub(aligned_rows(execution_rows)?))
 }
 
 impl RankMinimums {
@@ -1946,6 +2037,10 @@ fn check_deployment_feasibility(
         total: host_ram.total,
     };
     let pinned_host_for_pt = total_fixed_mapped_host.saturating_add(engram_plan.staging_bytes);
+    // Host RAM for `--kv-cache-extend <TOKENS>` KV bytes beyond each rank's VRAM: rank-private
+    // planes count on every local rank, replicated planes once for the whole host.
+    let mut kv_host_private = 0u64;
+    let mut kv_host_replicated = 0u64;
 
     // Per-rank feasibility for discrete GPUs.
     for (rank, dev) in selected_ranks.iter().zip(devices.iter()) {
@@ -2083,23 +2178,41 @@ fn check_deployment_feasibility(
                     ),
                 });
             }
-            if host_ram.total > 0 {
-                let host_per_rank = host_ram
-                    .free
-                    .saturating_sub(total_host_required)
-                    / (discrete_ranks.max(1) as u64);
-                if max_vram_for_kv.saturating_add(host_per_rank) < target_kv.total {
-                    return Ok(Feasibility::Infeasible {
-                        scope: InfeasibilityScope::Host,
-                        reason: format!(
-                            "rank {} --kv-cache-extend {target_tokens} needs {} KV backing > {} combined VRAM + host RAM",
-                            rank.rank,
-                            format_gib(target_kv.total),
-                            format_gib(max_vram_for_kv.saturating_add(host_per_rank)),
-                        ),
-                    });
+            // Device pages hold every plane alike, so replicated planes spill in proportion
+            // to their share of the spillable bytes.
+            let spill = target_kv.total.saturating_sub(max_vram_for_kv);
+            let spillable = target_kv.total - target_kv.pinned;
+            let spill_share = |bytes: u64| {
+                if spill == 0 {
+                    0
+                } else {
+                    (u128::from(spill) * u128::from(bytes) / u128::from(spillable)) as u64
                 }
-            }
+            };
+            // Snapshot rows alias the highest pages of eligible planes, which spill first, and
+            // loading keeps snapshot-aliased host chunks per rank. Charging the whole alias
+            // span to replicated planes bounds per-rank host bytes from above.
+            let snapshot_aliased = spill_share(target_kv.replicated_aliasable)
+                .min(snapshot_alias_bytes(rank, mins.execution_rows)?);
+            let shared_spill = spill_share(target_kv.replicated) - snapshot_aliased;
+            kv_host_private = kv_host_private.saturating_add(spill - shared_spill);
+            kv_host_replicated = kv_host_replicated.max(shared_spill);
+        }
+    }
+    if let KvCacheExtend::Tokens(target_tokens) = options.kv_cache_extend
+        && host_ram.total > 0
+    {
+        let host_needed = kv_host_private.saturating_add(kv_host_replicated);
+        let host_available = host_ram.free.saturating_sub(total_host_required);
+        if host_needed > host_available {
+            return Ok(Feasibility::Infeasible {
+                scope: InfeasibilityScope::Host,
+                reason: format!(
+                    "{host_prefix}--kv-cache-extend {target_tokens} needs {} host RAM for KV beyond VRAM > {} available; combined VRAM + host RAM cannot back the target",
+                    format_gib(host_needed),
+                    format_gib(host_available),
+                ),
+            });
         }
     }
     Ok(Feasibility::Feasible)
@@ -2447,6 +2560,7 @@ mod tests {
                     alignment: 2 * MIB,
                     maximum: 65536,
                     pin_in_device: false,
+                    replicated: false,
                 }],
                 state_row_name: "state_pool".into(),
                 state_row_unit_bytes: 4 * MIB,
@@ -2505,6 +2619,7 @@ mod tests {
                     alignment: 2 * MIB,
                     maximum: 65536,
                     pin_in_device: false,
+                    replicated: false,
                 }],
                 state_row_name: "state_pool".into(),
                 state_row_unit_bytes: 4 * MIB,
@@ -2757,6 +2872,171 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err_tiny.contains("gb202-tp1-fixed") && err_tiny.contains("gb202-tp1-pooled"), "{err_tiny}");
+    }
+
+    #[test]
+    fn kv_cache_extend_host_check_counts_replicated_planes_once_across_local_ranks() {
+        let mut cap = qwen38_resident(0);
+        cap.deployment_id = "gb202-tp2-replicated".into();
+        cap.tensor_parallel = 2;
+        cap.page_tokens = 128;
+        cap.logical_page_tokens = 128;
+        cap.max_sequence_tokens = 1_048_576;
+        cap.max_active = 4;
+        cap.ranks[0].fixed_device_bytes = 20 * GIB;
+        cap.ranks[0].fixed_mapped_host_bytes = 0;
+        cap.ranks[0].state_row_unit_bytes = 256 * MIB;
+        cap.ranks[0].state_row_alignment = 2 * MIB;
+        cap.ranks[0].state_row_maximum = 64;
+        cap.ranks[0].kv_planes = vec![KvPlaneBounds {
+            name: "latent".into(),
+            unit_bytes: 16 * MIB,
+            alignment: 2 * MIB,
+            maximum: 8192,
+            pin_in_device: false,
+            replicated: true,
+        }];
+        let mut peer = cap.ranks[0].clone();
+        peer.rank = 1;
+        cap.ranks.push(peer);
+        let gpu = DeviceCapability {
+            architecture: [12, 0],
+            integrated: false,
+            memory: MemorySnapshot {
+                free: 30 * GIB,
+                total: 32 * GIB,
+            },
+            multi_processor_count: Some(96),
+        };
+        // 64k tokens = 512 pages * 16 MiB = 8 GiB of latent KV per rank, more than either
+        // rank's VRAM holds, so each rank spills the same bytes into host RAM.
+        let options = LoadOptions {
+            kv_cache_limit: KvCacheLimit::Memory,
+            kv_cache_extend: KvCacheExtend::Tokens(NonZeroU64::new(65_536).unwrap()),
+            max_concurrency: Some(4),
+            ..LoadOptions::default()
+        };
+        let host = ram(3 * GIB, 8 * GIB);
+        let host_rejected = |res: Feasibility| {
+            matches!(
+                res,
+                Feasibility::Infeasible {
+                    scope: InfeasibilityScope::Host,
+                    ref reason,
+                } if reason.contains("combined VRAM + host RAM")
+            )
+        };
+        // Two snapshot rows above the execution rows alias 512 MiB of each rank's spill, which
+        // stays per rank; the rest of both ranks' identical bytes shares one host allocation.
+        let execution_rows = cap
+            .min_cache_requirement(&cap.ranks[0], false, &options, None)
+            .unwrap()
+            .execution_rows;
+        for rank in &mut cap.ranks {
+            rank.state_row_maximum = execution_rows + 2;
+        }
+        assert_eq!(
+            cap.check_feasibility(&[gpu, gpu], host, None, &options).unwrap(),
+            Feasibility::Feasible
+        );
+        // Snapshot rows that can alias every spilled page leave no host chunk to share.
+        for rank in &mut cap.ranks {
+            rank.state_row_maximum = 64;
+        }
+        let res = cap.check_feasibility(&[gpu, gpu], host, None, &options).unwrap();
+        assert!(
+            host_rejected(res.clone()),
+            "expected snapshot-aliased host spill to stay per rank, got {res:?}"
+        );
+        // Rank-private planes need host RAM for every rank's spill.
+        for rank in &mut cap.ranks {
+            rank.state_row_maximum = execution_rows + 2;
+            rank.kv_planes[0].replicated = false;
+        }
+        let res = cap.check_feasibility(&[gpu, gpu], host, None, &options).unwrap();
+        assert!(
+            host_rejected(res.clone()),
+            "expected per-rank host spill to exceed host RAM, got {res:?}"
+        );
+    }
+
+    #[test]
+    fn from_bodies_marks_symmetric_replicated_latent_planes() {
+        let unit_bytes = 64 * 1024u64;
+        let deployment = |replicated: bool| pwire::DeploymentBody {
+            deployment_id: "latent-tp2".into(),
+            architecture: vec![12, 0],
+            tensor_parallel: 2,
+            contract: Some(rwire::ServingContract {
+                max_sequence_tokens: 131_072,
+                page_tokens: 64,
+                max_active: Some(4),
+                model_contract: Some(rwire::ModelContract {
+                    cache: Some(rwire::CacheContract {
+                        page_tokens: 64,
+                        regions: vec![rwire::HistoryRegion {
+                            kind: rwire::HistoryKind::PagedLatent as i32,
+                            storage: Some(rwire::StateView {
+                                buffer: "latent_cache".into(),
+                                offset: 0,
+                                stride: unit_bytes,
+                                nbytes: unit_bytes,
+                            }),
+                            replicated,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let rank = |rank: u32| pwire::RankBody {
+            rank,
+            allocations: vec![pwire::Allocation {
+                name: "latent".into(),
+                nbytes: 0,
+                alignment: 2 * MIB,
+                address: Some(0x3000_0000),
+                memory: rwire::Memory::Device as i32,
+                sizing: Some(rwire::Sizing {
+                    capacity: rwire::Capacity::KvPages as i32,
+                    unit_bytes,
+                    minimum: 0,
+                    maximum: 65_536,
+                    pin_in_device: false,
+                }),
+                relocations: vec![],
+            }],
+            execution: Some(rwire::Execution {
+                max_active: 4,
+                buffers: vec![rwire::Buffer {
+                    name: "latent_cache".into(),
+                    dtype: "uint8".into(),
+                    shape: vec![65_536, unit_bytes],
+                    strides: vec![unit_bytes, 1],
+                    nbytes: 65_536 * unit_bytes,
+                    reference: Some(rwire::Reference {
+                        allocation: "latent".into(),
+                        offset: 0,
+                    }),
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let planes = |replicated: bool| {
+            DeploymentCapabilities::from_bodies(0, "gb202", &deployment(replicated), &[rank(0), rank(1)])
+                .unwrap()
+                .ranks
+                .iter()
+                .map(|r| r.kv_planes[0].replicated)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(planes(true), vec![true, true]);
+        assert_eq!(planes(false), vec![false, false]);
     }
 
     #[test]
@@ -4586,6 +4866,7 @@ mod tests {
             alignment: 2 * MIB,
             maximum: 8192,
             pin_in_device: false,
+            replicated: false,
         }];
         let unified_dev = DeviceCapability {
             architecture: [12, 1],
@@ -4680,6 +4961,7 @@ mod tests {
             alignment: 2 * MIB,
             maximum: 4096,
             pin_in_device: false,
+            replicated: false,
         }];
         let sp_opts = LoadOptions {
             kv_cache_limit: KvCacheLimit::Tokens(NonZeroU64::new(524_288).unwrap()),
@@ -4884,6 +5166,7 @@ mod tests {
                 alignment: 2 * MIB,
                 maximum: 8192,
                 pin_in_device: true,
+                replicated: false,
             },
             KvPlaneBounds {
                 name: "kv_latent".into(),
@@ -4891,6 +5174,7 @@ mod tests {
                 alignment: 2 * MIB,
                 maximum: 8192,
                 pin_in_device: false,
+                replicated: false,
             },
         ];
         let small_dev = DeviceCapability {

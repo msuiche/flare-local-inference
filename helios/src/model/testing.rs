@@ -444,6 +444,8 @@ pub fn manifest(config: &ModelConfig) -> ExecutionManifest {
         async_transfers: None,
         engram: None,
         grammar_delivery: None,
+        shared_host_kv: None,
+        copy_gate: None,
         offload: None,
     }
 }

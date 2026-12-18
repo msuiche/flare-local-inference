@@ -9,6 +9,7 @@
 mod hash;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::ControlFlow;
 
 use crate::Result;
 pub use flare_selene::{CheckpointId, PageId};
@@ -157,9 +158,12 @@ impl Checkpoint {
     pub(crate) fn preserves_boundary(&self) -> bool {
         self.preserve_boundary
     }
-    #[cfg(test)]
     pub(crate) fn last_use_fence(&self) -> Fence {
         self.last_use
+    }
+    /// Highest GPU fence that wrote or read this checkpoint's pages.
+    pub(crate) fn last_write_fence(&self) -> Fence {
+        self.last_use.max(self.ready_after)
     }
 }
 
@@ -188,6 +192,15 @@ pub struct RetiredResources {
 pub struct Reclaimable {
     pub pages: Vec<PageId>,
     pub snapshots: Vec<SnapshotId>,
+}
+
+/// One release reported by `PrefixCheckpointCache::walk_reclaimable`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReclaimStep<'a> {
+    /// A snapshot id that eviction could release.
+    Snapshot(SnapshotId),
+    /// KV pages that eviction could release.
+    Pages(&'a [PageId]),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -357,7 +370,7 @@ impl PrefixCheckpointCache {
         self.nodes[&id].ready.then_some(id)
     }
 
-    /// Checkpoints from the root to `id`, each with its parent.
+    /// Checkpoints from `id` up to the root, each followed by its parent.
     pub(crate) fn chain(&self, id: CheckpointId) -> Result<Vec<CheckpointId>> {
         let mut chain = Vec::new();
         let mut next = Some(id);
@@ -774,18 +787,31 @@ impl PrefixCheckpointCache {
         Ok(())
     }
 
-    fn demotion_subtree_state(
-        &self,
-        exclude_leaf: Option<CheckpointId>,
-    ) -> (
-        HashSet<CheckpointId>,
-        HashMap<CheckpointId, u64>,
-        HashMap<CheckpointId, bool>,
-    ) {
-        let excluded: HashSet<CheckpointId> = exclude_leaf
+    /// Checkpoints that demotion must skip: `exclude_leaf` and its ancestor chain, or an empty
+    /// set (which does not allocate) when `exclude_leaf` is `None`.
+    fn demotion_excluded(&self, exclude_leaf: Option<CheckpointId>) -> HashSet<CheckpointId> {
+        exclude_leaf
             .and_then(|leaf| self.chain(leaf).ok())
             .map(|chain| chain.into_iter().collect())
-            .unwrap_or_default();
+            .unwrap_or_default()
+    }
+
+    /// Whether `node` is idle, unpinned, GPU-quiescent, outside `excluded`, and still holds a
+    /// device-VRAM page (`page_id < device_pages`) that demotion could move to host VMM.
+    fn demotion_eligible(
+        &self,
+        node: &Checkpoint,
+        device_pages: u32,
+        excluded: &HashSet<CheckpointId>,
+    ) -> bool {
+        node.ready
+            && node.pins == 0
+            && node.last_use <= self.completed
+            && !excluded.contains(&node.id)
+            && node.tail_pages.iter().any(|p| p.0 < device_pages)
+    }
+
+    fn demotion_subtree_state(&self) -> (HashMap<CheckpointId, u64>, HashMap<CheckpointId, bool>) {
         let mut subtree_accessed: HashMap<CheckpointId, u64> =
             HashMap::with_capacity(self.nodes.len());
         let mut subtree_protected: HashMap<CheckpointId, bool> =
@@ -811,7 +837,7 @@ impl PrefixCheckpointCache {
                 *p_prot |= prot;
             }
         }
-        (excluded, subtree_accessed, subtree_protected)
+        (subtree_accessed, subtree_protected)
     }
 
     fn demotion_key(
@@ -837,23 +863,27 @@ impl PrefixCheckpointCache {
     /// own ancestor (tie-breaking equal `subtree_accessed` via `child_count > 0`). Within each
     /// protection tier, access recency precedes `child_count > 0` and `RetentionRole`, so hot
     /// session leaves are not demoted ahead of cold sessions' interior checkpoints.
+    ///
+    /// Without an eligible checkpoint it returns before building the subtree state, so a
+    /// caller polling under device pressure with every device checkpoint pinned or in use
+    /// allocates nothing.
     pub fn demotable_device_checkpoints_excluding(
         &self,
         device_pages: u32,
         exclude_leaf: Option<CheckpointId>,
     ) -> Vec<CheckpointId> {
-        let (excluded, subtree_accessed, subtree_protected) =
-            self.demotion_subtree_state(exclude_leaf);
-        let mut candidates: Vec<_> = self
+        let excluded = self.demotion_excluded(exclude_leaf);
+        let eligible: Vec<&Checkpoint> = self
             .nodes
             .values()
-            .filter(|node| {
-                node.ready
-                    && node.pins == 0
-                    && node.last_use <= self.completed
-                    && !excluded.contains(&node.id)
-                    && node.tail_pages.iter().any(|p| p.0 < device_pages)
-            })
+            .filter(|node| self.demotion_eligible(node, device_pages, &excluded))
+            .collect();
+        if eligible.is_empty() {
+            return Vec::new();
+        }
+        let (subtree_accessed, subtree_protected) = self.demotion_subtree_state();
+        let mut candidates: Vec<_> = eligible
+            .into_iter()
             .map(|node| {
                 (
                     Self::demotion_key(node, &subtree_accessed, &subtree_protected),
@@ -873,36 +903,42 @@ impl PrefixCheckpointCache {
         device_pages: u32,
         exclude_leaf: Option<CheckpointId>,
     ) -> Option<CheckpointId> {
-        let (excluded, subtree_accessed, subtree_protected) =
-            self.demotion_subtree_state(exclude_leaf);
+        let excluded = self.demotion_excluded(exclude_leaf);
+        let eligible = |node: &&Checkpoint| self.demotion_eligible(node, device_pages, &excluded);
+        if !self.nodes.values().any(|node| eligible(&node)) {
+            return None;
+        }
+        let (subtree_accessed, subtree_protected) = self.demotion_subtree_state();
         self.nodes
             .values()
-            .filter(|node| {
-                node.ready
-                    && node.pins == 0
-                    && node.last_use <= self.completed
-                    && !excluded.contains(&node.id)
-                    && node.tail_pages.iter().any(|p| p.0 < device_pages)
-            })
+            .filter(eligible)
             .min_by_key(|node| Self::demotion_key(node, &subtree_accessed, &subtree_protected))
             .map(|node| node.id)
     }
 
-    /// Selects the nearest idle, unpinned, GPU-quiescent ancestor in `leaf`'s chain (from leaf
-    /// toward root) that still holds at least one host VMM page (`page_id >= device_pages`).
-    pub fn promotable_host_checkpoint(
+    /// Returns every idle, unpinned, GPU-quiescent checkpoint in `leaf`'s chain (including
+    /// `leaf`) that still holds at least one host VMM page (`page_id >= device_pages`), ordered
+    /// from the root toward `leaf`.
+    ///
+    /// Shallowest shared ancestors come first so that, under a limited promotion budget,
+    /// concurrent turns sharing a system prompt converge onto device-resident roots.
+    pub fn promotable_host_checkpoints(
         &self,
         leaf: CheckpointId,
         device_pages: u32,
-    ) -> Option<CheckpointId> {
-        let chain = self.chain(leaf).ok()?;
-        chain.into_iter().find(|id| {
+    ) -> Vec<CheckpointId> {
+        let Ok(mut chain) = self.chain(leaf) else {
+            return Vec::new();
+        };
+        chain.retain(|id| {
             let node = &self.nodes[id];
             node.ready
                 && node.pins == 0
                 && node.last_use <= self.completed
                 && node.tail_pages.iter().any(|p| p.0 >= device_pages)
-        })
+        });
+        chain.reverse();
+        chain
     }
 
     /// Counts host VMM pages (`page_id >= device_pages`) held by idle, unpinned, GPU-quiescent
@@ -1391,75 +1427,80 @@ impl PrefixCheckpointCache {
 
     /// What `evict` could retire if `pin(id)` had happened: both of its rules
     /// run to a fixpoint on the pin-adjusted counts, read-only. A node's
-    /// unready children count as live; compaction keeps a node's pages (they
-    /// move to its child and are reclaimed with it) and reclaims its snapshot.
+    /// unready children count as live; compaction reclaims a node's snapshot and
+    /// moves its pages to the surviving child, which keeps them.
     pub fn reclaimable_if_pinned(&self, id: CheckpointId) -> Result<Reclaimable> {
         Ok(self.reclaimable(&self.chain(id)?))
     }
 
-    /// Read-only projection of what `evict` could retire without pinning any additional chain.
-    pub fn reclaimable_unpinned(&self) -> Reclaimable {
-        self.reclaimable(&[])
+    /// What `evict` could retire with every checkpoint in `chain` additionally pinned.
+    pub(crate) fn reclaimable(&self, chain: &[CheckpointId]) -> Reclaimable {
+        let mut out = Reclaimable::default();
+        let _ = self.walk_chain_reclaimable(chain, |step| {
+            match step {
+                ReclaimStep::Snapshot(id) => out.snapshots.push(id),
+                ReclaimStep::Pages(pages) => out.pages.extend_from_slice(pages),
+            }
+            ControlFlow::Continue(())
+        });
+        out
     }
 
-    fn reclaimable(&self, chain: &[CheckpointId]) -> Reclaimable {
-        let pinned = |node: &Checkpoint| node.pins + u64::from(chain.contains(&node.id));
+    /// Reports to `visit` each snapshot id and page run that `evict` could retire, with
+    /// `pinned`'s chain additionally pinned when given, until `visit` breaks. Fails only for
+    /// an unknown `pinned` checkpoint.
+    pub(crate) fn walk_reclaimable<'a>(
+        &'a self,
+        pinned: Option<CheckpointId>,
+        visit: impl FnMut(ReclaimStep<'a>) -> ControlFlow<()>,
+    ) -> Result<ControlFlow<()>> {
+        let chain = match pinned {
+            Some(id) => self.chain(id)?,
+            None => Vec::new(),
+        };
+        Ok(self.walk_chain_reclaimable(&chain, visit))
+    }
+
+    /// Runs both eviction rules to a fixpoint on the counts adjusted for `chain` being pinned,
+    /// read-only, so a walk that `visit` stops early costs only the checkpoints it visited.
+    ///
+    /// Every parent has a smaller id than its children, so visiting checkpoints in descending
+    /// id order decides each one after its whole subtree, on final live child counts, and
+    /// decides it once. A checkpoint the walk compacts therefore keeps a surviving child: its
+    /// pages move into a subtree the fixpoint retains, and only its snapshot is reclaimed.
+    /// The only overlay is the live child count of parents that lost a child.
+    fn walk_chain_reclaimable<'a>(
+        &'a self,
+        chain: &[CheckpointId],
+        mut visit: impl FnMut(ReclaimStep<'a>) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        // `chain` runs leaf to root, so its ids descend like the walk and a cursor finds each
+        // chain member without searching the whole chain per checkpoint.
+        debug_assert!(chain.windows(2).all(|pair| pair[0] > pair[1]));
+        let mut chain_cursor = chain.iter().peekable();
         let direct =
             |node: &Checkpoint| node.direct_pins + u64::from(chain.first() == Some(&node.id));
         let mut live: HashMap<CheckpointId, usize> = HashMap::new();
-        let mut kids: HashMap<CheckpointId, Vec<CheckpointId>> = HashMap::new();
-        let mut parent: HashMap<CheckpointId, Option<CheckpointId>> = HashMap::new();
-        for node in self.nodes.values() {
-            live.insert(node.id, node.child_count);
-            parent.insert(node.id, node.parent);
-            if let Some(up) = node.parent {
-                kids.entry(up).or_default().push(node.id);
-            }
-        }
-        // Nodes whose pages a node now holds because they were compacted into it.
-        let mut absorbed: HashMap<CheckpointId, Vec<CheckpointId>> = HashMap::new();
-        let mut removed = HashSet::new();
-        let mut out = Reclaimable::default();
-        let mut work: Vec<_> = self.nodes.keys().copied().collect();
-        while let Some(next) = work.pop() {
-            if removed.contains(&next) {
-                continue;
-            }
-            let node = &self.nodes[&next];
+        for node in self.nodes.values().rev() {
             if !node.ready {
                 continue;
             }
-            let children = live[&next];
-            if pinned(node) == 0 && children == 0 {
-                removed.insert(next);
-                out.snapshots.push(node.snapshot);
-                out.pages.extend_from_slice(&node.tail_pages);
-                for from in absorbed.remove(&next).unwrap_or_default() {
-                    out.pages.extend_from_slice(&self.nodes[&from].tail_pages);
-                }
-                if let Some(up) = parent[&next] {
-                    *live.get_mut(&up).unwrap() -= 1;
-                    work.push(up);
+            while chain_cursor.next_if(|&&id| id > node.id).is_some() {}
+            let in_chain = chain_cursor.next_if(|&&id| id == node.id).is_some();
+            let pinned = node.pins + u64::from(in_chain);
+            let children = live.get(&node.id).copied().unwrap_or(node.child_count);
+            if pinned == 0 && children == 0 {
+                visit(ReclaimStep::Snapshot(node.snapshot))?;
+                visit(ReclaimStep::Pages(&node.tail_pages))?;
+                if let Some(up) = node.parent {
+                    debug_assert!(up < node.id);
+                    *live.entry(up).or_insert(self.nodes[&up].child_count) -= 1;
                 }
             } else if direct(node) == 0 && children == 1 {
-                let heir = kids[&next]
-                    .iter()
-                    .copied()
-                    .find(|child| !removed.contains(child) && parent[child] == Some(next))
-                    .unwrap();
-                removed.insert(next);
-                out.snapshots.push(node.snapshot);
-                let mut moved = absorbed.remove(&next).unwrap_or_default();
-                moved.push(next);
-                absorbed.entry(heir).or_default().extend(moved);
-                let up = parent[&next];
-                parent.insert(heir, up);
-                if let Some(up) = up {
-                    kids.entry(up).or_default().push(heir);
-                }
+                visit(ReclaimStep::Snapshot(node.snapshot))?;
             }
         }
-        out
+        ControlFlow::Continue(())
     }
 
     pub(crate) fn pending_retirement(&self) -> &[RetiredResources] {

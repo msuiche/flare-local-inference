@@ -208,3 +208,30 @@ def test_device_allocate_sets_pin_in_device_and_runtime_core_serializes_sizing(m
     alloc_by_name = {a.name: a for a in core.allocations}
     assert alloc_by_name["kv_index"].sizing["pin_in_device"] is True
     assert alloc_by_name["kv_latent"].sizing["pin_in_device"] is False
+
+
+def test_history_region_replicated_reaches_runtime_core_protobuf():
+    from google.protobuf import json_format
+    from ignition.preparation.contract import history_region
+
+    buffers = {}
+    plane = torch.empty(8, 64, dtype=torch.uint8)
+    default = history_region(buffers, "kv", plane, runtime_core_pb2.PAGED_KEY_VALUE)
+    replicated = history_region(buffers, "latent", plane, runtime_core_pb2.PAGED_LATENT, replicated=True)
+    assert default["replicated"] is False
+    assert replicated["replicated"] is True
+
+    for region, expected in ((default, False), (replicated, True)):
+        message = json_format.ParseDict(region, runtime_core_pb2.HistoryRegion())
+        decoded = runtime_core_pb2.HistoryRegion()
+        decoded.ParseFromString(message.SerializeToString())
+        assert decoded.replicated is expected
+        assert decoded.storage.stride == 64
+
+
+@pytest.mark.parametrize("bad", [1, 0, "true", None])
+def test_history_region_rejects_non_bool_replicated(bad):
+    from ignition.preparation.contract import history_region
+
+    with pytest.raises(ValueError, match="replicated must be a bool"):
+        history_region({}, "kv", torch.empty(4, 16), runtime_core_pb2.PAGED_KEY_VALUE, replicated=bad)

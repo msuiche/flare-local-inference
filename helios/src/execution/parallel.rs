@@ -567,7 +567,7 @@ impl TensorParallelExecutor {
         self.0.wake_peers(current_level, timeout)
     }
 
-    #[cfg(feature = "server")]
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
     pub(crate) fn migrate_kv_pages(
         &mut self,
         pairs: &[(crate::cache::PageId, crate::cache::PageId)],
@@ -826,7 +826,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         Ok(Some(fence))
     }
 
-    #[cfg(any(feature = "server", test))]
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
     fn migrate_kv_pages(
         &mut self,
         pairs: &[(crate::cache::PageId, crate::cache::PageId)],
@@ -1923,7 +1923,10 @@ pub unsafe fn serve_rank_with_sleep(
         return Shutdown { drained: true, error: Some(error) };
     }
     let leases = crate::offload::PeerGraphLeases::new(
-        manifest.offload.as_ref().and_then(|b| b.copy_gate()),
+        manifest
+            .copy_gate
+            .clone()
+            .or_else(|| manifest.offload.as_ref().and_then(|b| b.copy_gate())),
         manifest.peer_copy_graphs.clone(),
     );
     let executor = match unsafe { GraphExecutor::new_unstarted_peer(manifest) } {

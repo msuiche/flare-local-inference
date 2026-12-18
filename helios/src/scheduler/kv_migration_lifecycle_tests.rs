@@ -7,7 +7,7 @@
 use super::*;
 use std::collections::{BTreeSet, VecDeque};
 
-type Projection = [u64; 10];
+type Projection = [u64; 11];
 type Action = [u64; 3];
 
 const PAGES: u32 = 5;
@@ -111,6 +111,7 @@ impl Fixture {
             mig_dst,
             Self::mask(self.scheduler.free_pages.iter().copied()),
             Self::mask(self.leaked.iter().copied()),
+            0,
         ]
     }
 
@@ -249,9 +250,6 @@ impl Fixture {
                         out.push([3, 0, 0]);
                     }
                 }
-                if !self.reader_pin {
-                    out.push([7, 0, 0]);
-                }
             }
             Some((1, _)) => {
                 out.push([2, 0, 0]);
@@ -264,6 +262,9 @@ impl Fixture {
                 out.push([6, 0, 0]);
             }
             _ => unreachable!(),
+        }
+        if !self.reader_pin {
+            out.push([7, 0, 0]);
         }
         if self.reader_pin {
             for fence in (last_use + 1)..=2 {
@@ -293,14 +294,30 @@ impl Fixture {
             2 => {
                 let (dir, plan) = self.in_flight.take().unwrap();
                 assert_eq!(dir, 1);
-                assert_eq!(self.scheduler.commit_device_demotion(plan).unwrap(), 1);
+                let cp = self.scheduler.cache.checkpoint(self.cp).unwrap();
+                let quiescent = !self.reader_pin
+                    && self.logical_fence(cp.last_use_fence())
+                        <= self.logical_fence(self.scheduler.cache.completed());
+                let batch = KvPageMigrationBatch {
+                    pairs: plan.pairs.clone(),
+                    required_fence: plan.required_fence,
+                    plans: vec![plan],
+                };
+                let moved = self
+                    .scheduler
+                    .commit_device_demotion_batch_lenient(batch)
+                    .unwrap();
+                assert_eq!(moved, usize::from(quiescent));
             }
             3 => {
-                let plan = self
+                let batch = self
                     .scheduler
                     .begin_device_promotion(self.cp, 1)
                     .unwrap()
                     .expect("expected promotion plan");
+                assert_eq!(batch.plans.len(), 1);
+                assert_eq!(batch.pairs, batch.plans[0].pairs);
+                let plan = batch.plans.into_iter().next().unwrap();
                 assert_eq!(plan.checkpoint, self.cp);
                 assert_eq!(plan.pairs.len(), 1);
                 assert_ne!(plan.pairs[0].1, ALIASED_PAGE);
@@ -309,7 +326,20 @@ impl Fixture {
             4 => {
                 let (dir, plan) = self.in_flight.take().unwrap();
                 assert_eq!(dir, 2);
-                assert_eq!(self.scheduler.commit_device_promotion(plan).unwrap(), 1);
+                let cp = self.scheduler.cache.checkpoint(self.cp).unwrap();
+                let quiescent = !self.reader_pin
+                    && self.logical_fence(cp.last_use_fence())
+                        <= self.logical_fence(self.scheduler.cache.completed());
+                let batch = KvPageMigrationBatch {
+                    pairs: plan.pairs.clone(),
+                    required_fence: plan.required_fence,
+                    plans: vec![plan],
+                };
+                let moved = self
+                    .scheduler
+                    .commit_device_promotion_lenient(batch)
+                    .unwrap();
+                assert_eq!(moved, usize::from(quiescent));
             }
             5 => {
                 let (_, plan) = self.in_flight.take().unwrap();

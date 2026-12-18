@@ -14,7 +14,9 @@ VARIABLE state
 \* may retain arbitrary non-FP8 bit patterns (`0x7F`/`0xFF`, modeled by `junkMask`)
 \* across subsequent GPU request allocations, `HostStore::fetch` prefix restores,
 \* and two-tier KV migrations. Complete-page writes and checkpoint migrations
-\* (`cache.rs`, `GraphExecutor::migrate_kv_pages`) overwrite all destination
+\* (`cache.rs`; `KvMigrationWorker` on local and threaded executors,
+\* `GraphExecutor::migrate_kv_pages` on multi-host `Parallel` executors)
+\* overwrite all destination
 \* `plane.unit_bytes`, clearing `junkMask` on the destination page, whereas
 \* partial GPU allocations (`valid = 1`) and partial restores retain unwritten
 \* junk bytes in slots at or past the valid token length.
@@ -149,7 +151,7 @@ BeginDemote(before, after, dst) ==
            !.migDir = 1,
            !.migDst = dst]
 
-\* Complete-page demotion (`GraphExecutor::migrate_kv_pages`) copies full
+\* Complete-page demotion (`KvMigrationWorker` or `GraphExecutor::migrate_kv_pages`) copies full
 \* `plane.unit_bytes` from `cpPage` onto `migDst` without pre-zeroing,
 \* overwriting all destination bytes and clearing `migDst` from `junkMask`.
 CommitDemote(before, after) ==
@@ -181,7 +183,7 @@ BeginPromote(before, after, dst) ==
            !.migDir = 2,
            !.migDst = dst]
 
-\* Complete-page promotion (`GraphExecutor::migrate_kv_pages`) copies full
+\* Complete-page promotion (`KvMigrationWorker` or `GraphExecutor::migrate_kv_pages`) copies full
 \* `plane.unit_bytes` from `cpPage` onto `migDst` without pre-zeroing,
 \* overwriting all destination bytes and clearing `migDst` from `junkMask`.
 CommitPromote(before, after) ==

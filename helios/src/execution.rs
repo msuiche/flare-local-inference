@@ -8,6 +8,7 @@
 
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 pub(crate) mod host_wait;
+pub(crate) mod kv_migration;
 mod manifest;
 pub(crate) use manifest::{checked_output_readback_bytes, valid_packed_prefill_geometry};
 mod parallel;
@@ -52,5 +53,5 @@ pub use manifest::{
     PersistentWorkerSnapshot, PrefixAllocation, InputBinding, LOGPROB_FIELDS, LOGPROB_PAIR_FIELDS,
     DEFAULT_COMPLETION_TOKEN_CAPACITY, COMPLETION_METADATA_FIELDS,
     resolve_completion_token_capacity, MAX_TOP_LOGPROBS, MAX_LOGPROB_TOKEN_IDS, PROMPT_FIELDS,
-    REQUEST_LANES, SamplingMode, VideoOutputBinding, WorkerState,
+    REQUEST_LANES, SamplingMode, SharedHostKvBacking, VideoOutputBinding, WorkerState,
 };

@@ -579,6 +579,8 @@ mod tests {
             cache: None,
             engram: None,
             grammar_delivery: None,
+            shared_host_kv: None,
+            copy_gate: None,
             offload: None,
             collectives: None,
             async_transfers: None,

@@ -226,6 +226,11 @@ impl NativeResources {
             engram: None,
             grammar_delivery: self.grammar_delivery.clone(),
             cache: self.cache.clone(),
+            shared_host_kv: self
+                .shared_cache_plan
+                .as_ref()
+                .and_then(|plan| plan.shared_host_kv.clone()),
+            copy_gate: None,
             offload: None,
             abi_version: execution.abi_version,
             completion_token_capacity: crate::execution::resolve_completion_token_capacity(execution.completion_token_capacity),

@@ -3075,6 +3075,7 @@ impl NativeModel {
                     manifest.bind_video_outputs(contract)?;
                     manifest.bind_audio_outputs(contract);
                 }
+                manifest.copy_gate = self.copy_gate.clone();
                 manifest.offload = self.offload.binding(index).map(|b| {
                     crate::offload::Binding::new(
                         b,

@@ -3581,7 +3581,7 @@ pub(crate) mod tests {
             persistent_workers: Vec::new(),
             cache: None,
             engram: None,
-            offload: None,
+            shared_host_kv: None, copy_gate: None, offload: None,
             collectives: None,
             async_transfers: None,
             peer_copy_graphs: Vec::new(), video_outputs: Vec::new(), audio_output_graphs: Vec::new(),

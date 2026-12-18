@@ -347,6 +347,11 @@ message HistoryRegion {
   StateView storage = 2;
   uint64 tokens_per_record = 3;
   uint64 window_tokens = 4;
+  // True when this paged KV or latent region holds byte-identical contents on every local
+  // tensor-parallel rank (replicated, not sharded). Helios may then back the region's host-VMM
+  // tier with one shared physical allocation written by local rank 0 and mapped read-only on
+  // peer ranks. False keeps per-rank host backing.
+  bool replicated = 5;
 }
 message PageTableView {
   string buffer = 1;
