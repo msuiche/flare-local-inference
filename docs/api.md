@@ -722,10 +722,21 @@ empty summary; opaque encrypted-only histories are rejected. Plaintext
   `json_schema` or `response_format = "json_object"` natively when a Jinja
   template renders it—or `response_format = "json_object"` on native DeepSeek
   encoders—and otherwise injects schema + JSON-only instruction into the system
-  prompt). Schema nodes must pass the closed
-  allowlist in `helios/src/grammar.rs` (`validate_schema_nodes`), same-document
-  `#` `$ref` only, `<= 262,144` bytes, depth `<= 64`, `<= 8,192` nodes (400 on
-  violation). Active tools, thinking, and string stops (`stop`, `stop_sequences`)
+  prompt). Schema nodes may be booleans or objects whose keys belong to the
+  closed allowlist in `helios/src/grammar.rs` (`validate_schema_nodes`), with
+  same-document `#` `$ref` only, `<= 262,144` bytes, depth `<= 64`, and
+  `<= 8,192` nodes (HTTP 400 on violation). Accepted object keywords are:
+  references and definitions (`$ref`, `$defs`, `definitions`), subschemas and
+  composition (`anyOf`, `oneOf`, `allOf`, `properties`, `patternProperties`,
+  `additionalProperties`, `items`, `prefixItems`, `additionalItems`), metadata
+  annotations (`$anchor`, `$schema`, `$id`, `id`, `$comment`, `title`,
+  `description`, `default`, `readOnly`, `writeOnly`, `examples`,
+  `contentMediaType`, `contentEncoding`), and validation assertions (`const`,
+  `enum`, `type`, `minItems`, `maxItems`, `required`, `minProperties`,
+  `maxProperties`, `minLength`, `maxLength`, `pattern`, `format`, `minimum`,
+  `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf`); any other
+  keyword (such as `deprecated`, `nullable`, or `uniqueItems`) is rejected with
+  HTTP 400. Active tools, thinking, and string stops (`stop`, `stop_sequences`)
   stay available under output constraints; assistant continuation, custom token
   stops (`stop_token_ids`, `stop_token_sequences`), and `ignore_eos` cannot be
   combined with output constraints.
