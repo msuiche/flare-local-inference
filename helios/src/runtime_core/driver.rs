@@ -504,6 +504,7 @@ driver! {
     graph_instantiate: "cuGraphInstantiateWithFlags"(*mut Handle, Handle, u64);
     executable_destroy: "cuGraphExecDestroy"(Handle);
     tensor_map_replace: "cuTensorMapReplaceAddress"(*mut TensorMap, *mut c_void);
+    driver_version: "cuDriverGetVersion"(*mut c_int);
     error_name: "cuGetErrorName"(c_int, *mut *const c_char);
     error_string: "cuGetErrorString"(c_int, *mut *const c_char);
 }
@@ -555,6 +556,15 @@ impl Driver {
             description: text(self.error_string),
         })
         .into())
+    }
+
+    /// Returns the CUDA driver API version reported by the loaded driver library
+    /// (`cuDriverGetVersion`), or `None` if the query fails.
+    pub fn api_version(&self) -> Option<i32> {
+        let mut version = 0;
+        // SAFETY: `cuDriverGetVersion` writes a single `c_int` to `version`.
+        let status = unsafe { (self.driver_version)(&mut version) };
+        (status == 0).then_some(version)
     }
 }
 

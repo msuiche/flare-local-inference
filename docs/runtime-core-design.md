@@ -665,6 +665,11 @@ dimension (attribute 11) unset if the recorded value is 64 zero bytes with
 no relocations. This preserves the fresh node's default on drivers that
 reject setting the attribute. All other attributes, including explicit
 preferred dimensions, follow the same validation and CUDA error checks.
+When `cuGraphKernelNodeSetAttribute` returns a non-zero CUDA status, the error
+includes the rank, manifest graph index and name, kernel-node index, attribute
+ID, recorded payload byte count, all-zero flag, relocation count, and loaded CUDA
+driver API version (`unavailable` if `cuDriverGetVersion` fails), without
+exposing raw attribute bytes or pointers.
 
 Before reserving virtual addresses for a green partition, the loader resolves
 `min_compute_sms` and `max_cluster_size` across non-worker graphs. For graphs
