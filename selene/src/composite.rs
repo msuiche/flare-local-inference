@@ -4122,6 +4122,7 @@ mod tests {
         assert!(store.can_fetch(&large_hit));
         poll_until(&mut store, &mut events, |s| s.inbound_in_flight() == 0);
         store.close().unwrap();
+        drop(store);
         fs::remove_dir_all(directory).unwrap();
     }
 

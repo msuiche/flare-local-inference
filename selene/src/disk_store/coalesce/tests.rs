@@ -3454,8 +3454,11 @@ fn copier_queue_backpressure_counts_as_excluded_wait_during_concurrent_burst() {
         return;
     };
     const OUTBOUND_RECORDS: usize = 7; // 7 * 2 = 14 outbound jobs occupy 14 of QUEUE_DEPTH (16)
-    const OUTBOUND_PAGES: usize = 2 * WINDOW_PAGES;
-    const INBOUND_PAGES: usize = 2 * WINDOW_PAGES; // all 2*8=16 inbound windows finish disk reads during hold
+    const OUTBOUND_PAGES: usize = WINDOW_PAGES + 1;
+    // Two single-page segments per inbound record exercise two upload windows per record
+    // while keeping direct-I/O read volume small enough for slow direct-I/O storage.
+    const INBOUND_WINDOWS_PER_RECORD: usize = 2;
+    const INBOUND_PAGES: usize = 2;
     let geom = geometry();
     let layout = Layout::new(&geom).unwrap();
     let mut records = Vec::new();
@@ -3466,10 +3469,18 @@ fn copier_queue_backpressure_counts_as_excluded_wait_during_concurrent_burst() {
             .map(|t| t + (idx as u32 + 1) * 1_000_000)
             .collect();
         h.append(&tokens, &[]).unwrap();
-        let mut hdr = header(&geom, &h, INBOUND_PAGES as u64 * PAGE_TOKENS, None);
-        write_record(&directory, &mut hdr, (idx as u8) + 1);
-        scanned_records.push(scanned(&directory, hdr.clone(), 0, true));
-        records.push((h, hdr));
+        let mut root = header(&geom, &h, PAGE_TOKENS, None);
+        write_record(&directory, &mut root, (idx as u8) + 1);
+        scanned_records.push(scanned(&directory, root, 0, true));
+        let mut child = header(
+            &geom,
+            &h,
+            INBOUND_PAGES as u64 * PAGE_TOKENS,
+            Some(PAGE_TOKENS),
+        );
+        write_record(&directory, &mut child, (idx as u8) + 0x21);
+        scanned_records.push(scanned(&directory, child.clone(), 1, true));
+        records.push((h, child));
     }
 
     let intake = crate::offload::intake_slots(&layout, RECORDS_IN_FLIGHT + OUTBOUND_RECORDS)
@@ -3552,6 +3563,15 @@ fn copier_queue_backpressure_counts_as_excluded_wait_during_concurrent_burst() {
         std::thread::sleep(Duration::from_millis(1));
     }
 
+    // Wait until every outbound `Create` and any initial parent-row thinning finishes so
+    // the inbound disk-read phase starts against an idle disk thread.
+    while !store.transport_mut().staged().unwrap().resources.disk.is_idle() {
+        assert!(Instant::now() < deadline, "disk thread never settled before inbound burst");
+        store.poll(&mut events).unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    let fetch_started = Instant::now();
     for (idx, (h, hdr)) in records.iter().enumerate() {
         let hit = store.lookup(h, 0, u64::MAX).unwrap();
         let base = (idx as u32 + 1) * 1000;
@@ -3596,9 +3616,54 @@ fn copier_queue_backpressure_counts_as_excluded_wait_during_concurrent_burst() {
             distinct_in_records.len()
         );
     }
-    // Hold for 180 ms while polling so every backpressured record finishes disk reads and
-    // accumulates excluded wait behind `!resources.transfer_space()`.
-    let hold_end = Instant::now() + Duration::from_millis(180);
+    // Wait until every inbound window finishes reading into `SharedWindowPhase::Read`
+    // and its segment file settles before starting the backpressure hold so slow disks
+    // cannot leave trailing records reading past the hold window or queue their `Close`
+    // behind outbound writes after the copier unblocks.
+    let expected_inbound_windows = RECORDS_IN_FLIGHT * INBOUND_WINDOWS_PER_RECORD;
+    while {
+        let staged = store.transport_mut().staged().unwrap();
+        let ready_windows = staged
+            .device
+            .shared_windows
+            .values()
+            .filter(|win| win.phase == SharedWindowPhase::Read)
+            .count();
+        let segments_settled = staged
+            .device
+            .shared_segments
+            .values()
+            .all(SharedSegment::disk_settled);
+        ready_windows < expected_inbound_windows || !segments_settled
+    } {
+        assert!(
+            Instant::now() < deadline,
+            "inbound windows never finished disk reads before backpressure hold"
+        );
+        store.poll(&mut events).unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let read_elapsed = fetch_started.elapsed();
+    assert!(
+        store
+            .transport_mut()
+            .staged()
+            .unwrap()
+            .device
+            .device_inbound
+            .values()
+            .all(|record| {
+                record.active.len() == INBOUND_WINDOWS_PER_RECORD
+                    && record.active.iter().all(|active| active.copier_wait_started)
+            }),
+        "every ready inbound window must start copier_wait while the copier queue is saturated"
+    );
+
+    // Hold for at least 180 ms and 5x the observed disk-read time so excluded copier-queue
+    // backpressure dominates real disk latency on slow storage volumes.
+    let hold = Duration::from_millis(180).max(read_elapsed * 5);
+    let prefill_saved = hold.as_secs_f64() * 1.1;
+    let hold_end = Instant::now() + hold;
     while Instant::now() < hold_end {
         store.poll(&mut events).unwrap();
         std::thread::sleep(Duration::from_millis(2));
@@ -3630,14 +3695,20 @@ fn copier_queue_backpressure_counts_as_excluded_wait_during_concurrent_burst() {
     let stats = store.stats();
     let sample_hit = store.lookup(&records[0].0, 0, u64::MAX).unwrap();
     let wall_seconds = sample_hit.bytes as f64 / stats.inbound_rate.max(1.0);
+    let min_wall_seconds = hold.as_secs_f64() * 0.75;
     assert!(
-        wall_seconds >= 0.140,
-        "expected wall-clock inbound_rate to reflect >=140 ms backpressure, got {wall_seconds:.4}s (inbound_rate={})",
+        wall_seconds >= min_wall_seconds,
+        "expected wall-clock inbound_rate to reflect >={:.0} ms backpressure, got {wall_seconds:.4}s (inbound_rate={})",
+        min_wall_seconds * 1_000.0,
         stats.inbound_rate
     );
     assert!(
-        crate::worth_restore(sample_hit.estimated_seconds, 0.200),
-        "backpressured concurrent burst must keep active restore estimate affordable: estimated={:.4}s (active_rate={}, wall_rate={})",
+        !crate::worth_restore(wall_seconds, prefill_saved),
+        "wall-clock inbound estimate must exceed worth_restore threshold during backpressure: wall={wall_seconds:.4}s, prefill_saved={prefill_saved:.4}s"
+    );
+    assert!(
+        crate::worth_restore(sample_hit.estimated_seconds, prefill_saved),
+        "backpressured concurrent burst must keep active restore estimate affordable: estimated={:.4}s (prefill_saved={prefill_saved:.4}s, active_rate={}, wall_rate={})",
         sample_hit.estimated_seconds,
         stats.active_inbound_rate,
         stats.inbound_rate
