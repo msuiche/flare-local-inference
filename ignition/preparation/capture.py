@@ -16,7 +16,7 @@ import torch
 
 from ignition.progress import graph_catalog, phase
 
-from .aot import ForwardCache, allocation_order
+from .aot import _CACHING_ALLOCATOR_SMALL_SIZE, ForwardCache, allocation_order
 from .collectives import warmup_wait
 from .compilation import _defer_full_collection
 from .host_memory import release_unused
@@ -959,9 +959,61 @@ def _track_capture_grammar_delivery():
     return track_capture_grammar_delivery()
 
 
+_CACHING_ALLOCATOR_MIN_LARGE_ALLOC = 10 << 20
+_PRIMING_MIN_WORK_BYTES = 32 << 20
+_CUBLAS_WORKSPACE_PRIME_BYTES = 32 << 20
+
+
 def _capture_order(names, compiled, coordinator):
     sizes = {name: forward.capture_allocation_sizes for name, forward in compiled.items()}
     return allocation_order(names, sizes, coordinator)
+
+
+def _staged_pool_prime_sizes(compiled, *, trim_cublas):
+    """Return disjoint segment sizes to prime in ``graph_pool`` before the first staged capture.
+
+    Ascending stage pools reuse one ``prime_work`` segment. A separate carry segment is primed
+    only when at least one staged forward has large-pool carry (``large_carry_allocation_bytes``
+    excluding ``<= 1 MiB`` small-pool allocations, falling back to ``carry_allocation_bytes``
+    when unset) exceeding ``1 MiB``; when ``trim_cublas`` is True, forwards proven to fit inside
+    ``prime_work`` via ``single_segment_allocation_bytes`` elide the carry prime as well. When
+    ``trim_cublas`` is False, single-segment carry elision is disabled so live carries in
+    ``(1 MiB, 32 MiB]`` cannot occupy the 32 MiB stream-workspace segment and displace a lazily
+    allocated cuBLAS workspace into ``prime_work``. Carry requests in ``(1 MiB, 10 MiB)`` are
+    raised to ``10 MiB`` (``kMinLargeAlloc``) so PyTorch's ``CUDACachingAllocator`` allocates a
+    10 MiB segment instead of rounding up to the 20 MiB ``kLargeBuffer`` bucket. The 32 MiB
+    stream-workspace segment is primed only when ``trim_cublas`` is False because export trimming
+    already binds capture and side-stream cuBLAS workspaces in
+    ``CoreStorage.cublas_workspace_pool()`` outside ``graph_pool``.
+    """
+    has_staged = any(getattr(fwd, "carry_allocation_bytes", 0) > 0 for fwd in compiled.values())
+    if not has_staged:
+        return ()
+    prime_work = max(
+        (max(getattr(fwd, "capture_allocation_sizes", ()), default=0) for fwd in compiled.values()),
+        default=0,
+    )
+    if prime_work < _PRIMING_MIN_WORK_BYTES:
+        return ()
+    prime_carry = 0
+    for fwd in compiled.values():
+        carry = getattr(fwd, "large_carry_allocation_bytes", None)
+        if carry is None:
+            carry = getattr(fwd, "carry_allocation_bytes", 0)
+        if carry <= _CACHING_ALLOCATOR_SMALL_SIZE:
+            continue
+        single_segment = getattr(fwd, "single_segment_allocation_bytes", None)
+        if trim_cublas and single_segment is not None and single_segment <= prime_work:
+            continue
+        prime_carry = max(prime_carry, carry)
+    if 0 < prime_carry < _CACHING_ALLOCATOR_MIN_LARGE_ALLOC:
+        prime_carry = _CACHING_ALLOCATOR_MIN_LARGE_ALLOC
+    sizes = [prime_work]
+    if prime_carry > 0:
+        sizes.append(prime_carry)
+    if not trim_cublas:
+        sizes.append(_CUBLAS_WORKSPACE_PRIME_BYTES)
+    return tuple(sizes)
 
 
 @_defer_full_collection()
@@ -1185,18 +1237,8 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                             scratch_pool=scratch_pool,
                         )
             ordered_names = _capture_order(names, compiled, coordinator)
-            has_staged = any(getattr(fwd, "carry_allocation_bytes", 0) > 0 for fwd in compiled.values())
-            prime_work = (
-                max((max(getattr(fwd, "capture_allocation_sizes", ()), default=0) for fwd in compiled.values()), default=0)
-                if has_staged
-                else 0
-            )
-            prime_carry = (
-                max((getattr(fwd, "carry_allocation_bytes", 0) for fwd in compiled.values()), default=0)
-                if has_staged
-                else 0
-            )
-            pool_primed = not (prime_work >= (32 << 20) and prime_carry > 0)
+            prime_sizes = _staged_pool_prime_sizes(compiled, trim_cublas=trim_cublas)
+            pool_primed = not prime_sizes
             with phase(progress, label, total=len(names)) as stage:
                 for name in ordered_names:
                     function = compiled.get(name, functions[name])
@@ -1240,14 +1282,13 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                         ):
                             with communication, session.capture(), torch.cuda.graph(graph, pool=pool, stream=stream):
                                 if not pool_primed:
-                                    # Prime the shared graph pool with separate work, carry, and 32 MiB
-                                    # stream-workspace segments so ascending stage pools reuse one work
-                                    # segment and neither persistent carry tensors nor cuBLAS workspace
-                                    # splits it.
-                                    _work = torch.empty((prime_work,), dtype=torch.uint8, device=device)
-                                    _carry = torch.empty((prime_carry,), dtype=torch.uint8, device=device)
-                                    _aux = torch.empty((32 << 20,), dtype=torch.uint8, device=device)
-                                    del _work, _carry, _aux
+                                    # Hold all priming allocations live together so each reserves its
+                                    # own segment before returning to the shared graph pool.
+                                    _primed = tuple(
+                                        torch.empty((size,), dtype=torch.uint8, device=device)
+                                        for size in prime_sizes
+                                    )
+                                    del _primed
                                     pool_primed = True
                                 function()
                         min_compute_sms = int(sm_tracker.get("min_compute_sms", 0))

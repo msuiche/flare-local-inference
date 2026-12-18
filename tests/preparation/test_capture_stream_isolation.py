@@ -2831,3 +2831,191 @@ def test_unreserved_single_graph_reset_skips_orphan_drain_when_reservation_empty
     assert not capture._live_capture_stream_graphs
     assert not capture._orphaned_capture_graphs
     assert not capture._invalidated_capture_streams
+
+
+def test_staged_pool_prime_sizes_avoids_dead_aux_large_buffer_cliff_and_redundant_carry():
+    mib = 1 << 20
+    kib = 1 << 10
+
+    def fwd(allocs, carry=0, single_segment=None, large_carry=None):
+        return SimpleNamespace(
+            capture_allocation_sizes=allocs,
+            carry_allocation_bytes=carry,
+            large_carry_allocation_bytes=large_carry,
+            single_segment_allocation_bytes=single_segment,
+        )
+
+    # Non-staged catalog or small work (< 32 MiB) skips priming.
+    assert capture._staged_pool_prime_sizes({"a": fwd((256 * mib,), carry=0)}, trim_cublas=True) == ()
+    assert capture._staged_pool_prime_sizes({"a": fwd((16 * mib,), carry=4 * mib)}, trim_cublas=True) == ()
+
+    # trim_cublas=True omits the 32 MiB stream-workspace prime; trim_cublas=False keeps it.
+    same_fwd = {"prefill": fwd((250 * mib, 472 * mib), carry=52 * mib, single_segment=774 * mib)}
+    assert capture._staged_pool_prime_sizes(same_fwd, trim_cublas=True) == (472 * mib, 52 * mib)
+    assert capture._staged_pool_prime_sizes(same_fwd, trim_cublas=False) == (472 * mib, 52 * mib, 32 * mib)
+
+    # Small-pool carry (<= 1 MiB) omits _carry while still priming _work for ascending stages.
+    small_carry = {"prefill": fwd((128 * mib, 400 * mib), carry=mib, single_segment=528 * mib)}
+    assert capture._staged_pool_prime_sizes(small_carry, trim_cublas=True) == (400 * mib,)
+    assert capture._staged_pool_prime_sizes(small_carry, trim_cublas=False) == (400 * mib, 32 * mib)
+
+    # Multi-small-carry forward (e.g. 2x 768 KiB = 1.5 MiB aggregate, 0 B large-pool carry)
+    # reserves no 10 MiB large carry segment when large_carry_allocation_bytes is populated.
+    multi_small_carry = {
+        "prefill": fwd(
+            (300 * mib, 768 * kib, 768 * kib, 100 * mib),
+            carry=1536 * kib,
+            large_carry=0,
+            single_segment=400 * mib,
+        )
+    }
+    assert capture._staged_pool_prime_sizes(multi_small_carry, trim_cublas=True) == (300 * mib,)
+    assert capture._staged_pool_prime_sizes(multi_small_carry, trim_cublas=False) == (300 * mib, 32 * mib)
+
+    # Carry in (1 MiB, 10 MiB) clamps up to 10 MiB (kMinLargeAlloc) to avoid the 20 MiB kLargeBuffer cliff.
+    mid_carry = {"prefill": fwd((128 * mib, 400 * mib), carry=8 * mib, single_segment=536 * mib)}
+    assert capture._staged_pool_prime_sizes(mid_carry, trim_cublas=True) == (400 * mib, 10 * mib)
+    assert capture._staged_pool_prime_sizes(mid_carry, trim_cublas=False) == (400 * mib, 10 * mib, 32 * mib)
+
+    # Cross-forward catalog: monolithic 794 MiB + staged forward whose single_segment <= 794 MiB
+    # drops the 52 MiB carry prime when trim_cublas=True, but retains it when trim_cublas=False
+    # so live carries cannot occupy the 32 MiB cuBLAS aux segment and split prime_work.
+    mono_plus_staged = {
+        "mono": fwd((794 * mib,), carry=0),
+        "staged": fwd((280 * mib, 320 * mib), carry=52 * mib, single_segment=694 * mib),
+    }
+    assert capture._staged_pool_prime_sizes(mono_plus_staged, trim_cublas=True) == (794 * mib,)
+    assert capture._staged_pool_prime_sizes(mono_plus_staged, trim_cublas=False) == (794 * mib, 52 * mib, 32 * mib)
+
+    # Regression for trim_cublas=False aux displacement: mono=256 MiB + staged with 16 MiB carry
+    # (18 MiB with slack) and single_segment=216 <= 256 must keep the 18 MiB carry segment under
+    # trim_cublas=False so carry does not split the 32 MiB aux segment before body's first torch.mm.
+    aux_displacement = {
+        "mono": fwd((256 * mib,), carry=0),
+        "staged": fwd((40 * mib, 16 * mib, 80 * mib, 160 * mib), carry=18 * mib, large_carry=18 * mib, single_segment=216 * mib),
+    }
+    assert capture._staged_pool_prime_sizes(aux_displacement, trim_cublas=True) == (256 * mib,)
+    assert capture._staged_pool_prime_sizes(aux_displacement, trim_cublas=False) == (256 * mib, 18 * mib, 32 * mib)
+
+    # Cross-forward catalog: mono_stage (794 MiB + 4 MiB suffix carry, single_segment=838 > 794)
+    # + smaller staged prefill (52 MiB carry, single_segment=694 <= 794) primes only (794, 10).
+    mono_suffix_plus_staged = {
+        "mono_suf": fwd((794 * mib, 2 * mib, 2 * mib, 30 * mib), carry=4 * mib, single_segment=838 * mib),
+        "staged": fwd((280 * mib, 320 * mib), carry=52 * mib, single_segment=694 * mib),
+    }
+    assert capture._staged_pool_prime_sizes(mono_suffix_plus_staged, trim_cublas=True) == (794 * mib, 10 * mib)
+
+    # Missing single_segment_allocation_bytes (None) conservatively retains the carry prime.
+    unknown_single = {
+        "mono": fwd((794 * mib,), carry=0),
+        "staged": SimpleNamespace(capture_allocation_sizes=(280 * mib,), carry_allocation_bytes=52 * mib),
+    }
+    assert capture._staged_pool_prime_sizes(unknown_single, trim_cublas=True) == (794 * mib, 52 * mib)
+
+
+@pytest.mark.parametrize("trim_cublas", [True, False])
+def test_capture_forwards_primes_disjoint_segments_once_respecting_trim_cublas(monkeypatch, trim_cublas):
+    stream, warm, _, _ = _capture_streams(monkeypatch)
+    mib = 1 << 20
+    priming_events = []
+    in_capture = {"active": False}
+
+    class _FakeGraph:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def reset(self):
+            pass
+
+        def replay(self):
+            pass
+
+    @contextmanager
+    def fake_graph_ctx(graph, *, pool=None, stream=None):
+        in_capture["active"] = True
+        try:
+            yield
+        finally:
+            in_capture["active"] = False
+
+    class _TrackedTensor:
+        def __init__(self, size):
+            self.size = size
+            priming_events.append(("alloc", size))
+
+        def __del__(self):
+            priming_events.append(("free", self.size))
+
+    real_empty = capture.torch.empty
+
+    def fake_empty(shape, *args, **kwargs):
+        if in_capture["active"] and kwargs.get("dtype") == capture.torch.uint8 and len(shape) == 1:
+            return _TrackedTensor(int(shape[0]))
+        return real_empty(shape, *args, **kwargs)
+
+    class _CompiledStub:
+        def __init__(self, sizes, carry, single_segment):
+            self.capture_allocation_sizes = sizes
+            self.carry_allocation_bytes = carry
+            self.single_segment_allocation_bytes = single_segment
+            self.cache_hit = True
+
+        def prepare_capture(self):
+            return 0
+
+        def retire_after_capture(self):
+            pass
+
+        def __call__(self):
+            priming_events.append(("forward", max(self.capture_allocation_sizes)))
+
+    class _FakeCache:
+        def __init__(self, **kwargs):
+            pass
+
+        def prepare_many(self, forwards, signatures, **kwargs):
+            return {
+                "big": _CompiledStub((128 * mib,), 0, None),
+                "staged": _CompiledStub((40 * mib, 48 * mib), 8 * mib, 140 * mib),
+            }
+
+    monkeypatch.setattr(capture, "ForwardCache", _FakeCache)
+    monkeypatch.setattr(capture, "capture_graph", lambda *, retain_graphs=False: _FakeGraph())
+    monkeypatch.setattr(capture.torch.cuda, "graph", fake_graph_ctx)
+    monkeypatch.setattr(capture.torch, "empty", fake_empty)
+    monkeypatch.setattr(capture, "_should_trim_cublas_workspaces", lambda storage, pool: trim_cublas)
+    monkeypatch.setattr(capture, "_cuda_memory_snapshot", lambda device: [])
+    monkeypatch.setattr(capture, "_has_live_captured_workspaces", lambda *a, **kw: False)
+    monkeypatch.setattr(capture, "_clear_warmup_cublas_workspaces", lambda *a, **kw: True)
+    monkeypatch.setattr(capture, "_seed_capture_cublas_workspaces", lambda *a, **kw: None)
+    monkeypatch.setattr(capture, "_record_captured_pool", lambda *a, **kw: None)
+
+    storage = SimpleNamespace(
+        transient=nullcontext,
+        retain_transient_backing=nullcontext,
+        cublas_workspace_pool=lambda: SimpleNamespace(id=(0, 99)),
+        graph_pool=SimpleNamespace(id=(0, 7)),
+    )
+    graphs, _ = capture.capture_forwards(
+        {"big": _Forward(), "staged": _Forward()},
+        {"big": SimpleNamespace(kind="prefill"), "staged": SimpleNamespace(kind="decode")},
+        session=_session(),
+        device="cuda:0",
+        stream=stream,
+        pool=(0, 7),
+        warmup_storage=storage,
+        compile_decoder=True,
+    )
+    try:
+        expected_primes = [128 * mib, 10 * mib] if trim_cublas else [128 * mib, 10 * mib, 32 * mib]
+        first_fwd_idx = priming_events.index(("forward", 128 * mib))
+        # All priming tensors are allocated live together and freed before the first forward runs.
+        allocs_before = [ev[1] for ev in priming_events[:first_fwd_idx] if ev[0] == "alloc"]
+        frees_before = [ev[1] for ev in priming_events[:first_fwd_idx] if ev[0] == "free"]
+        assert allocs_before == expected_primes
+        assert sorted(frees_before) == sorted(expected_primes)
+        assert [ev for ev in priming_events[:len(expected_primes)]] == [("alloc", sz) for sz in expected_primes]
+        # Priming happens only once, never on subsequent captured graphs.
+        assert not [ev for ev in priming_events[first_fwd_idx:] if ev[0] == "alloc"]
+    finally:
+        capture.reset_captured_graphs(graphs)

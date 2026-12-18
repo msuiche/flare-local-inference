@@ -104,9 +104,17 @@ slot with `memory_pool="combined"`; `writes=()` updates carry in place without
 allocating; explicit named slot targets (`str` or `(slot_name, count)` pairs)
 set `CompiledStage.isolate_outputs`, switching `memory_pool` to
 `"intermediates"` so live carries do not pin upstream intermediate pools. When
-staged forwards declare positive carry estimates, `capture_forwards` primes the
-shared CUDA graph pool once with disjoint work, carry, and 32 MiB
-stream-workspace segments before the first capture.
+staged forwards declare positive carry estimates and the catalog's largest work
+allocation is at least 32 MiB, `capture_forwards` primes the shared CUDA graph
+pool once before the first capture with a work segment, adds a disjoint carry
+segment only when a staged forward has large-pool carry (`> 1 MiB` per carry
+allocation, excluding small-pool allocations) and either cuBLAS workspace
+trimming is inactive or its single-segment upper bound exceeds the work segment
+(raising `(1 MiB, 10 MiB)` carry primes to 10 MiB so PyTorch's caching allocator
+allocates a 10 MiB segment instead of the 20 MiB `kLargeBuffer` bucket), and
+adds a 32 MiB stream-workspace segment only when cuBLAS workspace trimming is
+inactive (export captures already bind capture and side-stream cuBLAS workspaces
+in `CoreStorage.cublas_workspace_pool()`).
 
 **Separate tuning and forward namespaces.** Place forward-only settings in
 `RecordedPreparationSession.forward_namespace` rather than `session.namespace`
