@@ -167,7 +167,12 @@ RAM.
 The runtime preserves recorded virtual addresses without relocating graphs.
 Windows backs mapped graph storage with host-backed CUDA VMM (requiring
 host-NUMA VMM support), rounding and merging Linux host allocations to Windows
-granularity without changing buffer addresses or graph parameters:
+granularity without changing buffer addresses or graph parameters. Each merged
+model host interval retains one virtual reservation. Windows backs that interval
+with allocation-granularity-aligned physical chunks of at most 128 GiB. The cap
+applies independently of CPU-GPU C2C support and does not limit total host storage
+or change device allocations. Linux retains one physical allocation per merged
+host-VMM interval.
 
 - **Address windows.** Ignition places rank-0 host storage at `12 TiB` on
   Windows and up to 4 Linux ranks, and at `32 TiB` for larger Linux layouts (up
