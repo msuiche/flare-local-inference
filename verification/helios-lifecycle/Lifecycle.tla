@@ -45,6 +45,8 @@ Commit(before, after, mask, barrier, prefill) ==
        /\ barrier = 0 \/ Len(before.queue) = 0
           \/ (prefill = 1 /\ \A i \in 1..Len(before.queue) :
                  before.queue[i].prefill = 1 /\ before.queue[i].barrier = 0)
+          \/ (prefill = 0 /\ \A i \in 1..Len(before.queue) :
+                 before.queue[i].barrier = 0 /\ selected \cap before.queue[i].members = {})
        /\ after = [before EXCEPT !.submitted = fence,
                       !.lastUse = [s \in Slots |->
                           IF s \in selected THEN fence ELSE before.lastUse[s]],
@@ -128,9 +130,10 @@ FeedbackIsExclusiveAt(st) ==
     \A i \in 1..Len(st.queue) :
         st.queue[i].barrier = 1 =>
             /\ i = Len(st.queue)
-            /\ (i = 2 => st.queue[1].prefill = 1
-                      /\ st.queue[1].barrier = 0
-                      /\ st.queue[2].prefill = 1)
+            /\ (i = 2 => st.queue[1].barrier = 0
+                      /\ ((st.queue[1].prefill = 1 /\ st.queue[2].prefill = 1)
+                          \/ (st.queue[2].prefill = 0
+                              /\ st.queue[1].members \cap st.queue[2].members = {})))
 
 GrammarRequiresFeedbackBarrierAt(st) ==
     /\ \A s \in Slots : st.grammar[s] = 1 => st.phase[s] = Live

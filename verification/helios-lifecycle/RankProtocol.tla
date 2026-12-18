@@ -13,12 +13,14 @@ Reserve(before, after, graph, barrier) ==
     /\ before.submitted < MaxSubmissions
     /\ Len(before.queue) < 2
     /\ IF Len(before.queue) = 0 THEN TRUE ELSE before.queue[Len(before.queue)].committed
-    /\ graph \in {2, 4} => barrier = 1
+    /\ graph \in {2, 4, 5} => barrier = 1
     /\ barrier = 0 \/ Len(before.queue) = 0
        \/ (graph \in {1, 2} /\ \A i \in 1..Len(before.queue) :
               before.queue[i].graph = 1 /\ before.queue[i].barrier = 0)
        \/ (graph = 3 /\ \A i \in 1..Len(before.queue) :
               before.queue[i].graph = 3 /\ before.queue[i].barrier = 0)
+       \/ (graph = 5 /\ \A i \in 1..Len(before.queue) :
+              before.queue[i].graph \in {0, 1} /\ before.queue[i].barrier = 0)
     /\ \A i \in 1..Len(before.queue) : before.queue[i].barrier = 0
     /\ LET fence == before.submitted + 1
            frame == [fence |-> fence, graph |-> graph, barrier |-> barrier,
@@ -54,7 +56,7 @@ Remove(before, after) ==
                              !.removedDone = Head(before.queue).done,
                              !.queue = Tail(@)]
 
-Next == (\E graph \in 0..4, barrier \in 0..1 : Reserve(state, state', graph, barrier))
+Next == (\E graph \in 0..5, barrier \in 0..1 : Reserve(state, state', graph, barrier))
      \/ (\E fence \in 1..MaxSubmissions, peer \in Peers : Ready(state, state', fence, peer))
      \/ (\E fence \in 1..MaxSubmissions : Commit(state, state', fence))
      \/ (\E fence \in 1..MaxSubmissions, rank \in Ranks : Complete(state, state', fence, rank))
@@ -68,7 +70,7 @@ WellTyped(st) ==
     /\ Len(st.queue) <= 2
     /\ \A i \in 1..Len(st.queue) :
         /\ st.queue[i].fence \in 1..st.submitted
-        /\ st.queue[i].graph \in 0..4
+        /\ st.queue[i].graph \in 0..5
         /\ st.queue[i].barrier \in 0..1
         /\ st.queue[i].ready \subseteq Peers
         /\ st.queue[i].committed \in BOOLEAN
@@ -87,7 +89,8 @@ FeedbackIsExclusiveAt(st) ==
                /\ i = Len(st.queue)
                /\ (i = 2 => st.queue[1].barrier = 0
                          /\ ((st.queue[1].graph = 1 /\ st.queue[2].graph \in {1, 2})
-                             \/ (st.queue[1].graph = 3 /\ st.queue[2].graph = 3))))
+                             \/ (st.queue[1].graph = 3 /\ st.queue[2].graph = 3)
+                             \/ (st.queue[1].graph \in {0, 1} /\ st.queue[2].graph = 5))))
 
 ObservedSafe(st) ==
     /\ WellTyped(st)

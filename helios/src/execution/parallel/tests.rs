@@ -351,7 +351,7 @@ fn prepare_packets_preserve_large_and_partial_uploads_on_both_transports() {
     manifest.graphs[0].input_bindings[2].nbytes = buffer.nbytes;
     manifest.input_frame_bytes = 16 + buffer.nbytes;
     manifest.validate().unwrap();
-    assert_eq!(u64::from_le_bytes(layout(&manifest)[..8].try_into().unwrap()), 11);
+    assert_eq!(u64::from_le_bytes(layout(&manifest)[..8].try_into().unwrap()), 12);
     for (sender, receiver) in [crate::execution::rank_stream::test_pair().unwrap(),
                                (client.into(), server.into())] {
         let mut sender = Channel::new(sender).unwrap();
@@ -1319,12 +1319,12 @@ mod coordinator_tests {
                 requires_empty_queue,
                 blocks_following,
             );
-            let pending_matches_predecessor =
-                protocol::trailing_barrier_predecessor(descriptor.kind).is_some_and(|pred| {
-                    self.in_flight
-                        .iter()
-                        .all(|&(_, g, blocks)| !blocks && self.manifest.graphs[g].kind == pred)
-                });
+            let pending_matches_predecessor = protocol::pending_matches_predecessor(
+                descriptor.kind,
+                self.in_flight
+                    .iter()
+                    .map(|&(_, g, blocks)| (blocks, self.manifest.graphs[g].kind)),
+            );
             let must_be_empty = protocol::step_requires_empty_queue(
                 descriptor.kind,
                 requires_empty_queue,
@@ -2656,12 +2656,12 @@ mod handoff_perf_tests {
                 requires_empty_queue,
                 blocks_following,
             );
-            let pending_matches_predecessor =
-                protocol::trailing_barrier_predecessor(descriptor.kind).is_some_and(|pred| {
-                    self.pending.iter().all(|frame| {
-                        !frame.blocks_following && self.manifest.graphs[frame.graph].kind == pred
-                    })
-                });
+            let pending_matches_predecessor = protocol::pending_matches_predecessor(
+                descriptor.kind,
+                self.pending
+                    .iter()
+                    .map(|frame| (frame.blocks_following, self.manifest.graphs[frame.graph].kind)),
+            );
             let must_be_empty = protocol::step_requires_empty_queue(
                 descriptor.kind,
                 requires_empty_queue,

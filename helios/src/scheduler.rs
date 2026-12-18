@@ -137,6 +137,8 @@ pub fn prefill_capacities(chunk_size: usize) -> impl Iterator<Item = usize> {
         .chain(std::iter::once(chunk_size))
 }
 
+type GraphGeometry = (GraphKind, usize, usize, usize, usize, usize);
+
 #[derive(Clone, Debug)]
 pub struct SchedulerCapabilities {
     pub completion_token_capacity: usize,
@@ -148,10 +150,10 @@ pub struct SchedulerCapabilities {
     pub draft_pages_per_request: usize,
     /// Host completion inputs keyed by kind, batch, draft depth, width, packed rows and prefill rows.
     /// Graphs requiring these values drain before another generation round.
-    pub completion_inputs: Vec<((GraphKind, usize, usize, usize, usize, usize), Vec<String>)>,
+    pub completion_inputs: Vec<(GraphGeometry, Vec<String>)>,
     /// Graph geometries `(kind, batch, drafts, width, packed, prefill)` delivering
     /// conditional grammar bitmasks asynchronously mid-graph.
-    pub async_grammar_graphs: Vec<(GraphKind, usize, usize, usize, usize, usize)>,
+    pub async_grammar_graphs: Vec<GraphGeometry>,
     pub speculative_allocations: Vec<(usize, usize, usize, usize, crate::execution::PrefixAllocation)>,
     /// Execution state rows each active request holds; None, the widest speculative graph's width.
     pub state_rows_per_request: Option<usize>,
@@ -597,6 +599,17 @@ impl ScheduledStep {
 
     pub fn prefill_capacity(&self) -> usize {
         self.mixed.as_ref().map_or(0, |m| m.prefill_capacity)
+    }
+
+    fn geometry(&self) -> GraphGeometry {
+        (
+            self.kind,
+            self.batch_capacity,
+            self.draft_tokens,
+            self.token_capacity,
+            self.packed_token_capacity,
+            self.prefill_capacity(),
+        )
     }
 
     pub fn lane_kind(&self, row: usize) -> GraphKind {
@@ -1545,7 +1558,27 @@ impl RequestScheduler {
         self.cache.is_empty()
     }
 
+    fn state_can_follow_inflight(&self, plan: &ScheduledPlan) -> bool {
+        if self.submissions.is_empty() {
+            return true;
+        }
+        let slots = plan.lanes.iter().fold(0u64, |mask, lane| {
+            mask | (1u64 << lane.request.slot)
+        });
+        self.submissions.values().all(|sub| {
+            !sub.blocks_following
+                && sub.as_text().is_some_and(|step| {
+                    matches!(
+                        step.kind,
+                        GraphKind::Decode | GraphKind::Speculative | GraphKind::Prefill
+                    ) && step.lanes.iter().all(|lane| slots & (1u64 << lane.request.slot) == 0)
+                })
+        })
+    }
+
     fn prefill_step_requires_feedback(&self, plan: &ScheduledPlan) -> bool {
+        // A queued decode projects delivery at its expected finish. Wait for actual
+        // service before committing a prefill, then reprice every stream after the chunk.
         if self.has_active_age_priced_stream() {
             return true;
         }
@@ -1568,9 +1601,15 @@ impl RequestScheduler {
         })
     }
 
+    fn has_completion_inputs(&self, geometry: GraphGeometry) -> bool {
+        self.capabilities
+            .completion_inputs
+            .iter()
+            .any(|(key, inputs)| *key == geometry && !inputs.is_empty())
+    }
+
     pub fn plan_requires_feedback(&self, plan: &ScheduledPlan) -> bool {
-        let geometry = (plan.kind, plan.batch_capacity, plan.draft_tokens, plan.token_capacity,
-            plan.packed_token_capacity, plan.prefill_capacity());
+        let geometry = plan.geometry();
         let kind_requires_feedback = match plan.kind {
             GraphKind::Prefill => self.prefill_step_requires_feedback(plan),
             kind => !kind.pipelines(),
@@ -1601,18 +1640,16 @@ impl RequestScheduler {
         let probe_requires_feedback = plan.origin.is_probe() && !pipeline_spec_probe;
         plan.requires_feedback
             || kind_requires_feedback
-            || self.capabilities.completion_inputs.iter().any(|(key, inputs)| *key == geometry && !inputs.is_empty())
-            || plan.lanes.iter().any(|lane| self.request(lane.request).is_ok_and(|request|
-                self.requires_sync_grammar(request, geometry)))
+            || self.has_completion_inputs(geometry)
+            || plan.lanes.iter().any(|lane| {
+                self.request(lane.request)
+                    .is_ok_and(|request| self.requires_sync_grammar(request, geometry))
+            })
             || cost_requires_feedback
             || probe_requires_feedback
     }
 
-    pub(super) fn requires_sync_grammar(
-        &self,
-        request: &LiveRequest,
-        geometry: (GraphKind, usize, usize, usize, usize, usize),
-    ) -> bool {
+    pub(super) fn requires_sync_grammar(&self, request: &LiveRequest, geometry: GraphGeometry) -> bool {
         request.grammar_constrained
             && !(request.async_grammar
                 && self.capabilities.async_grammar_graphs.contains(&geometry))
@@ -1662,49 +1699,45 @@ impl RequestScheduler {
                     }))
     }
 
-    /// Whether `plan` must wait for the in-flight execution queue to drain empty before
-    /// submission.
+    /// Whether the execution queue must drain before submitting `plan`.
     ///
-    /// - `TerminalPrefill` and sampling `Prefill` tail chunks still set `requires_feedback = true`
-    ///   so nothing can follow them until completion, but may overlap H2D/Engram preparation
-    ///   behind a preceding non-feedback `Prefill` chunk when no age-priced stream, grammar,
-    ///   checkpoint capture, logprob, completion input, probe, or stale cost barrier is active.
-    /// - All other feedback-requiring steps (including `Init`, `Resume`, and `Snapshot`) drain the
-    ///   in-flight queue before submission, preserving `FeedbackIsExclusive`.
+    /// While an age-priced stream is active, every prefill chunk drains the queue and
+    /// blocks following work so the scheduler reprices streams using observed service.
+    /// Otherwise a `Prefill` or `TerminalPrefill` requiring feedback may follow a
+    /// non-blocking `Prefill` unless a lane needs prompt logprobs or has an armed capture.
+    /// `Init`, `Restore`, `Resume`, and `Snapshot` with fresh costs may follow one
+    /// non-blocking `Decode`, `Speculative`, or `Prefill` on disjoint request slots.
+    /// Both exceptions block following work until completion and exclude probes,
+    /// completion inputs, and synchronous grammar constraints on the incoming lanes.
     pub fn plan_requires_empty_queue(&self, plan: &ScheduledPlan) -> bool {
-        let geometry = (
-            plan.kind,
-            plan.batch_capacity,
-            plan.draft_tokens,
-            plan.token_capacity,
-            plan.packed_token_capacity,
-            plan.prefill_capacity(),
-        );
-        // Lazy prefill prewarming is always active, so stale prefill/terminal-prefill costs do not
-        // force an empty-queue drain barrier ahead of prefill chunks.
-        match plan.kind {
-            GraphKind::TerminalPrefill | GraphKind::Prefill if self.plan_requires_feedback(plan) => {
-                !self.submissions.values().all(|sub| {
-                    sub.as_text()
-                        .is_some_and(|step| step.kind == GraphKind::Prefill && !sub.blocks_following)
-                })
-                    || self.has_active_age_priced_stream()
-                    || self
-                        .capabilities
-                        .completion_inputs
-                        .iter()
-                        .any(|(key, inputs)| *key == geometry && !inputs.is_empty())
-                    || plan.lanes.iter().any(|lane| {
-                        self.request(lane.request).map_or(true, |request| {
-                            self.requires_sync_grammar(request, geometry)
-                                || request.prompt_logprobs
-                                || request.checkpoint_capture.is_some()
-                        })
-                    })
-                    || plan.origin.is_probe()
-            }
-            _ => self.plan_requires_feedback(plan),
+        if !self.plan_requires_feedback(plan) {
+            return false;
         }
+        let can_chain = match plan.kind {
+            GraphKind::TerminalPrefill | GraphKind::Prefill => {
+                !self.has_active_age_priced_stream()
+                    && self.submissions.values().all(|sub| {
+                        sub.as_text()
+                            .is_some_and(|step| step.kind == GraphKind::Prefill && !sub.blocks_following)
+                    })
+            }
+            kind if kind.chains_on_disjoint_slots() => self.state_can_follow_inflight(plan),
+            _ => false,
+        };
+        let geometry = plan.geometry();
+        let key = cost::Key::from_step(plan);
+        !can_chain
+            || self.has_completion_inputs(geometry)
+            || plan.lanes.iter().any(|lane| {
+                self.request(lane.request).map_or(true, |request| {
+                    self.requires_sync_grammar(request, geometry)
+                        || (plan.kind.is_prefill()
+                            && (request.prompt_logprobs || request.checkpoint_capture.is_some()))
+                })
+            })
+            // Lazy prefill prewarming keeps stale prefill costs from forcing a drain.
+            || (!plan.kind.is_prefill() && !self.costs.is_fresh_for_step(plan, key))
+            || plan.origin.is_probe()
     }
 
     fn selected_cost(&self, key: cost::Key) -> SelectedCost {
@@ -4972,10 +5005,7 @@ impl RequestScheduler {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_async_grammar_graphs_for_test(
-        &mut self,
-        graphs: Vec<(GraphKind, usize, usize, usize, usize, usize)>,
-    ) {
+    pub(crate) fn set_async_grammar_graphs_for_test(&mut self, graphs: Vec<GraphGeometry>) {
         self.capabilities.async_grammar_graphs = graphs;
     }
 
@@ -4983,7 +5013,7 @@ impl RequestScheduler {
     pub(crate) fn requires_sync_grammar_for_test(
         &self,
         handle: RequestHandle,
-        geometry: (GraphKind, usize, usize, usize, usize, usize),
+        geometry: GraphGeometry,
     ) -> Result<bool> {
         Ok(self.requires_sync_grammar(self.request(handle)?, geometry))
     }
@@ -5729,8 +5759,8 @@ mod tail_balance_tests {
         };
         assert!(sched.plan_requires_feedback(&snap_b));
         assert!(
-            sched.plan_requires_empty_queue(&snap_b),
-            "Snapshot must require an empty queue behind in-flight Decode (Lifecycle.tla FeedbackIsExclusive)"
+            !sched.plan_requires_empty_queue(&snap_b),
+            "slot-disjoint Snapshot may chain behind an in-flight Decode"
         );
 
         let snap_a = ScheduledPlan {

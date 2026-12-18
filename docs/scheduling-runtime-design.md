@@ -458,25 +458,44 @@ score; `commit` verifies ownership, epochs, resources, and feedback
 dependencies without rerunning selection. Cancellation stops selection
 immediately while pinning pages and slots through the last submitted fence.
 
-The transport has two frame slots. Ordinary decode, complete speculative
-generation, and consecutive nonterminal `PREFILL` chunks may fill both only
-when neither reaching prompt completion/conditioned-window limit nor arming or
-landing on a checkpoint cut, and only with no active age-priced stream so
-decoders re-compete after every prefill chunk. `RequestScheduler` separates
+The transport has two frame slots. Ordinary decode and complete speculative
+rounds can fill both. While any decoder, resuming request, or terminal cleanup
+has a positive age price, every `PREFILL` chunk requires an empty queue and
+blocks following work until completion. A queued decode projects delivery at
+its expected finish, so its projected age can be zero before it publishes
+output. If prefill wins at that projected time, the scheduler drains and
+replans using observed service rather than committing the chunk behind the
+decode. All streams compete again after the chunk completes.
+
+Without an active age-priced stream, nonterminal `PREFILL` chunks can pipeline
+unless they reach a prompt or conditioned-window boundary, arm or land on a
+checkpoint cut, or require other feedback. `RequestScheduler` separates
 empty-queue admission (`plan_requires_empty_queue`) from trailing feedback
 barriers (`plan_requires_feedback`): `TERMINAL_PREFILL` and sampling `PREFILL`
-tail chunks still set `requires_feedback = true` so nothing can follow them
-until completion, but may chain behind a preceding non-feedback `PREFILL` chunk
-when no age-priced stream, grammar constraint, prompt-logprobs barrier,
-already-armed checkpoint capture, completion input, probe, or stale cost barrier
-is active. Armed checkpoint captures record their arming fence so completing an
-earlier pipelined `PREFILL` chunk preserves captures armed for a chained tail
-chunk (while still releasing unconsumed captures whose fence has completed).
-`SCORED_PREFILL`, `MIXED`, `RESUME`, `VISION`, `DIFFUSION_ENCODE`,
-`DIFFUSION_DECODE`, any graph declaring `ExecutionGraph.output_bindings`, state
-ops, unknown/stale costs, synchronous host-uploaded grammar constraints,
-copy-only proposals, host-fed pending tokens/committed cursors, history inputs,
-and phase transitions drain the window before replay (graphs declaring
+tail chunks block following work until completion, but may chain behind a
+preceding non-feedback `PREFILL` chunk when no age-priced stream, synchronous
+grammar constraint, prompt-logprobs barrier, already-armed checkpoint capture,
+completion input, or probe is active. Lazy prefill prewarming lets a tail
+chain even when its cost is stale.
+
+The state-lifecycle graphs `INIT`, `RESTORE`, `RESUME`, and
+`SNAPSHOT` (`GraphKind::chains_on_disjoint_slots`) also set
+`requires_feedback = true`, and may chain behind exactly one non-blocking
+`DECODE`, `SPECULATIVE`, or `PREFILL` frame on disjoint request slots.
+Chaining requires a fresh state step cost, no completion inputs, no probe,
+and no synchronous grammar constraint on the state step's lanes. Disjoint
+slots use separate state and snapshot rows, and both frames replay in
+submission order on the model stream. Armed checkpoint captures record their
+arming fence so completing an earlier `PREFILL` chunk preserves captures
+armed for a chained tail chunk while releasing unconsumed captures whose
+fence has completed.
+
+`SCORED_PREFILL`, `MIXED`, `VISION`, `DIFFUSION_ENCODE`,
+`DIFFUSION_DECODE`, any graph declaring `ExecutionGraph.output_bindings`,
+state-lifecycle graphs that cannot chain, costs requiring isolated measurement,
+synchronous host-uploaded grammar constraints, copy-only proposals, host-fed
+pending tokens/committed cursors, history inputs, and phase transitions drain
+the window before replay (graphs declaring
 `ExecutionGraph.grammar_delivery = true` serve asynchronous-grammar requests at
 full speculative widths with two-frame pipelining, while `MIXED` graphs without
 `grammar_delivery` exclude asynchronous-grammar lanes; graphs declaring
@@ -486,8 +505,7 @@ without `output_bindings` pipelines and may chain a trailing barrier behind
 non-barrier `DIFFUSION_DENOISE` in the transport layer). Tail chaining applies
 across single-rank `GraphExecutor`, same-process `ThreadedExecutor`, and
 multi-process / cross-node `RankPeers::Processes` (`TensorParallelExecutor`,
-over rank-control protocol version 11's split step barrier flags). Checkpoint
-cuts budget
+over rank-control protocol version 12's split step barrier flags). Checkpoint cuts budget
 exact frontend endpoints against `checkpoint_extra_work_fraction`
 (`checkpoints.rs`, `cache_memory.rs`) using retained prefill/snapshot-copy
 durations (skipping unmeasured extras while keeping the anchor, allowing at

@@ -104,6 +104,13 @@ impl GraphKind {
         )
     }
 
+    /// True for state-lifecycle micro-graphs (`Init`, `Restore`, `Resume`, `Snapshot`)
+    /// that require completion feedback (`blocks_following = true`) but may chain behind
+    /// a single non-blocking text pipelining frame when operating on disjoint request slots.
+    pub fn chains_on_disjoint_slots(self) -> bool {
+        matches!(self, Self::Init | Self::Restore | Self::Resume | Self::Snapshot)
+    }
+
     pub fn samples(self) -> bool {
         self.is_text_forward()
     }

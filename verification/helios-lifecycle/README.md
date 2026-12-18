@@ -55,8 +55,10 @@ The invariants require ordered completion, retained ownership and generation
 identity for every queued reference, retirement through the last-use fence,
 trailing feedback-barrier placement (`FeedbackIsExclusive`: no submission
 queues behind a `barrier = 1` entry, and a `barrier = 1` entry may occupy queue
-slot 2 only when both it and the preceding queue slot 1 are prefill steps with
-slot 1 having `barrier = 0`), and exclusive feedback-barrier
+slot 2 only behind a `barrier = 0` slot 1 when either both entries are prefill
+steps or the `barrier = 1` entry is a non-prefill step whose slots are disjoint
+from slot 1's members, the state-lifecycle chaining of `Init`, `Restore`,
+`Resume`, and `Snapshot` behind non-blocking text work), and exclusive feedback-barrier
 enforcement whenever a live grammar-constrained slot is queued
 (`GrammarRequiresFeedbackBarrier`: `barrier = 1` and `Len(queue) = 1`).
 `ToggleGrammar` flips a live slot's grammar-constrained bit only while that slot
@@ -145,18 +147,24 @@ fail the corresponding Rust assertion or TLA+ admission invariant.
 
 ## Rank coordination
 
-`RankProtocol.tla` checks two submissions, five graph identities (`0 = Decode`,
-`1 = Prefill`, `2 = TerminalPrefill`, `3 = DiffusionDenoise`, and
-`4 = DiffusionDenoise` declaring `output_bindings`), and three ranks.
+`RankProtocol.tla` checks two submissions, six graph identities (`0 = Decode` or
+`Speculative`, `1 = Prefill`, `2 = TerminalPrefill`, `3 = DiffusionDenoise`,
+`4 = DiffusionDenoise` declaring `output_bindings`, and `5` = a state-lifecycle
+graph: `Init`, `Restore`, `Resume`, or `Snapshot`), and three ranks.
 Readiness is tracked for both peers; completion is tracked for every rank.
 Preparing frames occupy execution-window slots. A second reservation requires
 the preceding frame to be committed and non-blocking (`barrier = 0`).
 Feedback-dependent frames (`barrier = 1`, including all `TerminalPrefill` and
 `output_bindings` frames) occupy the window exclusively unless they chain in
 queue slot 2 behind a matching committed non-blocking predecessor: `Prefill` or
-`TerminalPrefill` behind `Prefill` (`graph = 1, barrier = 0`), or
+`TerminalPrefill` behind `Prefill` (`graph = 1, barrier = 0`),
 `DiffusionDenoise` without `output_bindings` (`graph = 3`) behind
-`DiffusionDenoise` (`graph = 3, barrier = 0`). Graphs with `output_bindings`
+`DiffusionDenoise` (`graph = 3, barrier = 0`), or a state-lifecycle graph
+(`graph = 5`, always `barrier = 1`) behind `Decode`, `Speculative`, or `Prefill`
+(`graph \in {0, 1}, barrier = 0`). The protocol model admits the
+state-lifecycle chain whenever its predecessor matches; request-slot
+disjointness is a scheduler precondition (`plan_requires_empty_queue`) checked
+in `Lifecycle.tla`. Graphs with `output_bindings`
 (`graph = 4`) always drain the queue before launch (`Len(queue) = 0`) and set
 `barrier = 1` so single-buffered readback storage cannot be overwritten while a
 copy is in flight. Queue removal requires every rank's completion for the oldest

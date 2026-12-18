@@ -504,22 +504,32 @@ The executor allocates two pinned input frames and two pinned completion frames
 over a model stream and a copy stream synchronized by production and completion
 events. A frame stays occupied until its transfer finishes and its completion is
 consumed. `decode`, complete `speculative`, `diffusion_denoise` (when it
-declares no `output_bindings`), and non-terminal `prefill` (when no
-active age-priced stream, checkpoint capture barrier, prompt-logprobs barrier,
-or prompt/prefill-limit boundary exists) can occupy both frames.
+declares no `output_bindings`), and non-terminal `prefill` can occupy both
+frames. Non-terminal `prefill` requires an empty window and blocks following
+work until completion while a decoder, resuming request, or terminal cleanup
+has a positive age price. This lets the scheduler compare prompt progress with
+observed decode service after every chunk. Checkpoint capture, prompt logprobs,
+and prompt or prefill-limit boundaries also require completion feedback.
 `terminal_prefill` and sampling `prefill` tail chunks block following steps
 until completion (`blocks_following = true`) but may chain behind an in-flight
 non-feedback `prefill` frame on single-rank `GraphExecutor`, same-process
 `ThreadedExecutor`, and multi-process `TensorParallelExecutor` when no
-age-priced stream, grammar, prompt-logprobs, already-armed checkpoint capture,
-completion-input, probe, or stale-cost barrier is active. `scored_prefill`, `mixed`, `resume`, `vision`,
+age-priced stream, synchronous grammar constraint, prompt-logprobs barrier,
+already-armed checkpoint capture, completion input, or probe is active. A stale
+prefill cost alone does not force a drain. The state-lifecycle graphs `init`,
+`restore`, `resume`, and `snapshot` also block following steps until completion
+and may chain on the same executors behind one non-blocking `decode`,
+`speculative`, or `prefill` frame on disjoint request slots. Chaining requires
+a fresh state step cost, no completion inputs, no probe, and no synchronous
+grammar constraint on the state step's lanes. `scored_prefill`, `mixed`, `vision`,
 `audio_encode`, `diffusion_encode`, `diffusion_decode`, any graph with non-empty
-`output_bindings`, and state operations drain the window before replay. Among stop constraints, synchronous host-uploaded device grammar enforcement
+`output_bindings`, and state-lifecycle graphs that cannot chain drain the
+window before replay. Synchronous host-uploaded device grammar enforcement
 requires an empty window, whereas asynchronous mid-graph grammar delivery
 (`Execution.grammar_delivery`) and host string or token-sequence stops keep
-two-frame pipelining active on participating graphs. Scheduler dependencies also serialize host-fed
-pending tokens, committed cursors, history inputs, unknown or stale costs,
-probes, and phase transitions.
+two-frame pipelining active on participating graphs. Scheduler dependencies
+also serialize host-fed pending tokens, committed cursors, history inputs,
+timing probes requiring isolated measurement, and phase transitions.
 
 `ExecutionGraph.estimated_duration_ns` uses `0` for indeterminate duration
 (Ignition leaves it `0`; Helios learns and refreshes costs as specified in

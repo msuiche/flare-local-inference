@@ -460,8 +460,14 @@ def main():
                 ("Lifecycle",
                  "       /\\ barrier = 0 \\/ Len(before.queue) = 0\n"
                  "          \\/ (prefill = 1 /\\ \\A i \\in 1..Len(before.queue) :\n"
-                 "                 before.queue[i].prefill = 1 /\\ before.queue[i].barrier = 0)",
+                 "                 before.queue[i].prefill = 1 /\\ before.queue[i].barrier = 0)\n"
+                 "          \\/ (prefill = 0 /\\ \\A i \\in 1..Len(before.queue) :\n"
+                 "                 before.queue[i].barrier = 0 /\\ selected \\cap before.queue[i].members = {})",
                  "       /\\ TRUE",
+                 "FeedbackIsExclusive"),
+                ("Lifecycle",
+                 "                 before.queue[i].barrier = 0 /\\ selected \\cap before.queue[i].members = {})",
+                 "                 before.queue[i].barrier = 0)",
                  "FeedbackIsExclusive"),
                 ("CopyEngineGate",
                  "PeerNeedsWait(st) ==\n    \\/ OffloadActive(st) > 0",
@@ -495,15 +501,17 @@ def main():
                  "       \\/ (graph \\in {1, 2} /\\ \\A i \\in 1..Len(before.queue) :\n"
                  "              before.queue[i].graph = 1 /\\ before.queue[i].barrier = 0)\n"
                  "       \\/ (graph = 3 /\\ \\A i \\in 1..Len(before.queue) :\n"
-                 "              before.queue[i].graph = 3 /\\ before.queue[i].barrier = 0)",
+                 "              before.queue[i].graph = 3 /\\ before.queue[i].barrier = 0)\n"
+                 "       \\/ (graph = 5 /\\ \\A i \\in 1..Len(before.queue) :\n"
+                 "              before.queue[i].graph \\in {0, 1} /\\ before.queue[i].barrier = 0)",
                  "    /\\ TRUE", "FeedbackIsExclusive"),
                 ("RankProtocol",
                  "       \\/ (graph = 3 /\\ \\A i \\in 1..Len(before.queue) :",
                  "       \\/ (graph \\in {3, 4} /\\ \\A i \\in 1..Len(before.queue) :",
                  "FeedbackIsExclusive"),
                 ("RankProtocol",
-                 "    /\\ graph \\in {2, 4} => barrier = 1",
-                 "    /\\ graph = 2 => barrier = 1",
+                 "    /\\ graph \\in {2, 4, 5} => barrier = 1",
+                 "    /\\ graph \\in {2, 5} => barrier = 1",
                  "FeedbackIsExclusive"),
                 ("RankDispatch", "!.failed = TRUE]", "!.failed = TRUE, !.released = TRUE]",
                  "FailureRetainsOwnership"),
@@ -815,13 +823,13 @@ def main():
                  "parallel commit must be dispatched to every peer before local CUDA submission"),
                 ("executor chains blocking prefill behind decode",
                  "    let can_chain = (kind.pipelines() && !blocks_following)\n"
-                 "        || (trailing_barrier_predecessor(kind).is_some() && pending_matches_predecessor);",
+                 "        || (allows_trailing_barrier_chain(kind) && pending_matches_predecessor);",
                  "    let can_chain = kind.pipelines()\n"
-                 "        || (trailing_barrier_predecessor(kind).is_some() && pending_matches_predecessor);",
+                 "        || (allows_trailing_barrier_chain(kind) && pending_matches_predecessor);",
                  "Decode must not chain a blocking Prefill or TerminalPrefill step"),
                 ("trailing barrier ignores predecessor kind",
-                 "        || (trailing_barrier_predecessor(kind).is_some() && pending_matches_predecessor);",
-                 "        || trailing_barrier_predecessor(kind).is_some();",
+                 "        || (allows_trailing_barrier_chain(kind) && pending_matches_predecessor);",
+                 "        || allows_trailing_barrier_chain(kind);",
                  "DiffusionDenoise must not chain a blocking Prefill step"),
                 ("output_bindings graph chains behind denoise",
                  "    let requires_empty_queue = requires_empty_queue || !descriptor.output_bindings.is_empty();",

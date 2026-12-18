@@ -20,14 +20,43 @@ pub(crate) trait PendingFrame {
     fn completions_mut(&mut self) -> &mut [Option<FrameCompletion>];
 }
 
-/// Returns the pending non-barrier graph kind that a trailing-barrier step of `kind`
-/// may chain behind without draining the execution queue first.
-pub(in crate::execution) fn trailing_barrier_predecessor(kind: GraphKind) -> Option<GraphKind> {
+/// Whether a trailing-barrier step of `kind` supports chaining behind a compatible
+/// non-blocking predecessor when `requires_empty_queue` is false.
+pub(in crate::execution) fn allows_trailing_barrier_chain(kind: GraphKind) -> bool {
+    matches!(
+        kind,
+        GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::DiffusionDenoise
+    ) || kind.chains_on_disjoint_slots()
+}
+
+/// Whether a trailing-barrier step of `kind` may chain behind a committed non-blocking
+/// frame of `pending_kind` without draining the execution queue first.
+pub(in crate::execution) fn trailing_barrier_accepts_predecessor(
+    kind: GraphKind,
+    pending_kind: GraphKind,
+) -> bool {
     match kind {
-        GraphKind::Prefill | GraphKind::TerminalPrefill => Some(GraphKind::Prefill),
-        GraphKind::DiffusionDenoise => Some(GraphKind::DiffusionDenoise),
-        _ => None,
+        GraphKind::Prefill | GraphKind::TerminalPrefill => pending_kind == GraphKind::Prefill,
+        GraphKind::DiffusionDenoise => pending_kind == GraphKind::DiffusionDenoise,
+        kind if kind.chains_on_disjoint_slots() => {
+            matches!(
+                pending_kind,
+                GraphKind::Decode | GraphKind::Speculative | GraphKind::Prefill
+            )
+        }
+        _ => false,
     }
+}
+
+/// Whether every pending frame is a compatible non-blocking predecessor for `kind`.
+pub(in crate::execution) fn pending_matches_predecessor(
+    kind: GraphKind,
+    pending: impl IntoIterator<Item = (bool, GraphKind)>,
+) -> bool {
+    allows_trailing_barrier_chain(kind)
+        && pending.into_iter().all(|(blocks_following, pending_kind)| {
+            !blocks_following && trailing_barrier_accepts_predecessor(kind, pending_kind)
+        })
 }
 
 /// Whether submitting a graph of `kind` requires an empty execution queue ahead of it.
@@ -35,10 +64,11 @@ pub(in crate::execution) fn trailing_barrier_predecessor(kind: GraphKind) -> Opt
 /// Ordinary pipelining steps (`kind.pipelines() && !blocks_following`) overlap freely
 /// behind any committed non-blocking step. Trailing barriers (`blocks_following`)
 /// on `Prefill` or `TerminalPrefill` may chain only behind non-barrier `Prefill` work,
-/// and trailing barriers on `DiffusionDenoise` may chain only behind non-barrier
-/// `DiffusionDenoise` work; all other blocking steps (including `DiffusionEncode`,
-/// `DiffusionDecode`, and `Decode` or `Speculative` with `blocks_following`) require
-/// an empty queue.
+/// trailing barriers on `DiffusionDenoise` may chain only behind non-barrier
+/// `DiffusionDenoise` work, and disjoint-slot state-lifecycle micro-graphs (`Init`,
+/// `Restore`, `Resume`, `Snapshot`) may chain behind non-barrier text pipelining work
+/// (`Decode`, `Speculative`, `Prefill`) when the scheduler clears `requires_empty_queue`;
+/// all other blocking steps require an empty queue.
 pub(in crate::execution) fn step_requires_empty_queue(
     kind: GraphKind,
     requires_empty_queue: bool,
@@ -46,7 +76,7 @@ pub(in crate::execution) fn step_requires_empty_queue(
     pending_matches_predecessor: bool,
 ) -> bool {
     let can_chain = (kind.pipelines() && !blocks_following)
-        || (trailing_barrier_predecessor(kind).is_some() && pending_matches_predecessor);
+        || (allows_trailing_barrier_chain(kind) && pending_matches_predecessor);
     requires_empty_queue || !can_chain
 }
 
@@ -102,12 +132,12 @@ pub(crate) fn can_submit_pending_step<P: PendingFrame>(
     };
     let (requires_empty_queue, blocks_following) =
         effective_step_barriers(descriptor, requires_empty_queue, blocks_following);
-    let pending_matches_predecessor =
-        trailing_barrier_predecessor(descriptor.kind).is_some_and(|pred| {
-            pending.iter().all(|frame| {
-                !frame.blocks_following() && manifest.graphs[frame.graph()].kind == pred
-            })
-        });
+    let pending_matches_predecessor = pending_matches_predecessor(
+        descriptor.kind,
+        pending
+            .iter()
+            .map(|frame| (frame.blocks_following(), manifest.graphs[frame.graph()].kind)),
+    );
     let must_be_empty = step_requires_empty_queue(
         descriptor.kind,
         requires_empty_queue,

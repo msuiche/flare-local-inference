@@ -40,10 +40,14 @@ fn manifest() -> ExecutionManifest {
         shape: vec![denoise_readback.batch_capacity, 16],
         strides: vec![16, 1],
     });
+    let mut init = manifest.graphs[0].clone();
+    init.name = "init".into();
+    init.kind = GraphKind::Init;
     manifest.graphs.push(prefill);
     manifest.graphs.push(terminal);
     manifest.graphs.push(denoise);
     manifest.graphs.push(denoise_readback);
+    manifest.graphs.push(init);
     manifest
 }
 
@@ -243,7 +247,7 @@ fn rank_coordinator_matches_model_edges() {
                 _ => {}
             }
         }
-        for graph in 0..5 {
+        for graph in 0..6 {
             for (requires_empty_queue, blocks_following) in
                 [(false, false), (false, true), (true, true)]
             {
@@ -1090,4 +1094,54 @@ fn rank_outputs_agree_for_nvenc_video_only_video_audio_and_video_before_all_rank
         agree_outputs(&root_va, &peer_wrong_audio, &video_before_all_rank),
         "output readback \"audio_pcm\" differs between rank zero and the peer",
     );
+}
+
+#[test]
+fn state_lifecycle_micrographs_chain_behind_nonblocking_text_only_when_empty_queue_cleared() {
+    let mut manifest = manifest();
+    for kind in [
+        GraphKind::Init,
+        GraphKind::Restore,
+        GraphKind::Resume,
+        GraphKind::Snapshot,
+    ] {
+        manifest.graphs[5].kind = kind;
+        for pred_kind in [GraphKind::Decode, GraphKind::Speculative, GraphKind::Prefill] {
+            manifest.graphs[0].kind = pred_kind;
+            let mut pending = VecDeque::new();
+            let mut f = frame(1, 0, false);
+            f.committed = true;
+            pending.push_back(f);
+            assert!(
+                can_submit_pending_step(&pending, 5, false, true, &manifest),
+                "{kind:?} must chain behind non-blocking {pred_kind:?} when requires_empty_queue=false"
+            );
+            assert!(
+                !can_submit_pending_step(&pending, 5, true, true, &manifest),
+                "{kind:?} must require empty queue when requires_empty_queue=true"
+            );
+            pending[0].blocks_following = true;
+            assert!(
+                !can_submit_pending_step(&pending, 5, false, true, &manifest),
+                "{kind:?} must not chain behind a blocking predecessor"
+            );
+        }
+        // DiffusionDenoise (graph 3) must not chain text state-lifecycle micro-graphs.
+        let mut pending = VecDeque::new();
+        let mut diff = frame(1, 3, false);
+        diff.committed = true;
+        pending.push_back(diff);
+        assert!(!can_submit_pending_step(&pending, 5, false, true, &manifest));
+
+        // Legacy single-flag submit still requires an empty queue for state-lifecycle graphs.
+        assert_eq!(single_flag_step_barriers(&manifest, 5, false), (true, false));
+
+        // Once committed, a state-lifecycle frame blocks any subsequent frame until completion.
+        let mut lifecycle_pending = VecDeque::new();
+        let mut lf = frame(2, 5, true);
+        lf.committed = true;
+        lifecycle_pending.push_back(lf);
+        manifest.graphs[0].kind = GraphKind::Decode;
+        assert!(!can_submit_pending_step(&lifecycle_pending, 0, false, false, &manifest));
+    }
 }
