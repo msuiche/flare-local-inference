@@ -560,6 +560,16 @@ pub fn kernel_cluster_size_from_bytes(bytes: &[u8]) -> Result<u32> {
         .ok_or_else(|| invalid("kernel cluster dimension overflows u32"))
 }
 
+/// Validate the eight annotation bytes of a dependency edge.
+///
+/// Shared by export (`check_edge_annotation`) and load (`Dependencies::add`) so
+/// both accept the same six byte patterns already accepted by `Dependencies::add`:
+/// source port `0..=2`, destination port `0`, dependency type `0..=1`, and five
+/// reserved zero bytes (`[0; 5]`). All other byte combinations are rejected.
+pub fn is_valid_edge_annotation(data: &[u8; 8]) -> bool {
+    data[0] <= 2 && data[1] == 0 && data[2] <= 1 && data[3..].iter().all(|byte| *byte == 0)
+}
+
 pub(super) struct Dependencies {
     seen: HashSet<(usize, usize)>,
     indegree: Vec<usize>,
@@ -576,10 +586,7 @@ impl Dependencies {
     pub fn add(&mut self, edge: &Edge) -> Result<()> {
         if edge.source >= self.indegree.len()
             || edge.destination >= self.indegree.len()
-            || edge.data[0] > 2
-            || edge.data[1] != 0
-            || edge.data[2] > 1
-            || edge.data[3..].iter().any(|v| *v != 0)
+            || !is_valid_edge_annotation(&edge.data)
             || !self.seen.insert((edge.source, edge.destination))
         {
             return Err(invalid("invalid graph dependency"));
@@ -1177,6 +1184,22 @@ mod tests {
         dependencies.add(&edge(0, 1)).unwrap();
         assert!(dependencies.add(&edge(0, 1)).is_err());
         assert!(dependencies.add(&edge(0, 2)).is_err());
+    }
+
+    #[test]
+    fn edge_annotation_predicate_accepts_only_captured_patterns() {
+        for annotation in [[0; 8], [1, 0, 1, 0, 0, 0, 0, 0], [2, 0, 0, 0, 0, 0, 0, 0]] {
+            assert!(is_valid_edge_annotation(&annotation), "{annotation:?}");
+        }
+        for annotation in [
+            [3, 0, 0, 0, 0, 0, 0, 0],
+            [0, 1, 0, 0, 0, 0, 0, 0],
+            [0, 0, 2, 0, 0, 0, 0, 0],
+            [0, 0, 0, 1, 0, 0, 0, 0],
+            [1, 0, 1, 0, 0, 0, 0, 1],
+        ] {
+            assert!(!is_valid_edge_annotation(&annotation), "{annotation:?}");
+        }
     }
 
     #[test]

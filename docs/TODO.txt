@@ -371,3 +371,8 @@
     prefix-cache hits ending inside an atomic image envelope remain unverified.
     Close when the remaining hardware targets, model variants, and partial-span
     prefix-cache behavior are qualified or explicitly rejected.
+[ ] Measure same-stream programmatic dependent launch on an exported Inkling 2
+    core: export with `triton.enable_pdl`, confirm the decode graphs carry
+    programmatic edge annotations, compare token ids against the same model
+    exported without the option, and record the nsys same-stream overlap. Close
+    when the overlap is above the run-to-run noise and the token ids match.

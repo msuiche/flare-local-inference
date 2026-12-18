@@ -15,8 +15,9 @@ fn native_core_preserves_programmatic_overlap() {
     let owner =
         unsafe { NativeResources::load(test_support::authorize(root.join("core")), 0).unwrap() };
     let worker = unsafe { ReplayWorker::new(owner.graph_bundle(), 1).unwrap() };
+    let state_bytes = owner.allocation("state").unwrap().nbytes;
     for _ in 0..3 {
-        owner.upload("state", &[0; 64]).unwrap();
+        owner.upload("state", &vec![0; state_bytes]).unwrap();
         worker.submit(0, 2).unwrap();
         let completed = worker.poll(Duration::from_secs(10)).unwrap().unwrap();
         assert!(completed.error.is_none(), "{:?}", completed.error);

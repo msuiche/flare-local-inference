@@ -35,8 +35,8 @@ pub use format::{
     CU_STREAM_MEM_OP_FLUSH_REMOTE_WRITES, CU_STREAM_MEM_OP_WAIT_VALUE_32,
     CU_STREAM_MEM_OP_WAIT_VALUE_64, CU_STREAM_MEM_OP_WRITE_VALUE_32,
     CU_STREAM_MEM_OP_WRITE_VALUE_64, CU_STREAM_WAIT_VALUE_FLUSH, ValidatedBatchMemOp,
-    kernel_cluster_size_from_bytes, validate_batch_mem_op_alignment, validate_batch_mem_op_entry,
-    validate_batch_mem_op_header,
+    is_valid_edge_annotation, kernel_cluster_size_from_bytes, validate_batch_mem_op_alignment,
+    validate_batch_mem_op_entry, validate_batch_mem_op_header,
 };
 pub mod host;
 mod limits;
@@ -511,6 +511,39 @@ unsafe fn device_sm_count(driver: &Driver, device: i32) -> Result<u32> {
         .ok()
         .filter(|&sms| sms > 0)
         .ok_or_else(|| invalid("device reported non-positive SM count"))
+}
+
+fn validate_retained_dependencies(
+    graph_name: &str,
+    mut declared: Vec<(usize, usize, [u8; 8])>,
+    sources: &[Handle],
+    destinations: &[Handle],
+    data: &[[u8; 8]],
+) -> Result<()> {
+    if sources.len() != declared.len()
+        || destinations.len() != declared.len()
+        || data.len() != declared.len()
+    {
+        return Err(invalid(format!(
+            "graph {graph_name}: driver retains {} dependencies, core declares {}",
+            sources.len(),
+            declared.len()
+        )));
+    }
+    let mut observed: Vec<(usize, usize, [u8; 8])> = sources
+        .iter()
+        .zip(destinations.iter())
+        .zip(data.iter())
+        .map(|((&s, &d), &a)| (s as usize, d as usize, a))
+        .collect();
+    declared.sort_unstable();
+    observed.sort_unstable();
+    if declared != observed {
+        return Err(invalid(format!(
+            "graph {graph_name}: driver retained dependency annotations do not match declared edges"
+        )));
+    }
+    Ok(())
 }
 
 fn validate_graph_sm_bounds(
@@ -2609,6 +2642,10 @@ impl NativeResources {
                     data.clear();
                     Ok(())
                 };
+                // Do not size this from the unvalidated declared edge count: a
+                // corrupt count would turn a structured "truncated graph
+                // record" error into a capacity-overflow panic or an OOM abort.
+                let mut declared = Vec::new();
                 for begin in (0..graph.edge_count).step_by(4096) {
                     let mut sources = Vec::new();
                     let mut destinations = Vec::new();
@@ -2616,6 +2653,11 @@ impl NativeResources {
                     for _ in begin..(begin + 4096).min(graph.edge_count) {
                         let edge = protobuf::edge(records.read()?)?;
                         dependencies.add(&edge)?;
+                        declared.push((
+                            nodes[edge.source] as usize,
+                            nodes[edge.destination] as usize,
+                            edge.data,
+                        ));
                         if data.last().is_some_and(|previous| previous != &edge.data) {
                             // A mixed batch can apply its first annotation to every
                             // edge. Flush at each change so programmatic ports and
@@ -2643,6 +2685,56 @@ impl NativeResources {
                         )));
                     }
                 }
+                // PDL is an edge annotation, not a node attribute, so a dropped
+                // or overwritten annotation removes the programmatic overlap
+                // without failing any later call. Read the built graph back and
+                // require the full dependency multiset and 8-byte annotations to match.
+                let mut retained = 0usize;
+                driver.check(
+                    "cuGraphGetEdges_v2",
+                    (driver.graph_get_edges)(
+                        handle,
+                        null_mut(),
+                        null_mut(),
+                        null_mut(),
+                        &mut retained,
+                    ),
+                )?;
+                if retained != graph.edge_count {
+                    return Err(invalid(format!(
+                        "graph {}: driver retains {retained} dependencies, core declares {}",
+                        graph.name, graph.edge_count
+                    )));
+                }
+                let mut sources = vec![null_mut(); retained];
+                let mut destinations = sources.clone();
+                let mut data = vec![[0u8; 8]; retained];
+                if retained > 0 {
+                    driver.check(
+                        "cuGraphGetEdges_v2",
+                        (driver.graph_get_edges)(
+                            handle,
+                            sources.as_mut_ptr(),
+                            destinations.as_mut_ptr(),
+                            data.as_mut_ptr(),
+                            &mut retained,
+                        ),
+                    )?;
+                }
+                if retained > sources.len() {
+                    return Err(invalid(format!(
+                        "graph {}: driver retained {retained} dependencies but only {} were read back",
+                        graph.name,
+                        sources.len()
+                    )));
+                }
+                validate_retained_dependencies(
+                    &graph.name,
+                    declared,
+                    &sources[..retained],
+                    &destinations[..retained],
+                    &data[..retained],
+                )?;
                 let mut executable = null_mut();
                 phase.check_cancelled()?;
                 let instantiate_status =
@@ -9296,5 +9388,93 @@ mod persisting_l2_limit_tests {
                 libc::munmap(addr as Handle, bytes);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod retained_dependency_tests {
+    use super::*;
+
+    #[test]
+    fn validate_retained_dependencies_accepts_reordered_matches() {
+        let a = 0x100usize as Handle;
+        let b = 0x200usize as Handle;
+        let c = 0x300usize as Handle;
+        let pdl = [1, 0, 1, 0, 0, 0, 0, 0];
+        let port2 = [2, 0, 0, 0, 0, 0, 0, 0];
+        let declared = vec![(a as usize, b as usize, pdl), (b as usize, c as usize, port2)];
+        assert!(
+            validate_retained_dependencies("g", declared, &[b, a], &[c, b], &[port2, pdl]).is_ok()
+        );
+    }
+
+    #[test]
+    fn validate_retained_dependencies_rejects_dropped_type() {
+        let a = 0x100usize as Handle;
+        let b = 0x200usize as Handle;
+        let pdl = [1, 0, 1, 0, 0, 0, 0, 0];
+        let dropped = [1, 0, 0, 0, 0, 0, 0, 0];
+        let declared = vec![(a as usize, b as usize, pdl)];
+        assert!(validate_retained_dependencies("g", declared, &[a], &[b], &[dropped]).is_err());
+    }
+
+    #[test]
+    fn validate_retained_dependencies_rejects_dropped_port2() {
+        let a = 0x100usize as Handle;
+        let b = 0x200usize as Handle;
+        let port2 = [2, 0, 0, 0, 0, 0, 0, 0];
+        let plain = [0; 8];
+        let declared = vec![(a as usize, b as usize, port2)];
+        assert!(validate_retained_dependencies("g", declared, &[a], &[b], &[plain]).is_err());
+    }
+
+    #[test]
+    fn validate_retained_dependencies_rejects_swapped_annotations() {
+        let a = 0x100usize as Handle;
+        let b = 0x200usize as Handle;
+        let c = 0x300usize as Handle;
+        let pdl = [1, 0, 1, 0, 0, 0, 0, 0];
+        let plain = [0; 8];
+        let declared = vec![(a as usize, b as usize, pdl), (b as usize, c as usize, plain)];
+        assert!(
+            validate_retained_dependencies("g", declared, &[a, b], &[b, c], &[plain, pdl]).is_err()
+        );
+    }
+
+    #[test]
+    fn validate_retained_dependencies_rejects_count_mismatch() {
+        let a = 0x100usize as Handle;
+        let b = 0x200usize as Handle;
+        let declared = vec![(a as usize, b as usize, [0; 8])];
+        assert!(validate_retained_dependencies("g", declared, &[], &[], &[]).is_err());
+    }
+
+    #[test]
+    fn validate_retained_dependencies_rejects_independent_length_mismatches() {
+        let a = 0x100usize as Handle;
+        let b = 0x200usize as Handle;
+        let declared = vec![(a as usize, b as usize, [0; 8])];
+        // An extra source entry: the paired annotations still form the declared
+        // multiset, so only the explicit length guard can reject it.
+        assert!(
+            validate_retained_dependencies("g", declared.clone(), &[a, b], &[b], &[[0; 8]])
+                .is_err()
+        );
+        // An extra destination entry leaves the same declared multiset.
+        assert!(
+            validate_retained_dependencies("g", declared.clone(), &[a], &[b, a], &[[0; 8]])
+                .is_err()
+        );
+        // An extra annotation entry likewise changes only the slice length.
+        assert!(
+            validate_retained_dependencies("g", declared.clone(), &[a], &[b], &[[0; 8], [0; 8]])
+                .is_err()
+        );
+        // A short source slice with fully populated peers is rejected too.
+        let declared = vec![(a as usize, b as usize, [0; 8]), (b as usize, a as usize, [0; 8])];
+        assert!(
+            validate_retained_dependencies("g", declared, &[a], &[b, a], &[[0; 8], [0; 8]])
+                .is_err()
+        );
     }
 }

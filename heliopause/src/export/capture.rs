@@ -18,7 +18,8 @@ use helios_core::runtime_core::{
     CU_STREAM_MEM_OP_WAIT_VALUE_32, CU_STREAM_MEM_OP_WAIT_VALUE_64,
     CU_STREAM_MEM_OP_WRITE_VALUE_32, CU_STREAM_MEM_OP_WRITE_VALUE_64, ValidatedBatchMemOp,
     driver::{BatchMemOpNodeParams, BatchMemOpParam},
-    validate_batch_mem_op_alignment, validate_batch_mem_op_entry, validate_batch_mem_op_header,
+    is_valid_edge_annotation, validate_batch_mem_op_alignment, validate_batch_mem_op_entry,
+    validate_batch_mem_op_header,
 };
 use libloading::Library;
 use prost::Message;
@@ -1138,6 +1139,24 @@ fn encode_kernel(
     })
 }
 
+/// Reject an edge annotation that the replay side would refuse.
+///
+/// The accepted byte patterns come from `is_valid_edge_annotation`, the same
+/// predicate `Dependencies::add` applies while loading a core, so export and
+/// load cannot disagree about what a valid annotation is. The driver silently
+/// accepts a malformed annotation when the dependencies are added in a mixed
+/// batch, so the capture checks it here, where the graph name is still known.
+fn check_edge_annotation(graph: &str, edge: &wire::Edge) -> ExportResult<()> {
+    let annotation: Option<[u8; 8]> = edge.data.as_slice().try_into().ok();
+    if !annotation.is_some_and(|data| is_valid_edge_annotation(&data)) {
+        return Err(invalid(format!(
+            "graph {graph}: edge {} -> {} has annotation {:?}",
+            edge.source, edge.destination, edge.data
+        )));
+    }
+    Ok(())
+}
+
 fn capture_graph(
     cuda: &Cuda,
     name: &str,
@@ -1247,6 +1266,9 @@ fn capture_graph(
             "graph {name}: cooperative_grid_policy handle {:#x} matched no cooperative kernel node",
             unmatched[0]
         )));
+    }
+    for edge in &recorded.edges {
+        check_edge_annotation(name, edge)?;
     }
     Ok((nodes, recorded.edges.clone(), recorded.flags))
 }
@@ -5724,7 +5746,7 @@ mod tests {
             edges: vec![wire::Edge {
                 source: 0,
                 destination: 1,
-                data: vec![1, 2, 3, 4, 5, 6, 7, 8],
+                data: vec![1, 0, 1, 0, 0, 0, 0, 0],
             }],
         };
         let kernels = vec![Kernel {
@@ -5772,6 +5794,8 @@ mod tests {
         .unwrap();
         assert_eq!(flags, 9);
         assert_eq!(edges, graph.edges);
+        // The programmatic annotation reaches the core unchanged.
+        assert_eq!(edges[0].data, [1, 0, 1, 0, 0, 0, 0, 0]);
         let Some(wire::node::Operation::Kernel(kernel)) = &nodes[0].operation else {
             panic!()
         };
@@ -5827,6 +5851,57 @@ mod tests {
             panic!()
         };
         assert_eq!(event.event, "ready");
+    }
+
+    #[test]
+    fn malformed_edge_annotations_are_rejected_at_capture() {
+        let annotations = [
+            vec![0, 0, 0],
+            vec![3, 0, 0, 0, 0, 0, 0, 0],
+            vec![0, 1, 0, 0, 0, 0, 0, 0],
+            vec![0, 0, 2, 0, 0, 0, 0, 0],
+            vec![0, 0, 0, 1, 0, 0, 0, 0],
+        ];
+        for annotation in annotations {
+            let (mut graph, kernels, layouts) = recorded_kernel_graph();
+            graph.edges[0].data = annotation.clone();
+            let error = capture_graph(
+                &metadata_cuda(),
+                "serving",
+                &graph,
+                &[allocation("buffer", 0x1000, 0x100)],
+                &kernels,
+                &layouts,
+                &HashMap::from([(0x1234, 0)]),
+                &BTreeMap::from([("ready".into(), 0x5555)]),
+                &HashMap::new(),
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("annotation"),
+                "{annotation:?} reported {error}"
+            );
+        }
+        // Every allowed source port stays valid: none, programmatic, and
+        // launch-order. Only the programmatic port carries the programmatic
+        // dependency type; a launch-order edge keeps type zero.
+        for annotation in [[0; 8], [1, 0, 1, 0, 0, 0, 0, 0], [2, 0, 0, 0, 0, 0, 0, 0]] {
+            let (mut graph, kernels, layouts) = recorded_kernel_graph();
+            graph.edges[0].data = annotation.to_vec();
+            let (_, edges, _) = capture_graph(
+                &metadata_cuda(),
+                "serving",
+                &graph,
+                &[allocation("buffer", 0x1000, 0x100)],
+                &kernels,
+                &layouts,
+                &HashMap::from([(0x1234, 0)]),
+                &BTreeMap::from([("ready".into(), 0x5555)]),
+                &HashMap::new(),
+            )
+            .unwrap();
+            assert_eq!(edges[0].data, annotation);
+        }
     }
 
     #[test]

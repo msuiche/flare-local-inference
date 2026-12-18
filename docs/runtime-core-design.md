@@ -142,7 +142,11 @@ under `--lossless-kv-compression gpu`).
 Graph bodies, cubins, globals, packed tensors, and frontend assets occupy
 separate indexed payload spans. Each decoded graph body holds its declared
 `Node` count followed by `Edge` count as little-endian `u32` lengths plus
-Protobuf records (1 MiB record limit). Graph bodies are independent so
+Protobuf records (1 MiB record limit). An edge's data is the captured
+`CUgraphEdgeData`; a programmatic dependent launch appears there as the
+programmatic source port with the programmatic dependency type, because
+`CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION` is a launch attribute
+and not a kernel node attribute. Graph bodies are independent so
 unselected graphs need not be read. Rust uses `prost-build`; Ignition uses
 checked-in `protoc` Python bindings.
 
@@ -379,8 +383,9 @@ sibling Green-Context loop is defensive future-proofing because every current
 production progressive pass runs with `primary_context == false` and
 `green_partition == None`); load modules and
 resolve functions (verifying parameter sizes); set function attributes; build
-graph nodes, attributes, and edges; instantiate and upload graphs; and rebase
-and validate the execution manifest.
+graph nodes, attributes, and edges; read the built dependency set back and
+compare it with the declared edges and their programmatic annotations;
+instantiate and upload graphs; and rebase and validate the execution manifest.
 
 Undefined CUDA `vprintf` symbols are a compatibility exception to external-call
 rejection and static call-tree accumulation. The analyzer retains caller stack

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Preserve Triton's cooperative launch ABI and atomic cubin reloads in static Inductor launchers."""
+"""Preserve Triton's launch-attribute ABI and atomic cubin reloads in static Inductor launchers."""
 
 from contextlib import contextmanager
 from functools import cached_property
@@ -164,7 +164,7 @@ def _record_cooperative_capture(self, function, grid_x, grid_y, grid_z) -> None:
         record_min_compute_sms(required_sms)
 
 
-def _cooperative_launcher(self):
+def _attributes_launcher(self):
     from triton.backends.driver import expand_signature
     from triton.backends.nvidia.driver import (
         annotate_arguments,
@@ -183,24 +183,27 @@ def _cooperative_launcher(self):
     )
 
 
-def _run_cooperative(self, function, grid_x, grid_y, grid_z, stream, args):
+def _run_launch_attributes(self, function, grid_x, grid_y, grid_z, stream, args, cooperative, pdl):
     if len(args) != len(self.runtime_signature):
         raise AssertionError(f"Expected {len(self.runtime_signature)} args, got {len(args)}")
-    launch, annotations, signature = self._cooperative_launcher
-    # Triton's launcher appends both null scratch arguments.
+    launch, annotations, signature = self._attributes_launcher
+    # Triton's launcher appends both null scratch arguments. Positions six and
+    # seven of its ABI carry the cooperative and programmatic-stream-serialization
+    # launch attributes that the static C launcher cannot express.
     launch(
-        grid_x, grid_y, grid_z, stream, function, True, False,
+        grid_x, grid_y, grid_z, stream, function, cooperative, pdl,
         (self.num_warps, 1, self.shared), None, None, None, None, None,
         annotations, signature, args,
     )
-    _record_cooperative_capture(self, function, grid_x, grid_y, grid_z)
+    if cooperative:
+        _record_cooperative_capture(self, function, grid_x, grid_y, grid_z)
 
 
 def _cuda_getstate(self):
     from torch._inductor.runtime.static_triton_launcher import StaticallyLaunchedTritonKernel
 
     state = StaticallyLaunchedTritonKernel.__getstate__(self)
-    state.pop("_cooperative_launcher", None)
+    state.pop("_attributes_launcher", None)
     return state
 
 
@@ -220,6 +223,7 @@ def replacements():
             '    self._has_tensordesc = False\n',
             '    self.tensordesc_meta = getattr(kernel.metadata, "tensordesc_meta", None)\n'
             '    self.launch_cooperative_grid = getattr(kernel.metadata, "launch_cooperative_grid", False)\n'
+            '    self.launch_pdl = getattr(kernel.metadata, "launch_pdl", False)\n'
             '    self._has_tensordesc = False\n',
         ),
     ), allow_applied=True)
@@ -242,8 +246,11 @@ def replacements():
             '    if self._has_tensordesc:\n',
             '    # Get rid of constants before passing to cubin launcher\n'
             '\n'
-            '    if getattr(self, "launch_cooperative_grid", False):\n'
-            '        self._run_cooperative(function, grid_x, grid_y, grid_z, stream, args)\n'
+            '    cooperative = getattr(self, "launch_cooperative_grid", False)\n'
+            '    pdl = getattr(self, "launch_pdl", False)\n'
+            '    if cooperative or pdl:\n'
+            '        self._run_launch_attributes(function, grid_x, grid_y, grid_z, stream, args,\n'
+            '                                    cooperative, pdl)\n'
             '        return\n'
             '\n'
             '    if self._has_tensordesc:\n',
@@ -254,8 +261,10 @@ def replacements():
             '        kernel = runner.__self__\n'
             '        # compile-on-one-rank kernels keep their loaded handles per device, so\n',
             '        kernel = runner.__self__\n'
-            '        # The fast launch ABI cannot retain cooperative launch attributes.\n'
-            '        if getattr(kernel, "launch_cooperative_grid", False):\n'
+            '        # The fast launch ABI cannot retain cooperative or PDL launch attributes.\n'
+            '        if getattr(kernel, "launch_cooperative_grid", False) or getattr(\n'
+            '            kernel, "launch_pdl", False\n'
+            '        ):\n'
             '            return None\n'
             '        # compile-on-one-rank kernels keep their loaded handles per device, so\n',
         ),
@@ -269,15 +278,11 @@ def replacements():
             '            raise CannotStaticallyLaunchKernel(\n'
             '                "static launch does not support launch attributes"\n'
             '            )\n',
-            '        if getattr(kernel.metadata, "launch_pdl", False):\n'
-            '            raise CannotStaticallyLaunchKernel(\n'
-            '                "static launch does not support launch_pdl"\n'
-            '            )\n'
-            '        if getattr(kernel.metadata, "launch_cooperative_grid", False) and (\n'
+            '        if (getattr(kernel.metadata, "launch_cooperative_grid", False) or getattr(kernel.metadata, "launch_pdl", False)) and (\n'
             '            triton_meta.get("device_type") != "cuda" or torch.version.hip\n'
             '        ):\n'
             '            raise CannotStaticallyLaunchKernel(\n'
-            '                "static cooperative launch requires CUDA"\n'
+            '                "static launch attributes require CUDA"\n'
             '            )\n',
         ),
         (
@@ -319,8 +324,8 @@ def replacements():
         (StaticallyLaunchedTritonKernel, 'run', run),
         (StaticallyLaunchedTritonKernel, 'reload_cubin_from_raw', reload_from_raw),
         (StaticallyLaunchedTritonKernel, '_agnostic_cubin_path', agnostic_cubin_path),
-        (StaticallyLaunchedCudaKernel, '_cooperative_launcher', cached_property(_cooperative_launcher)),
-        (StaticallyLaunchedCudaKernel, '_run_cooperative', _run_cooperative),
+        (StaticallyLaunchedCudaKernel, '_attributes_launcher', cached_property(_attributes_launcher)),
+        (StaticallyLaunchedCudaKernel, '_run_launch_attributes', _run_launch_attributes),
         (StaticallyLaunchedCudaKernel, '__getstate__', _cuda_getstate),
         (CachingAutotuner, '_build_fast_launcher', fast_launcher),
         (StaticTritonCompileResult, 'can_statically_launch', staticmethod(can_launch)),
