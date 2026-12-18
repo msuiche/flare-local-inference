@@ -101,6 +101,7 @@ class CoreStorage:
         self._cublas_workspace_pool = None
         self._retained_pool = None
         self._retained_storage_depth = 0
+        self._trial_graph_pools = set()
         window = (self.DEVICE_BASE, self.RESERVATION_BYTES)
         self.DEVICE_BASE += rank * self.RESERVATION_BYTES
         self.cuda = _Cuda()
@@ -439,6 +440,20 @@ class CoreStorage:
         """Own zero-initialized scratch whose physical backing can be released during compilation."""
         pool = ScratchPool(self)
         self._preparation_pools.add(pool.pool.id)
+        return pool
+
+    def trial_graph_pool(self):
+        """Own a core-backed graph pool for trial captures that are never exported.
+
+        The caller keeps the only reference; once its graphs are reset and the reference is dropped,
+        ``torch.cuda.empty_cache`` returns its segments. It is registered as a preparation pool and
+        tracked in ``_trial_graph_pools`` so live trial captures block premature cuBLAS workspace clears.
+        """
+        import torch
+
+        pool = torch.cuda.MemPool(self._allocator.allocator())
+        self._preparation_pools.add(pool.id)
+        self._trial_graph_pools.add(tuple(pool.id))
         return pool
 
     def warmup_pool(self):

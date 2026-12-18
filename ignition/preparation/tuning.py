@@ -139,7 +139,14 @@ class RecordedPreparationSession(PreparationSession):
         self._workload_schema = workload_schema
         self._search_limits = dict(search_limits or {})
         self._extra_auxiliary_streams = []
+        self._skip_arena_aux_cublas_seed = False
         self.tuning_report = None
+
+    def set_skip_arena_aux_cublas_seed(self, skip: bool = True) -> None:
+        """Control whether ``_scratch_arena._auxiliary_stream`` is seeded with a cuBLAS workspace."""
+        if not isinstance(skip, bool):
+            raise TypeError(f"skip must be a bool, got {type(skip).__name__}")
+        self._skip_arena_aux_cublas_seed = skip
 
     def add_auxiliary_streams(self, streams) -> None:
         """Register auxiliary CUDA streams whose cuBLAS workspaces stay outside transient pools."""

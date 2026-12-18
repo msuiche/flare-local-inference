@@ -1682,6 +1682,79 @@ fn storage_ranges(ranges: &[(u64, u64)]) -> ExportResult<Vec<(u64, u64)>> {
     Ok(merge_ranges(intervals))
 }
 
+fn allocation_boundaries(
+    declared: &[Allocation],
+    prepared: &[Allocation],
+    external: &[(u64, u64)],
+) -> Vec<u64> {
+    let mut boundaries: Vec<u64> = declared
+        .iter()
+        .chain(prepared.iter())
+        .flat_map(|a| [a.address, a.address.saturating_add(a.nbytes)])
+        .chain(
+            external
+                .iter()
+                .flat_map(|&(address, nbytes)| [address, address.saturating_add(nbytes)]),
+        )
+        .collect();
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    boundaries
+}
+
+/// Split merged `[start, end)` ranges at explicit allocation boundaries so a single
+/// `cuMemsetD8_v2` never spans two adjacent CUDA allocations (for example, consecutive
+/// `cuMemHostRegister_v2` mapped-host regions or adjacent external device allocations,
+/// where CUDA rejects cross-allocation memsets with `CUDA_ERROR_INVALID_VALUE`).
+fn split_ranges_at_boundaries(ranges: &[(u64, u64)], boundaries: &[u64]) -> Vec<(u64, u64)> {
+    if boundaries.is_empty() {
+        return ranges.to_vec();
+    }
+    let mut split = Vec::with_capacity(ranges.len());
+    for &(start, end) in ranges {
+        let mut cursor = start;
+        let idx = boundaries.partition_point(|&b| b <= cursor);
+        for &boundary in &boundaries[idx..] {
+            if boundary >= end {
+                break;
+            }
+            split.push((cursor, boundary));
+            cursor = boundary;
+        }
+        if cursor < end {
+            split.push((cursor, end));
+        }
+    }
+    split
+}
+
+/// Clear disposable `clear_ranges` via `cuMemsetD8_v2` after merging contiguous spans and
+/// splitting them at every allocation boundary so no single memset crosses adjacent CUDA
+/// allocations. Returns the total cleared byte count.
+fn clear_disposable_ranges(
+    cuda: &Cuda,
+    declared: &[Allocation],
+    prepared: &[Allocation],
+    external: &[(u64, u64)],
+    clear_ranges: &[(u64, u64)],
+) -> ExportResult<u64> {
+    let zero = storage_ranges(clear_ranges)?;
+    let boundaries = allocation_boundaries(declared, prepared, external);
+    let memset_ranges = split_ranges_at_boundaries(&zero, &boundaries);
+    for &(start, end) in &memset_ranges {
+        cu!(
+            cuda,
+            "cuMemsetD8_v2",
+            (u64, u8, usize),
+            start,
+            0,
+            (end - start) as usize
+        )?;
+    }
+    cuda.synchronize()?;
+    Ok(zero.iter().map(|&(start, end)| end - start).sum())
+}
+
 fn strided_initializer_destination_ranges(
     strided_initializers: &[super::StridedInitializerInput],
 ) -> ExportResult<Vec<(u64, u64)>> {
@@ -3753,22 +3826,14 @@ pub(crate) fn capture_rank(
                 .any(|&(start, end)| start <= address && address < end)
         })
         .collect();
-    let zero = storage_ranges(&clear_ranges)?;
-    for &(start, end) in &zero {
-        cu!(
-            &cuda,
-            "cuMemsetD8_v2",
-            (u64, u8, usize),
-            start,
-            0,
-            (end - start) as usize
-        )?;
-    }
-    cuda.synchronize()?;
-    clear_phase.finish(format!(
-        "{} bytes",
-        zero.iter().map(|&(start, end)| end - start).sum::<u64>()
-    ));
+    let cleared_bytes = clear_disposable_ranges(
+        &cuda,
+        &request.allocations,
+        &allocations,
+        &external,
+        &clear_ranges,
+    )?;
+    clear_phase.finish(format!("{cleared_bytes} bytes"));
 
     let inspect_phase = progress.phase(
         "Inspect CUDA graph functions",
@@ -7607,5 +7672,343 @@ mod tests {
         assert!(validate_graph_grammar_event_wait("speculative1x8", &other_wait, &execution).is_err());
         assert!(validate_graph_grammar_event_wait("mixed1x1p64", &wait_nodes, &execution).is_err());
         assert!(validate_graph_grammar_event_wait("init4", &wait_nodes, &execution).is_err());
+    }
+
+    #[test]
+    fn split_ranges_at_boundaries_separates_adjacent_allocations() {
+        let merged = storage_ranges(&[
+            (0x5000_0000_0000, 0x1000),
+            (0x5000_0000_1000, 0x2000),
+            (0x5000_0000_4000, 0x1000),
+        ])
+        .unwrap();
+        assert_eq!(
+            merged,
+            vec![
+                (0x5000_0000_0000, 0x5000_0000_3000),
+                (0x5000_0000_4000, 0x5000_0000_5000),
+            ]
+        );
+        let boundaries = vec![
+            0x5000_0000_0000,
+            0x5000_0000_1000,
+            0x5000_0000_3000,
+            0x5000_0000_4000,
+            0x5000_0000_5000,
+        ];
+        let split = split_ranges_at_boundaries(&merged, &boundaries);
+        assert_eq!(
+            split,
+            vec![
+                (0x5000_0000_0000, 0x5000_0000_1000),
+                (0x5000_0000_1000, 0x5000_0000_3000),
+                (0x5000_0000_4000, 0x5000_0000_5000),
+            ]
+        );
+    }
+
+    #[test]
+    fn allocation_boundaries_includes_external_allocations_inside_merged_granule() {
+        // Two adjacent external CUDA allocations grouped into a single granule-sized Allocation
+        // must still contribute their individual [address, address + nbytes) boundaries so a
+        // merged disposable zero range never spans across the external boundary.
+        let allocations = vec![Allocation {
+            name: "external-0".into(),
+            address: 0x6000_0000_0000,
+            nbytes: 0x0020_0000,
+            alignment: 0x0020_0000,
+            initialize: "snapshot".into(),
+            relocations: vec![],
+            preserve_address: true,
+            memory: "device".into(),
+            snapshot_spans: None,
+            sizing: None,
+        }];
+        let external = vec![
+            (0x6000_0000_0000, 0x0008_0000),
+            (0x6000_0008_0000, 0x0018_0000),
+        ];
+        let boundaries = allocation_boundaries(&[], &allocations, &external);
+        assert_eq!(
+            boundaries,
+            vec![0x6000_0000_0000, 0x6000_0008_0000, 0x6000_0020_0000]
+        );
+        let merged = storage_ranges(&[
+            (0x6000_0000_0000, 0x0008_0000),
+            (0x6000_0008_0000, 0x0018_0000),
+        ])
+        .unwrap();
+        assert_eq!(merged, vec![(0x6000_0000_0000, 0x6000_0020_0000)]);
+        assert_eq!(
+            split_ranges_at_boundaries(&merged, &boundaries),
+            vec![
+                (0x6000_0000_0000, 0x6000_0008_0000),
+                (0x6000_0008_0000, 0x6000_0020_0000),
+            ]
+        );
+    }
+
+    #[test]
+    fn allocation_boundaries_preserves_trimmed_and_dropped_declared_allocations() {
+        // prepare_allocations() passes device allocations through live_pieces(&a, &inactive),
+        // which can trim adjacent inactive tails/heads (dropping the original boundary between two
+        // neighboring CUDA allocations) and omit inactive regions from `prepared`. Including
+        // request.allocations in allocation_boundaries() preserves the separating boundary so
+        // cuMemsetD8_v2 never spans across adjacent CUDA allocations.
+        let declared = vec![
+            Allocation {
+                name: "device-0".into(),
+                address: 0x7000_0000_0000,
+                nbytes: 0x0040_0000,
+                alignment: 0x0020_0000,
+                initialize: "snapshot".into(),
+                relocations: vec![],
+                preserve_address: true,
+                memory: "device".into(),
+                snapshot_spans: None,
+                sizing: None,
+            },
+            Allocation {
+                name: "device-1".into(),
+                address: 0x7000_0040_0000,
+                nbytes: 0x0040_0000,
+                alignment: 0x0020_0000,
+                initialize: "snapshot".into(),
+                relocations: vec![],
+                preserve_address: true,
+                memory: "device".into(),
+                snapshot_spans: None,
+                sizing: None,
+            },
+        ];
+        // Inactive tail of device-0 meets inactive head of device-1 at 0x7000_0040_0000.
+        let inactive = vec![(0x7000_0020_0000, 0x7000_0060_0000)];
+        let prepared: Vec<Allocation> = declared
+            .iter()
+            .flat_map(|a| live_pieces(a, &inactive))
+            .collect();
+        // Prepared allocations only retain the live prefix of device-0 and live suffix of device-1,
+        // so the separating boundary 0x7000_0040_0000 is absent from `prepared` alone.
+        let prepared_only = allocation_boundaries(&[], &prepared, &[]);
+        assert!(!prepared_only.contains(&0x7000_0040_0000));
+
+        let merged = storage_ranges(&[
+            (0x7000_0020_0000, 0x0020_0000),
+            (0x7000_0040_0000, 0x0020_0000),
+        ])
+        .unwrap();
+        assert_eq!(merged, vec![(0x7000_0020_0000, 0x7000_0060_0000)]);
+
+        let boundaries = allocation_boundaries(&declared, &prepared, &[]);
+        assert!(boundaries.contains(&0x7000_0040_0000));
+        assert_eq!(
+            split_ranges_at_boundaries(&merged, &boundaries),
+            vec![
+                (0x7000_0020_0000, 0x7000_0040_0000),
+                (0x7000_0040_0000, 0x7000_0060_0000),
+            ]
+        );
+
+        // Even when both adjacent allocations are completely absent from `prepared`, declared
+        // boundaries still split a merged full-span zero range at 0x7000_0040_0000.
+        let full_merged = storage_ranges(&[
+            (0x7000_0000_0000, 0x0040_0000),
+            (0x7000_0040_0000, 0x0040_0000),
+        ])
+        .unwrap();
+        let declared_only = allocation_boundaries(&declared, &[], &[]);
+        assert_eq!(
+            split_ranges_at_boundaries(&full_merged, &declared_only),
+            vec![
+                (0x7000_0000_0000, 0x7000_0040_0000),
+                (0x7000_0040_0000, 0x7000_0080_0000),
+            ]
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an explicitly assigned CUDA device"]
+    fn disposable_memset_clears_adjacent_cuda_allocations_without_crossing_boundaries()
+    -> ExportResult<()> {
+        let cuda = Cuda::new()?;
+        cu!(&cuda, "cuInit", (u32), 0)?;
+        let previous = cuda.current()?;
+        let mut context = std::ptr::null_mut();
+        cu!(
+            &cuda,
+            "cuCtxCreate_v2",
+            (*mut Handle, u32, c_int),
+            &mut context,
+            0,
+            0
+        )?;
+        let dev_size = 2 << 20;
+        let mut dev_addresses = Vec::new();
+        let page = 4096usize;
+        let host_layout = std::alloc::Layout::from_size_align(2 * page, page)
+            .map_err(|e| invalid(format!("host layout failed: {e}")))?;
+        let host_ptr = unsafe { std::alloc::alloc(host_layout) };
+        let mut host_registered = [false; 2];
+
+        let result = (|| -> ExportResult<()> {
+            if host_ptr.is_null() {
+                return Err(invalid("failed to allocate page-aligned host buffer"));
+            }
+
+            // 1. Adjacent `cuMemAlloc_v2` allocations: verify clearing through
+            //    `clear_disposable_ranges` succeeds both when only `declared` carries the
+            //    separating boundary (trimmed/dropped prepared allocations) and when `external`
+            //    carries it inside a single merged granule allocation.
+            for _ in 0..32 {
+                let mut address = 0u64;
+                cu!(&cuda, "cuMemAlloc_v2", (*mut u64, usize), &mut address, dev_size)?;
+                dev_addresses.push(address);
+            }
+            dev_addresses.sort_unstable();
+            let pair = dev_addresses
+                .windows(2)
+                .find(|pair| pair[0] + dev_size as u64 == pair[1])
+                .ok_or_else(|| {
+                    invalid("CUDA allocator did not provide adjacent device allocations")
+                })?;
+            let (addr0, addr1) = (pair[0], pair[1]);
+            let clear = [(addr0, dev_size as u64), (addr1, dev_size as u64)];
+            assert_eq!(
+                storage_ranges(&clear)?,
+                vec![(addr0, addr1 + dev_size as u64)]
+            );
+
+            // (a) Declared-only boundaries (simulating inactive tails trimmed from `prepared`).
+            cu!(&cuda, "cuMemsetD8_v2", (u64, u8, usize), addr0, 0x37, dev_size)?;
+            cu!(&cuda, "cuMemsetD8_v2", (u64, u8, usize), addr1, 0xa5, dev_size)?;
+            cuda.synchronize()?;
+            let declared = vec![
+                allocation("device-0", addr0, dev_size as u64),
+                allocation("device-1", addr1, dev_size as u64),
+            ];
+            let cleared = clear_disposable_ranges(&cuda, &declared, &[], &[], &clear)?;
+            assert_eq!(cleared, (2 * dev_size) as u64);
+            let mut verify = vec![0xffu8; dev_size];
+            for addr in [addr0, addr1] {
+                verify.fill(0xff);
+                cu!(
+                    &cuda,
+                    "cuMemcpyDtoH_v2",
+                    (*mut u8, u64, usize),
+                    verify.as_mut_ptr(),
+                    addr,
+                    dev_size
+                )?;
+                assert!(
+                    verify.iter().all(|&b| b == 0),
+                    "adjacent device allocation {addr:#x} was not fully cleared"
+                );
+            }
+
+            // (b) Merged external granule: `prepared` holds one merged granule allocation while
+            //     `external` preserves the individual separating boundary.
+            cu!(&cuda, "cuMemsetD8_v2", (u64, u8, usize), addr0, 0x5a, dev_size)?;
+            cu!(&cuda, "cuMemsetD8_v2", (u64, u8, usize), addr1, 0x9c, dev_size)?;
+            cuda.synchronize()?;
+            let prepared = external_allocations_isolating(clear.to_vec(), dev_size as u64, &[])?;
+            assert_eq!(prepared.len(), 1);
+            let cleared = clear_disposable_ranges(&cuda, &[], &prepared, &clear, &clear)?;
+            assert_eq!(cleared, (2 * dev_size) as u64);
+            for addr in [addr0, addr1] {
+                verify.fill(0xff);
+                cu!(
+                    &cuda,
+                    "cuMemcpyDtoH_v2",
+                    (*mut u8, u64, usize),
+                    verify.as_mut_ptr(),
+                    addr,
+                    dev_size
+                )?;
+                assert!(
+                    verify.iter().all(|&b| b == 0),
+                    "merged external allocation {addr:#x} was not fully cleared"
+                );
+            }
+
+            // 2. Consecutive `cuMemHostRegister_v2` mapped-host allocations: two distinct
+            //    registrations on adjacent pages produce VA-adjacent device pointers under UVA
+            //    where an unsplit `cuMemsetD8_v2` rejects with `CUDA_ERROR_INVALID_VALUE`.
+            unsafe {
+                std::ptr::write_bytes(host_ptr, 0x37, page);
+                std::ptr::write_bytes(host_ptr.add(page), 0xa5, page);
+            }
+            const CU_MEMHOSTREGISTER_PORTABLE: u32 = 0x1;
+            const CU_MEMHOSTREGISTER_DEVICEMAP: u32 = 0x2;
+            let flags = CU_MEMHOSTREGISTER_PORTABLE | CU_MEMHOSTREGISTER_DEVICEMAP;
+            let mut host_dev = [0u64; 2];
+            for (index, slot) in host_dev.iter_mut().enumerate() {
+                let ptr = unsafe { host_ptr.add(index * page) } as Handle;
+                cu!(
+                    &cuda,
+                    "cuMemHostRegister_v2",
+                    (Handle, usize, u32),
+                    ptr,
+                    page,
+                    flags
+                )?;
+                host_registered[index] = true;
+                cu!(
+                    &cuda,
+                    "cuMemHostGetDevicePointer_v2",
+                    (*mut u64, Handle, u32),
+                    slot,
+                    ptr,
+                    0
+                )?;
+            }
+            let host_alloc = |name: &str, address: u64| Allocation {
+                name: name.into(),
+                address,
+                nbytes: page as u64,
+                alignment: page as u64,
+                initialize: "snapshot".into(),
+                relocations: vec![],
+                preserve_address: true,
+                memory: "mapped_host".into(),
+                snapshot_spans: None,
+                sizing: None,
+            };
+            let host_declared = vec![
+                host_alloc("host-0", host_dev[0]),
+                host_alloc("host-1", host_dev[1]),
+            ];
+            let host_clear = [(host_dev[0], page as u64), (host_dev[1], page as u64)];
+            let cleared = clear_disposable_ranges(
+                &cuda,
+                &host_declared,
+                &host_declared,
+                &[],
+                &host_clear,
+            )?;
+            assert_eq!(cleared, (2 * page) as u64);
+            let host_bytes = unsafe { std::slice::from_raw_parts(host_ptr, 2 * page) };
+            assert!(
+                host_bytes.iter().all(|&b| b == 0),
+                "adjacent mapped-host allocations were not fully cleared"
+            );
+            Ok(())
+        })();
+
+        let _ = cuda.synchronize();
+        for (index, registered) in host_registered.into_iter().enumerate() {
+            if registered {
+                let ptr = unsafe { host_ptr.add(index * page) } as Handle;
+                let _ = cu!(&cuda, "cuMemHostUnregister", (Handle), ptr);
+            }
+        }
+        if !host_ptr.is_null() {
+            unsafe { std::alloc::dealloc(host_ptr, host_layout) };
+        }
+        for address in dev_addresses {
+            let _ = cu!(&cuda, "cuMemFree_v2", (u64), address);
+        }
+        cu!(&cuda, "cuCtxDestroy_v2", (Handle), context)?;
+        cu!(&cuda, "cuCtxSetCurrent", (Handle), previous as Handle)?;
+        result
     }
 }

@@ -618,7 +618,8 @@ def _seed_auxiliary_workspaces(session, device, *, warmup_storage, pool=None):
     populating ``graph_pool`` before ``_clear_warmup_cublas_workspaces``.
     """
     arena = getattr(session, "_scratch_arena", None)
-    aux = getattr(arena, "_auxiliary_stream", None)
+    skip_arena_aux = bool(getattr(session, "_skip_arena_aux_cublas_seed", False))
+    aux = None if skip_arena_aux else getattr(arena, "_auxiliary_stream", None)
     extra = getattr(session, "_extra_auxiliary_streams", ()) or ()
     streams = []
     seen = set()
@@ -759,7 +760,8 @@ def _explicit_side_stream_handles(session, exclude_streams=()):
         if handle:
             excluded.add(handle)
     arena = getattr(session, "_scratch_arena", None)
-    aux = getattr(arena, "_auxiliary_stream", None)
+    skip_arena_aux = bool(getattr(session, "_skip_arena_aux_cublas_seed", False))
+    aux = None if skip_arena_aux else getattr(arena, "_auxiliary_stream", None)
     extra = getattr(session, "_extra_auxiliary_streams", ()) or ()
     handles = []
     seen = set()
@@ -883,14 +885,23 @@ def _has_live_captured_workspaces(device, pool, warmup_storage=None, *, snapshot
         if ws_segs is None or bool(ws_segs):
             return True
     device_index = target.index if target.index is not None else torch.cuda.current_device()
+    trial_pools = getattr(warmup_storage, "_trial_graph_pools", None)
     tracked = _captured_cublas_pools.get(device_index)
-    if tracked:
+    if trial_pools or tracked:
         live_pools = {
             tuple(seg.get("segment_pool_id", ()))
             for seg in snapshot
             if seg.get("device") == device_index
         }
-        tracked.intersection_update(live_pools)
+        if tracked:
+            tracked.intersection_update(live_pools)
+        if trial_pools:
+            # Keep instance-local trial pool IDs registered (matching _preparation_pools)
+            # because a trial pool is created empty before capture and may be reused after reset.
+            for pid in trial_pools:
+                normalized = _pool_id(pid)
+                if normalized is None or normalized in live_pools:
+                    return True
         if tracked:
             return True
     return False

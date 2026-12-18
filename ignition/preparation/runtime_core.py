@@ -481,6 +481,9 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
     ws_pool = getattr(storage, "_cublas_workspace_pool", None)
     if ws_pool is not None:
         zero_pool_ids.add(tuple(ws_pool.id))
+    warmup_pool = getattr(storage, "_warmup_pool", None)
+    if warmup_pool is not None:
+        zero_pool_ids.add(tuple(warmup_pool.id))
     # Filter unfiltered memory_snapshot() in Python (avoids PyTorch 2.14.1 mempool_id refcount
     # underflow when pool_id[1] > 256) and mark live cuBLAS workspace scratch initialize="zero".
     import torch

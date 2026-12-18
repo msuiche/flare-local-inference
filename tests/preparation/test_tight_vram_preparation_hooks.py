@@ -6,7 +6,13 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+import gc
+import json
+import os
+import subprocess
+import sys
+from contextlib import contextmanager, nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -571,3 +577,432 @@ def test_session_auxiliary_streams_and_multi_stream_seeding(monkeypatch):
     assert pool_entries == 3
     assert stream_entries == [101, 202, 303]
     assert synced == [101, 202, 303]
+
+
+def test_set_skip_arena_aux_cublas_seed_skips_arena_aux_only(monkeypatch):
+    session = object.__new__(RecordedPreparationSession)
+    synced: list[int] = []
+
+    class _FakeStream:
+        def __init__(self, handle: int):
+            self.cuda_stream = handle
+
+        def synchronize(self):
+            synced.append(self.cuda_stream)
+
+    s_arena = _FakeStream(101)
+    s_extra = _FakeStream(202)
+    session._scratch_arena = SimpleNamespace(_auxiliary_stream=s_arena)
+    session._extra_auxiliary_streams = []
+    session._skip_arena_aux_cublas_seed = False
+    session.add_auxiliary_streams((s_extra,))
+
+    for bad in (1, 0, "true", None):
+        with pytest.raises(TypeError, match="bool"):
+            session.set_skip_arena_aux_cublas_seed(bad)  # type: ignore[arg-type]
+
+    assert capture._explicit_side_stream_handles(session) == (101, 202)
+    session.set_skip_arena_aux_cublas_seed(True)
+    assert session._skip_arena_aux_cublas_seed is True
+    assert capture._explicit_side_stream_handles(session) == (202,)
+
+    stream_entries: list[int] = []
+
+    @contextmanager
+    def _noop_ctx(*args, **kwargs):
+        yield
+
+    @contextmanager
+    def _fake_stream_ctx(s):
+        stream_entries.append(s.cuda_stream)
+        yield
+
+    monkeypatch.setattr(torch.cuda, "device", _noop_ctx)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "stream", _fake_stream_ctx)
+    monkeypatch.setattr(torch.cuda, "use_mem_pool", _noop_ctx)
+    monkeypatch.setattr(
+        torch,
+        "empty",
+        lambda shape, dtype=None, device=None: torch.zeros((4, 4) if len(shape) == 2 else (4,), dtype=torch.float32),
+    )
+    monkeypatch.setattr(torch, "empty_like", lambda t: torch.zeros_like(t))
+    monkeypatch.setattr(torch, "mm", lambda a, b, out=None: out)
+    monkeypatch.setattr(torch, "addmm", lambda bias, a, b, out=None: out)
+    monkeypatch.setattr(torch, "bmm", lambda a, b, out=None: out)
+    monkeypatch.setattr(torch.Tensor, "view", lambda self, *s: self)
+
+    capture._seed_auxiliary_workspaces(session, "cpu", warmup_storage=SimpleNamespace(graph_pool=object()))
+    assert stream_entries == [202]
+    assert synced == [202]
+
+    session.set_skip_arena_aux_cublas_seed(False)
+    assert capture._explicit_side_stream_handles(session) == (101, 202)
+
+
+def test_trial_graph_pool_registers_and_blocks_premature_workspace_clear(monkeypatch):
+    monkeypatch.setattr(capture, "_captured_cublas_pools", {})
+
+    class _FakeMemPool:
+        def __init__(self, allocator):
+            self.allocator = allocator
+            self.id = (0, 99)
+
+    allocator_token = object()
+    monkeypatch.setattr(torch.cuda, "MemPool", _FakeMemPool)
+
+    storage = object.__new__(core_storage.CoreStorage)
+    storage._allocator = SimpleNamespace(allocator=lambda: allocator_token)
+    storage._preparation_pools = set()
+    storage._trial_graph_pools = set()
+    storage.graph_pool = SimpleNamespace(id=(0, 10))
+    storage._cublas_workspace_pool = None
+
+    trial_pool = storage.trial_graph_pool()
+    assert trial_pool.allocator is allocator_token
+    assert trial_pool.id in storage._preparation_pools
+    assert tuple(trial_pool.id) in storage._trial_graph_pools
+
+    live_snapshot = [{"device": 0, "segment_pool_id": trial_pool.id, "address": 0x1000, "total_size": 0x2000}]
+    capture._captured_cublas_pools[0] = {(0, 888)}
+    assert capture._has_live_captured_workspaces("cuda:0", storage.graph_pool, storage, snapshot=live_snapshot) is True
+    assert capture._captured_cublas_pools[0] == set()
+
+    empty_snapshot = [{"device": 0, "segment_pool_id": (0, 777), "address": 0x3000, "total_size": 0x2000}]
+    assert capture._has_live_captured_workspaces("cuda:0", storage.graph_pool, storage, snapshot=empty_snapshot) is False
+
+    monkeypatch.setattr(capture, "_cuda_memory_snapshot", lambda dev: live_snapshot)
+    assert capture._has_live_captured_workspaces("cuda:0", storage.graph_pool, storage, snapshot=None) is True
+    monkeypatch.setattr(capture, "_cuda_memory_snapshot", lambda dev: empty_snapshot)
+    assert capture._has_live_captured_workspaces("cuda:0", storage.graph_pool, storage, snapshot=None) is False
+
+
+def test_export_model_marks_warmup_pool_zero_and_reuses_memory_snapshot(monkeypatch, tmp_path):
+    from ignition.preparation import memory_inventory, provenance, tensor_metadata
+
+    graph_pool = SimpleNamespace(id=(0, 1))
+    ws_pool = SimpleNamespace(id=(0, 2))
+    warmup_pool = SimpleNamespace(id=(0, 3))
+    prep_pool = SimpleNamespace(id=(0, 4))
+
+    snapshot_data = [
+        {"device": 0, "segment_pool_id": graph_pool.id, "address": 0x100000, "total_size": 0x20000, "blocks": []},
+        {"device": 0, "segment_pool_id": ws_pool.id, "address": 0x200000, "total_size": 0x30000, "blocks": []},
+        {"device": 0, "segment_pool_id": warmup_pool.id, "address": 0x300000, "total_size": 0x40000, "blocks": []},
+        {
+            "device": 0,
+            "segment_pool_id": prep_pool.id,
+            "address": 0x400000,
+            "total_size": 0x20000,
+            "blocks": [
+                {"state": "active_allocated", "address": 0x400000, "size": 0x10000, "requested_size": 0x8000},
+                {"state": "inactive", "address": 0x410000, "size": 0x10000, "requested_size": 0},
+            ],
+        },
+        {"device": 1, "segment_pool_id": warmup_pool.id, "address": 0x500000, "total_size": 0x40000, "blocks": []},
+    ]
+    snapshot_calls: list[dict[str, object]] = []
+
+    def _fake_snapshot(**kwargs):
+        snapshot_calls.append(kwargs)
+        return snapshot_data
+
+    captured_requests: list[dict] = []
+    monkeypatch.setattr(torch.cuda, "memory_snapshot", _fake_snapshot)
+    monkeypatch.setitem(
+        sys.modules,
+        "flare_heliopause",
+        SimpleNamespace(
+            current_context=lambda: (123, 0),
+            export_synchronize=lambda ctx, owners: None,
+        ),
+    )
+    monkeypatch.setattr(provenance, "flush_finalizers", lambda: None)
+    monkeypatch.setattr(tensor_metadata, "live_metadata", lambda *a, **kw: ({}, {}))
+    monkeypatch.setattr(memory_inventory, "collect_inventory", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        runtime_core.RuntimeCore,
+        "_capture",
+        lambda self, request, owners, native: (
+            captured_requests.append(request),
+            setattr(self, "external", ()),
+        ),
+    )
+
+    storage = object.__new__(core_storage.CoreStorage)
+    storage.library = SimpleNamespace(flare_core_error=lambda: None)
+    storage.device = 0
+    storage.rank = 0
+    storage.world = 1
+    storage.local_ranks = [0]
+    storage.granularity = 2 << 20
+    storage.integrated = False
+    storage.EXTERNAL_FLOOR = 0
+    storage.graph_pool = graph_pool
+    storage._cublas_workspace_pool = ws_pool
+    storage._warmup_pool = warmup_pool
+    storage._preparation_pools = {prep_pool.id}
+    storage._weight_arenas = []
+    storage._persistent_arenas = []
+    storage._persistent_arena = None
+    storage.dynamic_regions = ()
+    storage.transports = ()
+    storage._snapshot = lambda: {"mappings": {}}
+    storage.persistent_regions = ()
+    storage.peer_storage = None
+    storage.host_regions = ()
+    storage.numeric_storage = {}
+
+    prepared = SimpleNamespace(
+        _consumed=False,
+        export_zero_ranges=(),
+        buffers={},
+        server_config={},
+        graphs={},
+        export_events={},
+        export_manifest=lambda: {},
+        core_data=None,
+        async_transfers=(),
+        strided_initializers=(),
+    )
+    images = SimpleNamespace(allocations={}, native=None)
+
+    runtime_core.export_model(prepared, images, storage, str(tmp_path / "unused"), options={}, bundle_only=True)
+    assert snapshot_calls == [{"include_traces": False}]
+    assert len(captured_requests) == 1
+    req = captured_requests[0]
+    assert req["inactive"] == [(0x408000, 0x410000), (0x410000, 0x420000)]
+    assert (0x100000, 0x20000) in req["zero_ranges"]
+    assert (0x200000, 0x30000) in req["zero_ranges"]
+    assert (0x300000, 0x40000) in req["zero_ranges"]
+    assert (0x408000, 0x8000) in req["zero_ranges"]
+    assert (0x410000, 0x10000) in req["zero_ranges"]
+    assert (0x500000, 0x40000) not in req["zero_ranges"]
+
+    # Standalone CoreStorage.unused_ranges() without snapshot falls back to querying memory_snapshot.
+    assert storage.unused_ranges() == [(0x408000, 0x410000), (0x410000, 0x420000)]
+    assert len(snapshot_calls) == 2
+
+
+def _run_isolated_cuda_helper(helper_name: str, *args: str) -> None:
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            f"import sys; "
+            f"from tests.preparation.test_tight_vram_preparation_hooks import {helper_name}; "
+            f"{helper_name}(*sys.argv[1:])",
+            *args,
+        ],
+        check=True,
+        timeout=120,
+        cwd=Path(__file__).resolve().parents[2],
+    )
+
+
+def _check_trial_graph_pool_cuda() -> None:
+    torch.cuda.set_device(0)
+    previous_blas = torch.backends.cuda.preferred_blas_library()
+    torch.backends.cuda.preferred_blas_library("cublaslt")
+    try:
+        storage = core_storage.CoreStorage()
+        with storage:
+            warm = capture._warmup_stream(0)
+            trial_pool = storage.trial_graph_pool()
+            trial_pool_id = tuple(trial_pool.id)
+            assert trial_pool.id in storage._preparation_pools
+            assert trial_pool_id in storage._trial_graph_pools
+            assert not capture._has_live_captured_workspaces("cuda:0", storage.graph_pool, storage)
+
+            source = torch.randn((512, 512), device="cuda", dtype=torch.bfloat16)
+            weight = torch.randn((512, 512), device="cuda", dtype=torch.bfloat16)
+            output = torch.empty_like(source)
+            expected = torch.mm(source, weight)
+
+            stream = torch.cuda.Stream()
+            with torch.cuda.stream(stream), torch.cuda.use_mem_pool(storage.warmup_pool()):
+                torch.mm(source, weight, out=output)
+            stream.synchronize()
+
+            trial_graph = torch.cuda.CUDAGraph()
+            scratch = None
+            try:
+                with torch.cuda.graph(trial_graph, pool=trial_pool.id, stream=stream):
+                    scratch = torch.empty_like(source)
+                    scratch.copy_(source)
+                    torch.mm(scratch, weight, out=output)
+                stream.synchronize()
+
+                live_trial_segs = [
+                    seg
+                    for seg in torch.cuda.memory_snapshot(include_traces=False)
+                    if seg.get("device") == 0 and tuple(seg.get("segment_pool_id", ())) == trial_pool_id
+                ]
+                assert live_trial_segs, "trial_graph_pool() must own live segments while trial graph is alive"
+
+                # Stale tracked pool IDs are pruned even while the trial pool keeps clearing blocked.
+                capture._captured_cublas_pools.setdefault(0, set()).add((0, 999999))
+                assert capture._has_live_captured_workspaces("cuda:0", storage.graph_pool, storage) is True
+                assert (0, 999999) not in capture._captured_cublas_pools.get(0, set())
+                assert (
+                    capture._clear_warmup_cublas_workspaces(
+                        warm,
+                        "cuda:0",
+                        storage.graph_pool,
+                        storage.warmup_pool(),
+                        warmup_storage=storage,
+                    )
+                    is False
+                )
+
+                output.zero_()
+                trial_graph.replay()
+                torch.cuda.synchronize()
+                torch.testing.assert_close(output, expected, atol=1e-2, rtol=1e-2)
+            finally:
+                trial_graph.reset()
+                del trial_graph, scratch, trial_pool
+                gc.collect()
+                torch.cuda.empty_cache()
+
+            post_reset_segs = [
+                seg
+                for seg in torch.cuda.memory_snapshot(include_traces=False)
+                if seg.get("device") == 0 and tuple(seg.get("segment_pool_id", ())) == trial_pool_id
+            ]
+            assert not post_reset_segs, f"trial_graph_pool() segments remained after reset: {post_reset_segs}"
+            assert capture._has_live_captured_workspaces("cuda:0", storage.graph_pool, storage) is False
+            assert (
+                capture._clear_warmup_cublas_workspaces(
+                    warm,
+                    "cuda:0",
+                    storage.graph_pool,
+                    storage.warmup_pool(),
+                    warmup_storage=storage,
+                )
+                is True
+            )
+    finally:
+        torch.backends.cuda.preferred_blas_library(previous_blas)
+
+
+def _check_export_model_warmup_pool_cuda(output_dir: str) -> None:
+    from ignition.preparation.module_images import ModuleImages
+
+    out_path = Path(output_dir) / "rank.json"
+    with ModuleImages() as images:
+        torch.cuda.set_device(0)
+        previous_blas = torch.backends.cuda.preferred_blas_library()
+        torch.backends.cuda.preferred_blas_library("cublaslt")
+        try:
+            storage = core_storage.CoreStorage()
+            with storage:
+                source = torch.randn((512, 512), device="cuda", dtype=torch.bfloat16)
+                weight = torch.randn((512, 512), device="cuda", dtype=torch.bfloat16)
+                output = torch.empty_like(source)
+                frame = torch.zeros(1, device="cuda", dtype=torch.int32)
+                sequence = torch.zeros(1, device="cuda", dtype=torch.int64)
+                records = torch.zeros((2, 1, 24), device="cuda", dtype=torch.int64)
+
+                stream = torch.cuda.Stream()
+                graphs, _ = capture.capture_forwards(
+                    {"decode": lambda: torch.mm(source, weight, out=output)},
+                    {"decode": execution.GraphSignature("decode", 1, 1)},
+                    session=SimpleNamespace(capture=nullcontext),
+                    device=0,
+                    stream=stream,
+                    pool=storage.graph_pool.id,
+                    warmup_storage=storage,
+                    retain_graphs=True,
+                    compile_decoder=False,
+                )
+                try:
+                    warmup_pool = storage.warmup_pool()
+                    with torch.cuda.use_mem_pool(warmup_pool):
+                        warmup_sentinel = torch.full((4096,), 0x5A, dtype=torch.uint8, device="cuda")
+                    torch.cuda.synchronize()
+                    assert torch.all(warmup_sentinel.cpu() == 0x5A)
+
+                    warmup_pool_id = tuple(warmup_pool.id)
+                    warmup_segments = [
+                        (seg["address"], seg["total_size"])
+                        for seg in torch.cuda.memory_snapshot(include_traces=False)
+                        if seg.get("device") == 0 and tuple(seg.get("segment_pool_id", ())) == warmup_pool_id
+                    ]
+                    assert warmup_segments, "expected live warmup_pool() segments before export_model()"
+                    sentinel_ptr = warmup_sentinel.data_ptr()
+                    assert any(
+                        addr <= sentinel_ptr < addr + size for addr, size in warmup_segments
+                    ), "warmup_sentinel did not land inside warmup_pool() segments"
+
+                    buffers = dict(
+                        source=source,
+                        weight=weight,
+                        output=output,
+                        frame_index=frame,
+                        submission_sequence=sequence,
+                        completion_records=records,
+                    )
+                    prepared = execution.PreparedExecution(
+                        device=0,
+                        graphs=graphs,
+                        buffers=buffers,
+                        max_active=1,
+                        signatures={"decode": execution.GraphSignature("decode", 1, 1, ("source",))},
+                        resources=(storage,),
+                    )
+                    prepared.server_config = {}
+                    prepared.core_data = None
+
+                    runtime_core.export_model(
+                        prepared,
+                        images,
+                        storage,
+                        out_path,
+                        options={},
+                        bundle_only=True,
+                        sources=True,
+                    )
+
+                    # Export disposable clearing must zero active warmup_pool() bytes on-device.
+                    assert torch.all(warmup_sentinel.cpu() == 0), (
+                        "warmup_pool() active bytes were not zeroed by export_model()"
+                    )
+
+                    # Exported snapshot data_spans must never archive any warmup_pool() segment.
+                    manifest = json.loads(out_path.read_text())
+                    rank_allocs = manifest["index"]["ranks"][0]["allocations"]
+                    for alloc in rank_allocs:
+                        base = alloc.get("address")
+                        if base is None:
+                            continue
+                        for span in alloc.get("data_spans", ()):
+                            span_start = base + span["offset"]
+                            span_end = span_start + span["nbytes"]
+                            for seg_addr, seg_size in warmup_segments:
+                                seg_end = seg_addr + seg_size
+                                assert max(seg_addr, span_start) >= min(seg_end, span_end), (
+                                    f"warmup_pool segment [{seg_addr:#x}, {seg_end:#x}) leaked into "
+                                    f"snapshot data_span [{span_start:#x}, {span_end:#x}) of {alloc['name']}"
+                                )
+                finally:
+                    for graph in graphs.values():
+                        graph.reset()
+        finally:
+            torch.backends.cuda.preferred_blas_library(previous_blas)
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="requires FLARE_RUN_CUDA_TESTS=1 and a CUDA device",
+)
+def test_trial_graph_pool_cuda_blocks_and_resumes_cublas_workspace_clear():
+    _run_isolated_cuda_helper("_check_trial_graph_pool_cuda")
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="requires FLARE_RUN_CUDA_TESTS=1 and a CUDA device",
+)
+def test_export_model_cuda_marks_warmup_pool_zero_ranges(tmp_path):
+    _run_isolated_cuda_helper("_check_export_model_warmup_pool_cuda", str(tmp_path))

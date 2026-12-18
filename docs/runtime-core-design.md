@@ -112,15 +112,21 @@ Temporary preparation PyTorch pools release free segments before forward
 compilation. Within preparation pools (including retired pools with surviving
 tensors), address candidates must fall within requested sizes; inactive blocks
 and allocator rounding padding are cleared and excluded from payload reads and
-address scanning. The private graph pool is excluded from that filter because
-its intermediates stay live across replay after Python tensors drop.
+address scanning. Before export reachability scanning, Ignition marks
+`CoreStorage.warmup_pool()` and `CoreStorage.cublas_workspace_pool()` segments
+disposable (`zero_ranges`) as cuBLAS scratch. The
+private graph pool is excluded from that filter because its intermediates stay
+live across replay after Python tensors drop.
 Argument-relative 8-byte-aligned values inside the recorded address envelope
 that match no active allocation emit a non-blocking per-rank stderr diagnostic
 without retaining inactive storage. Omitted arena allocations remain virtually
 reserved and physically unmapped so unexpected accesses fault. Recipes mark
 disposable KV, scratch, workspaces, and intermediates before export; the graph
-pool and unused allocator bytes are cleared, while weights, rotary/pointer
-tables, and initialized metadata persist.
+pool and unused allocator bytes are cleared (splitting merged disposable
+`zero_ranges` at declared, prepared, and discovered external allocation
+boundaries before issuing `cuMemsetD8_v2` so clears never span adjacent CUDA
+allocations), while weights, rotary/pointer tables, and initialized metadata
+persist.
 
 **Contract and graph framing.** Payload format 2 and signed logical-resource
 formats 4 and 6 carry typed `ServingContract` and `ModelContract` metadata
