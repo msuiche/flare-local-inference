@@ -792,6 +792,7 @@ fn flare_heliopause(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<NativeServer>()?;
     module.add_function(wrap_pyfunction!(current_context, module)?)?;
     module.add_function(wrap_pyfunction!(memory_inventory, module)?)?;
+    module.add_function(wrap_pyfunction!(crate::glp::read_glp, module)?)?;
     module.add_function(wrap_pyfunction!(roce_devices, module)?)?;
     module.add_function(wrap_pyfunction!(roce_gid_index, module)?)?;
     crate::roce::register(module)?;
@@ -887,6 +888,7 @@ mod binding_tests {
             }
             assert!(module.hasattr("GraphExecutor").unwrap());
             assert!(module.hasattr("current_context").unwrap());
+            assert!(module.hasattr("read_glp").unwrap());
             assert_eq!(
                 module.hasattr("Server").unwrap(),
                 cfg!(all(feature = "server", feature = "qualification"))

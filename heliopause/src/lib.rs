@@ -11,6 +11,7 @@ pub use helios_core::*;
 mod allocator;
 mod embedding_tables;
 mod export;
+mod glp;
 mod lifetime;
 #[cfg_attr(target_os = "windows", path = "processes_windows.rs")]
 mod processes;
